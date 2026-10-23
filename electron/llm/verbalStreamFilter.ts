@@ -429,6 +429,7 @@ const offersIn = (lines: string[]): Suggestion[] => {
  *     2| int8, then shard
  *     Ten million vectors take ...
  *
+ * A closing `__CUES__` line inside the block is consumed like a blank line (2026-10-23, r3 RH15).
  * The block ends at the first non-empty line that is not a cue line; that line and everything
  * after it are prose, untouched. No sentinel at the start means no cues and the text is
  * returned unchanged. Lines are trimmed and wrapping quotes removed, never truncated HERE:
@@ -463,7 +464,8 @@ export function extractCues(text: string): { cues: string[]; prose: string } {
  *
  * Holds back only what it must: before the decision, at most a partial sentinel (so an
  * answer with no block is delayed by the length of "__CUES__" at most); inside the block, a
- * partial line only while it can still become a cue line (CUE_LINE_PREFIX; a line terminator
+ * partial line only while it can still become a cue line or the closing sentinel (a closing
+ * `__CUES__` line is consumed, a partial one held; 2026-10-23, r3 RH15) (CUE_LINE_PREFIX; a line terminator
  * after the bar is whitespace to CUE_LINE and is held). The first character that rules that
  * out closes the block, reports the cues and releases the text, so a one-paragraph answer
  * streams from its first word instead of waiting for a newline that never comes (final review

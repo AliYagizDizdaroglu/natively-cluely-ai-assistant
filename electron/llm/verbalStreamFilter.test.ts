@@ -982,6 +982,18 @@ describe('a closing __CUES__ line inside the cue block (2026-10-23, flight r3 RH
         expect(out).toBe(extractCues(text).prose);
         expect(out).toBe('__CUE');
     });
+    it('a stream that ends on the closing sentinel (no newline): nothing is shown, the cue is kept', async () => {
+        const text = '__CUES__\n1| a\n__CUES__';
+        expect(extractCues(text)).toEqual({ cues: ['a'], prose: '' });
+        const splits: string[][] = [[text], [...text]];
+        for (let k = 0; k <= text.length; k++) splits.push([text.slice(0, k), text.slice(k)]);
+        for (const chunks of splits) {
+            const { out, cues, calls } = await runPieces(chunks);
+            expect(out, JSON.stringify(chunks)).toBe('');
+            expect(cues, JSON.stringify(chunks)).toEqual(['a']);
+            expect(calls).toBe(1);
+        }
+    });
     it('a sentinel after the prose has begun stays in the prose', async () => {
         const text = `${BLOCK}${ANSWER}\n__CUES__\nMore.`;
         expect(extractCues(text).prose).toBe(`${ANSWER}\n__CUES__\nMore.`);
@@ -990,7 +1002,7 @@ describe('a closing __CUES__ line inside the cue block (2026-10-23, flight r3 RH
     it('fuzz: any chunking of generated texts with and without closing sentinels equals extractCues', async () => {
         let s = 12345;
         const rnd = (n: number) => { s = (s * 1103515245 + 12345) & 0x7fffffff; return s % n; };
-        const parts = ['__CUES__\n', '1| alpha\n', '2| beta gamma\n', '\n', '__CUES__\n', '  __CUES__ \r\n', '__CU', 'Prose here.', '__init__ x\n', '3 things matter\n', '1|', '\r\n', '__'];
+        const parts = ['__CUES__\n', '1| alpha\n', '2| beta gamma\n', '\n', '__CUES__\n', '  __CUES__ \r\n', '__CU', 'Prose here.', '__init__ x\n', '3 things matter\n', '1|', '\r\n', '__', '__CUES__'];
         for (let n = 0; n < 400; n++) {
             let text = rnd(2) ? '__CUES__\n' : '';
             for (let j = rnd(7); j > 0; j--) text += parts[rnd(parts.length)];
