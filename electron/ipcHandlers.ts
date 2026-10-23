@@ -12,6 +12,7 @@ import { PhoneMirrorService } from "./services/PhoneMirrorService";
 
 
 import { RECOGNITION_LANGUAGES, AI_RESPONSE_LANGUAGES } from "./config/languages"
+import { stripSuggestionBlock } from "./llm/verbalStreamFilter"
 import { classifyIntent } from "./llm/IntentClassifier"
 import { VERBAL_TYPED_PROMPT } from "./llm/prompts"
 import { selectedModelLabel } from "./llm/modelLabels"
@@ -576,7 +577,27 @@ export function initializeIpcHandlers(appState: AppState): void {
                   ? `${verbalContext}\n\nUSER QUESTION:\n${message}`
                   : `CONTEXT:\n${verbalContext}\n\nUSER QUESTION:\n${message}`
                 : message;
-              stream = llmHelper.streamVerbalWithGeminiFlash(userContent, verbalSystemPrompt, undefined, selectedModel);
+              // The verbal prompt asks for the __MORE__ offers block (SPOKEN_LENGTH_AND_DEPTH), and this
+              // path sends its tokens as they come to the bubble and the phone mirror, and the whole reply
+              // to the session history and the usage log — so the block is dropped here, with the guard
+              // the hands-free path uses (WhatToAnswerLLM). The loop's first two checks run ahead of the
+              // guard: it holds back a chunk's closing "__" as a possible start of `__MORE__`, so the loop
+              // would show a model-source sentinel as text; and a replaced stream must stop at its next
+              // token, as the loop stops it — the stall race names its fallback BEFORE sending that request.
+              const verbal = llmHelper.streamVerbalWithGeminiFlash(userContent, verbalSystemPrompt, undefined, selectedModel);
+              stream = stripSuggestionBlock((async function* () {
+                for await (const token of verbal) {
+                  if (_chatStreamId !== myStreamId) {
+                    console.log(`[IPC] gemini-chat-stream ${myStreamId} superseded by ${_chatStreamId}, stopping.`);
+                    return;
+                  }
+                  if (token.startsWith('__model_source:') && token.endsWith('__')) {
+                    event.sender.send("gemini-stream-source", token.slice('__model_source:'.length, -2));
+                    continue;
+                  }
+                  yield token;
+                }
+              })());
               routedToFlashVerbal = true;
               event.sender.send("gemini-stream-source", selectedModelLabel(selectedModel));
             }
