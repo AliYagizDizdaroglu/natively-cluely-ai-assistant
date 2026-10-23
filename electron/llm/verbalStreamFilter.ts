@@ -446,7 +446,7 @@ export function extractCues(text: string): { cues: string[]; prose: string } {
     const cues: string[] = [];
     for (; i < lines.length; i++) {
         const t = lines[i].trim();
-        if (t === '') continue;
+        if (t === '' || t === CUES_SENTINEL) continue;   // a closing sentinel is consumed like a blank line (2026-10-23, r3 RH15)
         const m = t.match(CUE_LINE);
         if (!m) break;
         const phrase = cuePhrase(m);
@@ -503,7 +503,7 @@ export async function* stripCueBlock(
         let nl: number;
         while ((nl = pending.indexOf('\n')) !== -1) {
             const t = pending.slice(0, nl).trim();
-            if (t === '') { pending = pending.slice(nl + 1); continue; }
+            if (t === '' || t === CUES_SENTINEL) { pending = pending.slice(nl + 1); continue; }   // r3 RH15: a closing sentinel is consumed
             const m = t.match(CUE_LINE);
             if (m) {
                 const phrase = cuePhrase(m);
@@ -527,7 +527,8 @@ export async function* stripCueBlock(
         // could still be a cue line — nothing yet, "1", "1 ", "1|", "1| Spa" — is held to its newline, as before.
         if (phase === 'block') {
             const head = pending.trim();
-            if (head !== '' && !CUE_LINE_PREFIX.test(head)) {
+            // r3 RH15 (2026-10-23): a partial that is still a prefix of the closing sentinel ("_", "__CU", "__CUES__") is held too
+            if (head !== '' && !CUE_LINE_PREFIX.test(head) && !CUES_SENTINEL.startsWith(head)) {
                 phase = 'prose';
                 report();
                 yield pending;   // the partial line, intact; everything after it streams as prose
@@ -546,6 +547,7 @@ export async function* stripCueBlock(
         // the stream ended inside the block; a partial last line is a cue if it parses, else prose
         const m = pending.trim().match(CUE_LINE);
         if (m) { const phrase = cuePhrase(m); if (phrase) cues.push(phrase); pending = ''; }
+        else if (pending.trim() === CUES_SENTINEL) pending = '';   // a closing sentinel with no newline after it
         report();
         if (pending.trim()) yield pending;
     }
