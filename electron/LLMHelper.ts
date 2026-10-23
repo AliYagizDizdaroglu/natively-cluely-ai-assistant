@@ -3578,8 +3578,10 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     type First = { kind: 'token'; value: string } | { kind: 'empty' } | { kind: 'error'; err: unknown };
     const start = (model: string) => {
       const stop = new AbortController();
-      // Explicit levels, as the hedge's name says: front HIGH, back LOW, whatever NATIVELY_GEMINI_THINKING_LEVEL says.
-      const gen = this.streamWithGeminiModel(userMessage, model, imagePaths, systemInstruction, stop.signal, model === FRONT ? 'HIGH' : 'LOW');
+      // Explicit levels, whatever NATIVELY_GEMINI_THINKING_LEVEL says: 3.5-lite HIGH, 3.1-lite LOW — the measured
+      // pairing. Keyed on the model, not the race position: the redirect round puts 3.1-lite in front
+      // (2026-10-23, review of 56d113b7).
+      const gen = this.streamWithGeminiModel(userMessage, model, imagePaths, systemInstruction, stop.signal, model === GEMINI_FLASH_FALLBACK_MODEL ? 'HIGH' : 'LOW');
       const leg ={ model, gen, stop, settled: null as First | null, first: null as unknown as Promise<First> };
       leg.first = gen.next().then(
         (r): First => (r.done || !r.value ? { kind: 'empty' } : { kind: 'token', value: r.value }),

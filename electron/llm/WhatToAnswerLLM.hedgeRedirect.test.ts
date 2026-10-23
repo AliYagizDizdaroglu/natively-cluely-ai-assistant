@@ -16,7 +16,7 @@ vi.mock('electron', () => ({
  * SDK's does), { thenFail } streams its chunks and then drops the connection, anything else is the chunks.
  */
 const plan: Array<'error' | string[] | { thenFail: string[] }> = [];
-const generateContentStream = vi.fn(async (_params: { model: string }) => {
+const generateContentStream = vi.fn(async (_params: { model: string; config?: { thinkingConfig?: { thinkingLevel?: string } } }) => {
     const step = plan[generateContentStream.mock.calls.length - 1] ?? ['unplanned call'];
     if (step === 'error') throw new Error('got status: 503 Service Unavailable');
     const streamed = step;   // typed without 'error', which the closure below would otherwise forget
@@ -39,6 +39,8 @@ import { VERBAL_PRIMARY_MODEL_ENV } from './verbalPrimaryModel';
 
 const TECHNICAL = { intent: 'general', confidence: 0.9, answerShape: '' } as any;
 const asked = () => generateContentStream.mock.calls.map((c) => c[0].model);
+/** "model:LEVEL" per SDK call, in call order — the thinking level each leg was actually sent. */
+const levels = () => generateContentStream.mock.calls.map((c) => `${c[0].model}:${c[0].config?.thinkingConfig?.thinkingLevel}`);
 const named = (chunks: string[]) => chunks.flatMap((c) => [...c.matchAll(/__model_source:([^_]+)__/g)].map((m) => m[1]));
 const spoken = (chunks: string[]) => chunks.join('').replace(/__model_source:[^_]*__/g, '').trim();
 
@@ -82,5 +84,19 @@ describe('the verbal redirect under the hedge', () => {
         expect(asked()).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite']);
         expect(spoken(chunks)).toBe('The back answered.');
         expect(named(chunks).at(-1)).toBe('gemini-3.5-flash-lite (hedge)');
+    });
+
+    // Review of 56d113b7 (2026-10-23): the level followed the race position, so the reordered round ran
+    // 3.1-lite at HIGH and 3.5-lite at LOW — a pairing nobody measured. The level belongs to the model.
+    it('each model keeps its own thinking level when the redirect reorders the round: 3.5-lite HIGH, 3.1-lite LOW', async () => {
+        plan.push({ thenFail: ['The'] }, 'error', ['The back answered.']);
+        await drain(new WhatToAnswerLLM(new LLMHelper('fake-gemini-key')).generateStream('How would you shard this?', undefined, TECHNICAL));
+        expect(levels()).toEqual(['gemini-3.5-flash-lite:HIGH', 'gemini-3.1-flash-lite:LOW', 'gemini-3.5-flash-lite:HIGH']);
+    });
+
+    it('the normal round is unchanged: 3.5-lite HIGH in front, 3.1-lite LOW behind', async () => {
+        plan.push('error', ['The back answered.']);
+        await drain(new WhatToAnswerLLM(new LLMHelper('fake-gemini-key')).generateStream('How would you shard this?', undefined, TECHNICAL));
+        expect(levels()).toEqual(['gemini-3.5-flash-lite:HIGH', 'gemini-3.1-flash-lite:LOW']);
     });
 });
