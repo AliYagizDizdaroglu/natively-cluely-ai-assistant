@@ -30,7 +30,7 @@ describe('gemini-chat-stream sends the typed verbal prompt', () => {
         expect(mentioning(/\bverbalSystemPrompt\b|streamVerbalWithGeminiFlash\(/)).toEqual([
             'let verbalSystemPrompt = VERBAL_TYPED_PROMPT;',
             'verbalSystemPrompt = `${kr.systemPromptInjection}\\n\\n${VERBAL_TYPED_PROMPT}`;',
-            'stream = llmHelper.streamVerbalWithGeminiFlash(userContent, verbalSystemPrompt, undefined, selectedModel);',
+            'const verbal = llmHelper.streamVerbalWithGeminiFlash(userContent, verbalSystemPrompt, undefined, selectedModel);',
         ]);
     });
 });
