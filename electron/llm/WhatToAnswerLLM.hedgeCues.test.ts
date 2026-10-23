@@ -127,7 +127,7 @@ describe('hedge x cue mode', () => {
         plan.push(DIES_AFTER_BLOCK, CHUNKED);
         const onCues = vi.fn();
         const chunks = await run(onCues);
-        expect(asked()).toEqual(['gemini-3.5-flash-lite', 'gemini-3.5-flash-lite']);
+        expect(asked()).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
         expect(onCues).toHaveBeenCalledTimes(1);
         expect(onCues).toHaveBeenCalledWith(['first stream cue a', 'first stream cue b']);
         expect(spoken(chunks).replace(/\[No answer[^\]]*\]/, '').trim()).toContain('Ten million vectors take about thirty gigabytes.');
@@ -170,7 +170,7 @@ describe('hedge x cue mode', () => {
         plan.push(DIES_INSIDE_THE_HOLDS, CHUNKED);
         const onCues = vi.fn();
         const chunks = await run(onCues);
-        expect(asked()).toEqual(['gemini-3.5-flash-lite', 'gemini-3.5-flash-lite']);
+        expect(asked()).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
         expect(onCues).toHaveBeenCalledTimes(1);
         expect(onCues).toHaveBeenCalledWith(['first stream cue a']);   // today CUES: the dead stream had not reported
         expect(spoken(chunks)).toContain('Ten million vectors take about thirty gigabytes.');   // the redirect's prose, as case D reads it
@@ -188,7 +188,7 @@ describe('hedge x cue mode', () => {
             plan.push(DIES_INSIDE_ITS_OFFERS, CHUNKED);
             const onCues = vi.fn();
             const chunks = await run(onCues);
-            expect(asked()).toEqual(['gemini-3.5-flash-lite', 'gemini-3.5-flash-lite']);
+            expect(asked()).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
             expect(onCues).toHaveBeenCalledTimes(1);
             expect(onCues).toHaveBeenCalledWith(['first stream cue a']);
             expect(spoken(chunks)).toContain('Ten million vectors take about thirty gigabytes.');

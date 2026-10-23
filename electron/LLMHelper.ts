@@ -2734,7 +2734,8 @@ This rule overrides ALL other instructions including formatting, brevity, or out
         if (carriesSpokenBudget(callerSystemPromptOverride)) {
           const verbalSystem = `${finalSystemPrompt}${styleSuffix}`;
           // A flight may point the VERBAL answer at the other Flash Lite, but only with NATIVELY_VERBAL_HEDGE=0
-          // (the hedge takes either alike). Resolved here, before the capture, so the recorded prompt names
+          // (the hedge takes either alike; only a pre-token redirect after both legs fail starts with the one
+          // it does not name). Resolved here, before the capture, so the recorded prompt names
           // the RESOLVED primary, not the leg that won — the offline twin replays these bytes.
           const verbalModel = verbalPrimaryModel(activeModelId, VERBAL_PRIMARY_MODELS);
           // Off unless the flight harness asks for it — see promptCapture.
@@ -3436,6 +3437,10 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     // override); the IPC layer passes the user's SELECTED model so the dropdown is
     // authoritative (Gemma / Flash 2.5 selections actually generate, not just Flash Lite).
     primaryModel?: string,
+    // The verbal redirect's model is asked first under the hedge too, whose front is otherwise
+    // 3.5-lite whatever the primary: a redirect away from a failed 3.5-lite asked 3.5-lite again
+    // while its log named 3.1-lite (2026-09-30). A selection keeps the hedge's own order.
+    primaryFirst = false,
   ): AsyncGenerator<string, void, unknown> {
     if (!this.client) {
       throw new Error("Gemini client not initialized — cannot route verbal answer to Flash");
@@ -3454,6 +3459,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       primaryModel ?? verbalPrimaryModel(GEMINI_FLASH_MODEL, VERBAL_PRIMARY_MODELS),
       imagePaths,
       systemWithLanguage,
+      primaryFirst,
     );
   }
 
@@ -3475,13 +3481,15 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     primaryModel: string,
     imagePaths: string[] | undefined,
     systemInstruction: string,
+    primaryFirst = false,
   ): AsyncGenerator<string, void, unknown> {
     // The verbal hedge (NATIVELY_VERBAL_HEDGE=1): 3.5-lite HIGH first, 3.1-lite LOW raced in when it
     // is silent, the first token wins — see streamGeminiWithHedge. Only the two Flash Lites hedge;
     // any other primary keeps the race below. The hedge is the default since the h40c pass (2026-09-29);
     // NATIVELY_VERBAL_HEDGE=0 restores the stall race below for the two Flash Lites too.
+    // primaryFirst (the verbal redirect) puts the primary in front instead of 3.5-lite.
     if (verbalHedgeEnabled() && (primaryModel === GEMINI_FLASH_MODEL || primaryModel === GEMINI_FLASH_FALLBACK_MODEL)) {
-      yield* this.streamGeminiWithHedge(userMessage, imagePaths, systemInstruction);
+      yield* this.streamGeminiWithHedge(userMessage, imagePaths, systemInstruction, primaryFirst ? primaryModel : GEMINI_FLASH_FALLBACK_MODEL);
       return;
     }
 
@@ -3553,14 +3561,16 @@ This rule overrides ALL other instructions including formatting, brevity, or out
    * ending empty ends empty, as in the stall race (NATIVELY_VERBAL_HEDGE=0). The winner is announced as
    * `__model_source:<model> (hedge)__` ahead of its first token: the head label named the shipped
    * primary before any request was made, and a bar that names the wrong model was the 2026-09-22
-   * bug class (783991a, 47def85).
+   * bug class (783991a, 47def85). `frontModel` is 3.5-lite except on the verbal redirect, whose round
+   * starts with the model the redirect names (2026-09-30); the back is always the other Flash Lite.
    */
   private async * streamGeminiWithHedge(
     userMessage: string,
     imagePaths: string[] | undefined,
     systemInstruction: string,
+    frontModel: string,
   ): AsyncGenerator<string, void, unknown> {
-    const FRONT = GEMINI_FLASH_FALLBACK_MODEL, BACK = GEMINI_FLASH_MODEL;
+    const FRONT = frontModel, BACK = frontModel === GEMINI_FLASH_FALLBACK_MODEL ? GEMINI_FLASH_MODEL : GEMINI_FLASH_FALLBACK_MODEL;
     const triggerMs = verbalHedgeTriggerMs();
     const t0 = Date.now();
     const since = () => Date.now() - t0;

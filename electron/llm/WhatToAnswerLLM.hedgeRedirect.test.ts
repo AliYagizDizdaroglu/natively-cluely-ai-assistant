@@ -1,0 +1,86 @@
+// The verbal redirect under the hedge (the default since f745d7e): the real WhatToAnswerLLM over the real
+// LLMHelper, only the Gemini SDK stubbed (the harness of WhatToAnswerLLM.answeringModel.test.ts). When the
+// hedge's winner dies before any of its words clear the filters, withVerbalFallback redirects to "the Flash
+// Lite that did NOT just fail": that model must be the one the SDK is asked next, and the one the log names.
+// Found by the Opus review of feat/whole-turn-answers (2026-09-30, hedgeCues cases D and D3).
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+vi.mock('electron', () => ({
+    app: { getPath: vi.fn(() => 'C:/tmp'), getName: vi.fn(() => 'test'), on: vi.fn() },
+    safeStorage: { isEncryptionAvailable: () => false, encryptString: (s: string) => Buffer.from(s), decryptString: (b: Buffer) => b.toString() },
+    ipcMain: { handle: vi.fn(), on: vi.fn() },
+}));
+
+/**
+ * The SDK per call, in call order: 'error' is a 503 before any token (the request itself rejects, as the
+ * SDK's does), { thenFail } streams its chunks and then drops the connection, anything else is the chunks.
+ */
+const plan: Array<'error' | string[] | { thenFail: string[] }> = [];
+const generateContentStream = vi.fn(async (_params: { model: string }) => {
+    const step = plan[generateContentStream.mock.calls.length - 1] ?? ['unplanned call'];
+    if (step === 'error') throw new Error('got status: 503 Service Unavailable');
+    const streamed = step;   // typed without 'error', which the closure below would otherwise forget
+    async function* stream() {
+        if ('thenFail' in streamed) {
+            for (const text of streamed.thenFail) yield { text: () => text };
+            throw new Error('socket hang up');
+        }
+        for (const text of streamed) yield { text: () => text };
+    }
+    return stream();
+});
+vi.mock('@google/genai', () => ({
+    GoogleGenAI: vi.fn().mockImplementation(() => ({ models: { generateContentStream } })),
+}));
+
+import { LLMHelper } from '../LLMHelper';
+import { WhatToAnswerLLM } from './WhatToAnswerLLM';
+import { VERBAL_PRIMARY_MODEL_ENV } from './verbalPrimaryModel';
+
+const TECHNICAL = { intent: 'general', confidence: 0.9, answerShape: '' } as any;
+const asked = () => generateContentStream.mock.calls.map((c) => c[0].model);
+const named = (chunks: string[]) => chunks.flatMap((c) => [...c.matchAll(/__model_source:([^_]+)__/g)].map((m) => m[1]));
+const spoken = (chunks: string[]) => chunks.join('').replace(/__model_source:[^_]*__/g, '').trim();
+
+async function drain(gen: AsyncGenerator<string>): Promise<string[]> {
+    const chunks: string[] = [];
+    for await (const chunk of gen) chunks.push(chunk);
+    return chunks;
+}
+
+const ENV = ['NATIVELY_VERBAL_HEDGE', 'NATIVELY_VERBAL_HEDGE_TRIGGER_MS', VERBAL_PRIMARY_MODEL_ENV, 'NATIVELY_GEMINI_THINKING_LEVEL'];
+const saved = Object.fromEntries(ENV.map((k) => [k, process.env[k]]));
+beforeEach(() => {
+    generateContentStream.mockClear();
+    plan.length = 0;
+    for (const k of ENV) delete process.env[k];   // NATIVELY_VERBAL_HEDGE unset = ON, the shipped default
+});
+afterEach(() => {
+    for (const k of ENV) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+});
+
+describe('the verbal redirect under the hedge', () => {
+    it('the winner 3.5-lite dies before its first words clear the filters: the redirect asks 3.1-lite first, the model its log line names', async () => {
+        // 'The' is still in filterCodeFences' 3-character carry when the socket drops: the reader saw nothing.
+        plan.push({ thenFail: ['The'] }, ['The redirect answered.']);
+        const warn = vi.spyOn(console, 'warn');
+        try {
+            const chunks = await drain(new WhatToAnswerLLM(new LLMHelper('fake-gemini-key')).generateStream('How would you shard this?', undefined, TECHNICAL));
+            const redirect = warn.mock.calls.map((c) => c.join(' ')).find((l) => l.includes('redirecting to'));
+            expect(redirect).toMatch(/verbal primary failed before first token \(socket hang up\) — redirecting to gemini-3\.1-flash-lite$/);
+            expect(asked()).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
+            expect(spoken(chunks)).toBe('The redirect answered.');
+            expect(named(chunks).at(-1)).toBe('gemini-3.1-flash-lite (hedge)');
+        } finally {
+            warn.mockRestore();
+        }
+    });
+
+    it("the redirect's front 3.1-lite 503s before its first token: the round's back is 3.5-lite, started at once", async () => {
+        plan.push({ thenFail: ['The'] }, 'error', ['The back answered.']);
+        const chunks = await drain(new WhatToAnswerLLM(new LLMHelper('fake-gemini-key')).generateStream('How would you shard this?', undefined, TECHNICAL));
+        expect(asked()).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite']);
+        expect(spoken(chunks)).toBe('The back answered.');
+        expect(named(chunks).at(-1)).toBe('gemini-3.5-flash-lite (hedge)');
+    });
+});

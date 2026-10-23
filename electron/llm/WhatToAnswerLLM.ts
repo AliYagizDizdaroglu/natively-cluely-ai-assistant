@@ -439,12 +439,14 @@ ANSWER SHAPE: ${intentResult.answerShape}
                                 fallbackModel = answering === GEMINI_FLASH_FALLBACK_MODEL ? GEMINI_FLASH_MODEL : GEMINI_FLASH_FALLBACK_MODEL;
                                 return fallbackModel;
                             },
+                            // primaryFirst: under the hedge too, the model named here is asked first.
                             (model) => filteredAndNamed(
                                 this.llmHelper.streamVerbalWithGeminiFlash(
                                     fullMessage,
                                     verbalPrompt,
                                     undefined,
                                     model,
+                                    true,
                                 ),
                             ),
                         ),

@@ -21,7 +21,8 @@ export const DEFAULT_HEDGE_TRIGGER_MS = 5000;
 
 // Unset means ON; only an explicit '0' opts out.
 // With the hedge on, NATIVELY_VERBAL_PRIMARY_MODEL (the two Flash Lites only)
-// changes nothing about which model answers: the hedge takes either alike.
+// changes nothing about which model answers: the hedge takes either alike, except that
+// after both legs fail, the pre-token redirect starts with the Flash Lite it does not name.
 export function verbalHedgeEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
     const raw = env[VERBAL_HEDGE_ENV]?.trim();
     if (!raw || raw === '1') return true;
