@@ -924,6 +924,87 @@ describe('stripCueBlock — early close (spec 2026-09-30 cue-early-close): the b
     });
 });
 
+describe('a closing __CUES__ line inside the cue block (2026-10-23, flight r3 RH15)', () => {
+    const CUES = ['Recommendation model dropped conversion', 'Added caching and latency guardrails'];
+    const BLOCK = `__CUES__\n1| ${CUES[0]}\n2| ${CUES[1]}\n`;
+    const ANSWER = 'At Pandora, we shipped a caching layer. Latency fell by half.';
+    const RH15 = `${BLOCK}__CUES__\n${ANSWER}`;
+
+    async function runPieces(chunks: string[]): Promise<{ out: string; cues: string[] | null; calls: number }> {
+        let cues: string[] | null = null, calls = 0, out = '';
+        async function* source() { for (const c of chunks) yield c; }
+        for await (const p of stripCueBlock(source(), (x) => { cues = x; calls++; })) out += p;
+        return { out, cues, calls };
+    }
+
+    it('extractCues: the closing sentinel is consumed, the prose starts at the answer', () => {
+        expect(extractCues(RH15)).toEqual({ cues: CUES, prose: ANSWER });
+    });
+    it('extractCues: CRLF and spaces around the closing sentinel line', () => {
+        const crlf = RH15.replace(/\n/g, '\r\n');
+        const r = extractCues(crlf);
+        expect(r.cues).toEqual(CUES);
+        expect(r.prose).toBe(ANSWER);
+        expect(extractCues(`${BLOCK}  __CUES__  \n${ANSWER}`)).toEqual({ cues: CUES, prose: ANSWER });
+    });
+    it('stripCueBlock: split at every index into two chunks, joined output has no sentinel and equals extractCues', async () => {
+        for (let k = 0; k <= RH15.length; k++) {
+            const { out, cues, calls } = await runPieces([RH15.slice(0, k), RH15.slice(k)]);
+            expect(out, `split ${k}`).toBe(ANSWER);
+            expect(cues, `split ${k}`).toEqual(CUES);
+            expect(calls, `split ${k}`).toBe(1);
+        }
+    });
+    it('stripCueBlock: char by char', async () => {
+        const { out, cues, calls } = await runPieces([...RH15]);
+        expect(out).not.toContain('__CUES__');
+        expect(out).toBe(extractCues(RH15).prose);
+        expect(cues).toEqual(CUES);
+        expect(calls).toBe(1);
+    });
+    it('stripCueBlock: a chunk boundary inside the closing sentinel', async () => {
+        const { out, cues } = await runPieces([`${BLOCK}__CU`, `ES__\n${ANSWER}`]);
+        expect(out).toBe(ANSWER);
+        expect(cues).toEqual(CUES);
+    });
+    it('a prose line that merely starts with __ right after the cues is released intact', async () => {
+        const text = `${BLOCK}__init__ is a method that sets up the object.`;
+        expect(extractCues(text).prose).toBe('__init__ is a method that sets up the object.');
+        for (const size of [1, 2, 3, 500]) {
+            const { out, cues } = await runCues(text, size);
+            expect(out, `size ${size}`).toBe('__init__ is a method that sets up the object.');
+            expect(cues).toEqual(CUES);
+        }
+    });
+    it('a stream that ends on an incomplete closing sentinel releases it as prose, as extractCues does', async () => {
+        const text = `${BLOCK}__CUE`;
+        const { out } = await runPieces([...text]);
+        expect(out).toBe(extractCues(text).prose);
+        expect(out).toBe('__CUE');
+    });
+    it('a sentinel after the prose has begun stays in the prose', async () => {
+        const text = `${BLOCK}${ANSWER}\n__CUES__\nMore.`;
+        expect(extractCues(text).prose).toBe(`${ANSWER}\n__CUES__\nMore.`);
+        expect((await runCues(text, 3)).out).toBe(`${ANSWER}\n__CUES__\nMore.`);
+    });
+    it('fuzz: any chunking of generated texts with and without closing sentinels equals extractCues', async () => {
+        let s = 12345;
+        const rnd = (n: number) => { s = (s * 1103515245 + 12345) & 0x7fffffff; return s % n; };
+        const parts = ['__CUES__\n', '1| alpha\n', '2| beta gamma\n', '\n', '__CUES__\n', '  __CUES__ \r\n', '__CU', 'Prose here.', '__init__ x\n', '3 things matter\n', '1|', '\r\n', '__'];
+        for (let n = 0; n < 400; n++) {
+            let text = rnd(2) ? '__CUES__\n' : '';
+            for (let j = rnd(7); j > 0; j--) text += parts[rnd(parts.length)];
+            const chunks: string[] = [];
+            for (let i = 0; i < text.length;) { const len = 1 + rnd(5); chunks.push(text.slice(i, i + len)); i += len; }
+            const r = await runPieces(chunks);
+            const e = extractCues(text);
+            expect(r.out, JSON.stringify(text)).toBe(e.prose);
+            expect(r.cues, JSON.stringify(text)).toEqual(e.cues);
+            expect(r.calls).toBe(1);
+        }
+    });
+});
+
 describe('trimCues — the cue block as DISPLAYED: notation cleaned, then at most 3 lines of 5 words (spec 2026-09-30)', () => {
     const L = 3, W = 5;
     // The 2026-09-30 smoke's S1Q09 block: 8 lines for 8 named Azure components.
