@@ -2690,9 +2690,7 @@ Provide only the answer, nothing else.`;
                       ${msg.role === 'interviewer'
                                                     ? 'overlay-text-muted italic pl-0 text-[13px]'
                                                     : ''
-                                                }
-                      ${isCutLive ? 'opacity-60' : ''}
-                    `}>
+                                                }                    `}>
                                                 {msg.role === 'interviewer' && (
                                                     <div className="flex items-center gap-1.5 mb-1 text-[10px] font-medium uppercase tracking-wider overlay-text-muted">
                                                         Interviewer
@@ -2718,11 +2716,14 @@ Provide only the answer, nothing else.`;
                                                 {msg.role === 'system' && msg.label && (
                                                     <div className="mb-1 pr-7 text-[11px] font-semibold overlay-text-muted">{msg.label}</div>
                                                 )}
+                                                {/* Only the answer (cues + text + marker) dims; the copy button and metrics bar keep full opacity. `contents` keeps the layout of the un-cut case. */}
+                                                <div data-answer-body="true" className={isCutLive ? 'opacity-60' : 'contents'}>
                                                 {msg.role === 'system' && msg.cues && msg.cues.length > 0 && (
                                                     <CueBlock cues={msg.cues} className={`mb-2 pb-2 border-b ${isLightTheme ? 'border-black/10' : 'border-white/10'}`} />
                                                 )}
                                                 {renderMessageText(msg)}
-                                                {isCutLive && <span> … (cut off)</span>}
+                                                {isCutLive && <div className="mt-1">… (cut off)</div>}
+                                                </div>
                                                 {msg.role === 'system' && msg.metrics && (
                                                     <MessageMetricsBar metrics={msg.metrics} className="mt-2" />
                                                 )}
