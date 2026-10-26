@@ -2665,6 +2665,9 @@ Provide only the answer, nothing else.`;
                                             : isCodeMsg
                                                 ? 'max-w-[85%] px-4 py-3'
                                                 : 'max-w-[85%] px-4 py-3';
+                                        // A Live answer with a "(full answer)" append for its turn was cut: keep its text, dim it, mark it.
+                                        const isCutLive = msg.origin === 'live' && msg.turnId != null
+                                            && messages.some((m) => m.append === true && m.turnId === msg.turnId);
                                         return (
                                         <div
                                             key={msg.id}
@@ -2688,6 +2691,7 @@ Provide only the answer, nothing else.`;
                                                     ? 'overlay-text-muted italic pl-0 text-[13px]'
                                                     : ''
                                                 }
+                      ${isCutLive ? 'opacity-60' : ''}
                     `}>
                                                 {msg.role === 'interviewer' && (
                                                     <div className="flex items-center gap-1.5 mb-1 text-[10px] font-medium uppercase tracking-wider overlay-text-muted">
@@ -2718,6 +2722,7 @@ Provide only the answer, nothing else.`;
                                                     <CueBlock cues={msg.cues} className={`mb-2 pb-2 border-b ${isLightTheme ? 'border-black/10' : 'border-white/10'}`} />
                                                 )}
                                                 {renderMessageText(msg)}
+                                                {isCutLive && <span> … (cut off)</span>}
                                                 {msg.role === 'system' && msg.metrics && (
                                                     <MessageMetricsBar metrics={msg.metrics} className="mt-2" />
                                                 )}
