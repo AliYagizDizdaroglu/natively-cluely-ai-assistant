@@ -178,6 +178,9 @@ describe('NativelyInterface answer handlers', () => {
             liveQ();
             tok({ token: 'Two.', origin: 'live' });
             fin({ answer: 'Two.', origin: 'live' });
+            // an append with no turnId must not match the turnId-less Live bubbles (undefined === undefined)
+            tok({ token: 'Full', origin: 'pipeline', append: true, label: '(full answer)' });
+            fin({ answer: 'Full', origin: 'pipeline', append: true });
             expect(count('(cut off)')).toBe(0);
         });
     });
