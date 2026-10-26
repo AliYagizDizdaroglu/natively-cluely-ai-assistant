@@ -97,6 +97,55 @@ describe('NativelyInterface answer handlers', () => {
         expect(b[1]).toContain('Gemini Flash 3.1');
     });
 
+    describe('cut Live marker', () => {
+        const CUT = '… (cut off)';
+        /** The bubble element (the one carrying the dim/undim class) that contains the given text. */
+        const bubbleOf = (needle: string) => {
+            const el = Array.from(document.querySelectorAll('div')).filter((d) => (d.textContent ?? '').includes(needle) && d.className.includes('whitespace-pre-wrap'));
+            return el[el.length - 1];
+        };
+        const live = (turnId: number, answer: string) => {
+            liveQ();
+            src('gemini-3.8-live', turnId);
+            tok({ token: answer, turnId, origin: 'live' });
+            fin({ answer, turnId, origin: 'live' });
+        };
+        const append = (turnId: number, answer: string) => {
+            tok({ token: answer, turnId, origin: 'pipeline', append: true, label: '(full answer)' });
+            fin({ answer, turnId, origin: 'pipeline', append: true });
+        };
+
+        it('(a) case C: the Live bubble is dimmed and marked; the "(full answer)" bubble is not', () => {
+            render(<NativelyInterface />);
+            live(7, 'Live answer.');
+            append(7, 'Full text');
+            expect(count(CUT)).toBe(1);
+            const liveBubble = bubbleOf('Live answer.');
+            expect(liveBubble.textContent).toContain(CUT);
+            expect(liveBubble.className).toContain('opacity-60');
+            const full = bubbleOf('Full text');
+            expect(full.textContent).not.toContain('(cut off)');
+            expect(full.className).not.toContain('opacity-60');
+        });
+
+        it('(b) a Live answer with no append is not marked or dimmed', () => {
+            render(<NativelyInterface />);
+            live(8, 'Live answer.');
+            expect(count('(cut off)')).toBe(0);
+            expect(bubbleOf('Live answer.').className).not.toContain('opacity-60');
+        });
+
+        it('(c) with two turns and one append, only that turn\'s Live bubble is marked', () => {
+            render(<NativelyInterface />);
+            live(1, 'First live.');
+            live(2, 'Second live.');
+            append(2, 'Second full');
+            expect(count('(cut off)')).toBe(1);
+            expect(bubbleOf('First live.').textContent).not.toContain('(cut off)');
+            expect(bubbleOf('Second live.').textContent).toContain(CUT);
+        });
+    });
+
     it('case E, final-only: a replace final after a finished Live answer leaves one bubble, no header, and a bar that is not Live', () => {
         render(<NativelyInterface />);
         liveQ();
