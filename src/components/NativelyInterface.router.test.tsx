@@ -122,17 +122,20 @@ describe('NativelyInterface answer handlers', () => {
             expect(count(CUT)).toBe(1);
             const liveBubble = bubbleOf('Live answer.');
             expect(liveBubble.textContent).toContain(CUT);
-            expect(liveBubble.className).toContain('opacity-60');
+            // the dim sits on the answer body, not on the bubble root (copy button and metrics bar stay full)
+            expect(liveBubble.className).not.toContain('opacity-60');
+            expect(liveBubble.querySelector('[data-answer-body]')!.className).toContain('opacity-60');
+            expect(liveBubble.querySelector('[data-answer-body]')!.textContent).toContain(CUT);
             const full = bubbleOf('Full text');
             expect(full.textContent).not.toContain('(cut off)');
-            expect(full.className).not.toContain('opacity-60');
+            expect(full.querySelector('[data-answer-body]')!.className).not.toContain('opacity-60');
         });
 
         it('(b) a Live answer with no append is not marked or dimmed', () => {
             render(<NativelyInterface />);
             live(8, 'Live answer.');
             expect(count('(cut off)')).toBe(0);
-            expect(bubbleOf('Live answer.').className).not.toContain('opacity-60');
+            expect(bubbleOf('Live answer.').querySelector('[data-answer-body]')!.className).not.toContain('opacity-60');
         });
 
         it('(c) with two turns and one append, only that turn\'s Live bubble is marked', () => {
@@ -143,6 +146,39 @@ describe('NativelyInterface answer handlers', () => {
             expect(count('(cut off)')).toBe(1);
             expect(bubbleOf('First live.').textContent).not.toContain('(cut off)');
             expect(bubbleOf('Second live.').textContent).toContain(CUT);
+        });
+
+        it('(d) the append arrives while the Live bubble is still streaming: the Live bubble is marked', () => {
+            render(<NativelyInterface />);
+            liveQ();
+            src('gemini-3.8-live', 3);
+            tok({ token: 'Live part', turnId: 3, origin: 'live' });
+            append(3, 'Full text');
+            expect(count(CUT)).toBe(1);
+            expect(bubbleOf('Live part').textContent).toContain(CUT);
+            expect(bubbleOf('Full text').textContent).not.toContain('(cut off)');
+        });
+
+        it('(e) a replace token after the append removes the Live bubble and the marker', () => {
+            render(<NativelyInterface />);
+            live(4, 'Live answer.');
+            append(4, 'Full text');
+            expect(count(CUT)).toBe(1);
+            tok({ token: 'Replacement.', replace: true, turnId: 4, origin: 'pipeline' });
+            fin({ answer: 'Replacement.', replace: true, turnId: 4, origin: 'pipeline' });
+            expect(count('(cut off)')).toBe(0);
+            expect(count('Replacement.')).toBe(1);
+        });
+
+        it('(f) two answers with no turnId are never marked', () => {
+            render(<NativelyInterface />);
+            liveQ();
+            tok({ token: 'One.', origin: 'live' });
+            fin({ answer: 'One.', origin: 'live' });
+            liveQ();
+            tok({ token: 'Two.', origin: 'live' });
+            fin({ answer: 'Two.', origin: 'live' });
+            expect(count('(cut off)')).toBe(0);
         });
     });
 
