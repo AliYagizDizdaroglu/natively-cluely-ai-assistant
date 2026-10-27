@@ -845,4 +845,22 @@ describe('RouterArbiter: eviction bounds the turn map by age, dispatched or not'
     expect(h.a.pipelineDecided(500)).toBe(false);
     expect(retained(h)).toBeLessThanOrEqual(KEEP);
   });
+
+  it('a dispatched turn still pending holds its tokens after 60 later undispatched turns', () => {
+    const h = boot(); dispatch(h, Q, 1, Q);
+    for (let i = 2; i <= 61; i++) { h.a.turnOpened(i, Q + i); h.a.turnClosed(i, Q + i); }
+    const before = h.sent.length;
+    h.a.forward(tok(1, 'Held '));
+    expect(h.sent.length).toBe(before);          // still pending: held, not sent through as "unknown"
+    expect(h.a.pipelineDecided(1)).toBe(false);
+  });
+
+  it('the just-created turn is kept when every older turn is in flight', () => {
+    const h = boot();
+    for (let i = 1; i <= 50; i++) { h.a.turnOpened(i, Q); h.a.turnDispatched(i, Q, Q, 'vad'); }
+    h.a.turnOpened(51, Q);
+    const before = h.sent.length;
+    h.a.forward(tok(51, 'x'));
+    expect(h.sent.length).toBe(before);
+  });
 });
