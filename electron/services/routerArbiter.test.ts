@@ -804,3 +804,45 @@ describe('RouterArbiter: fix4 (R2) replace only when this turn has visible text'
     expect(sigs(h)).toContain('tok:New |pipeline|replace@1');
   });
 });
+
+describe('RouterArbiter: eviction bounds the turn map by age, dispatched or not', () => {
+  const KEEP = 50;   // routerArbiter.ts KEEP_TURNS
+  const retained = (h: H): number => (h.a as unknown as { turns: unknown[] }).turns.length;
+  /** Turns the turn machine opens and closes without ever dispatching (small talk). */
+  const smallTalk = (h: H, from: number, to: number) => {
+    for (let i = from; i <= to; i++) { h.a.turnOpened(i, i * 10); h.a.turnClosed(i, i * 10 + 5); }
+  };
+  /** An undispatched turn still known to the arbiter holds a pipeline token; an unknown one lets it through. */
+  const known = (h: H, id: number): boolean => {
+    const before = h.sent.length;
+    h.a.forward(tok(id, 'x'));
+    return h.sent.length === before;
+  };
+
+  it('120 undispatched turns leave at most KEEP_TURNS retained', () => {
+    const h = harness(); smallTalk(h, 1, 120);
+    expect(retained(h)).toBeLessThanOrEqual(KEEP);
+  });
+
+  it('the oldest undispatched turn goes first: the newest KEEP_TURNS stay, the one before them is gone', () => {
+    const h = harness(); smallTalk(h, 1, 120);
+    expect(known(h, 120)).toBe(true);
+    expect(known(h, 120 - KEEP + 1)).toBe(true);
+    expect(known(h, 120 - KEEP)).toBe(false);
+    expect(known(h, 1)).toBe(false);
+  });
+
+  it('a recent decided turn survives its written line among many older undispatched turns', () => {
+    const h = harness(); smallTalk(h, 1, 100);
+    h.go(Q - 4000); h.a.setRouterUp(true, 0); h.a.turnOpened(500, Q - 4000);
+    dispatch(h, Q, 500, Q);
+    h.go(Q + 500); h.a.routerTurn(rt(1, `${words(10)} `, Q + 500, done(Q + 900)));
+    smallTalk(h, 101, 130);
+    expect(h.a.pipelineDecided(500)).toBe(false);     // known and decided Live, not "unknown"
+    h.go(Q + 1000); h.a.forward(fin(500, words(10))); h.a.forward(end(500));
+    h.go(Q + 1500);
+    expect(h.diag.some((l) => l.startsWith('[Router] turn=500 '))).toBe(true);   // its line is out
+    expect(h.a.pipelineDecided(500)).toBe(false);
+    expect(retained(h)).toBeLessThanOrEqual(KEEP);
+  });
+});

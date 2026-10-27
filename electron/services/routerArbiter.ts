@@ -485,13 +485,17 @@ export class RouterArbiter {
       liveCaptured: false, shadowCaptured: false, appendedCaptured: false, appendLabelPending: true, sent: 0, visible: false,
     };
     this.turns.push(t);
+    this.evict(t);
     return t;
   }
 
-  /** Drop the oldest turns whose line is written, beyond KEEP_TURNS. */
-  private evict(): void {
+  /**
+   * Drop the oldest finished turns beyond KEEP_TURNS. Finished = line written, or never dispatched (no line will ever be
+   * written for it: small talk). A dispatched turn without its line is in flight (timers, held output) and stays; `keep` is the turn just created.
+   */
+  private evict(keep?: Turn): void {
     while (this.turns.length > KEEP_TURNS) {
-      const i = this.turns.findIndex((x) => x.lineWritten);
+      const i = this.turns.findIndex((x) => x !== keep && (x.lineWritten || x.dispatchedAt === null));
       if (i < 0) break;
       this.turns.splice(i, 1);
     }
