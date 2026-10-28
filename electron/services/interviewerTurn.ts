@@ -66,7 +66,9 @@ export interface TurnOptions {
 /** What detected() did to a turn, for main's log lines; absent for everything else. */
 export type DetectedOutcome =
     | { outcome: 'declined'; finals: number; turn: number }
-    | { outcome: 'revived'; score: number; finals: number; turn: number };
+    | { outcome: 'revived'; score: number; finals: number; turn: number }
+    /** the positive did not fit: the parked turn `turn` was closed (not-a-question) and a fresh one opened. A parked turn that went stale and was replaced inside reopenIfStale stays silent, as a stale dispatched turn does today. */
+    | { outcome: 'stepped-aside'; turn: number };
 
 /** A positive revives a declined turn when it quotes at least half the finals' content words (questionReconcile's MATCH) and shares at least 2. */
 const REVIVE_FIT = 0.5;
@@ -322,6 +324,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
                 return { outcome: 'declined', finals: t.finals.length, turn: t.id };
             }
             let revived: DetectedOutcome | undefined;
+            let steppedAside: DetectedOutcome | undefined;
             if (t.declined) {
                 // A fresh positive on a parked turn: revive it if it quotes the turn's finals, else step aside.
                 const joined = t.finals.map((f) => f.text).join(' ');
@@ -333,16 +336,23 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
                     revived = { outcome: 'revived', score, finals: t.finals.length, turn: t.id };
                 } else {
                     // The claim a Live ear just made (liveClaim ran first) belongs to the fresh turn, not the one stepped aside from.
-                    const carried = source === 'live' && claim !== undefined && t.live[t.live.length - 1] === claim ? t.live.pop() : undefined;
+                    const carried = source === 'live' && claim !== undefined && t.live[t.live.length - 1] === claim.trim() ? t.live.pop() : undefined;
+                    const wasSpeaking = t.speaking;
+                    const steppedFrom = t.id;
                     close(t, at);
                     t = open(at);
-                    if (carried !== undefined) { t.live.push(carried); t.lastSpeechAt = at; }
+                    // A voice that is on stays on: the VAD sends no new transition until it stops, so a fresh turn
+                    // that did not know would see quiet and dispatch mid-question (what the flag off does: the turn
+                    // closed at the verdict and the later speech(true) opened this one already speaking).
+                    if (wasSpeaking) { t.speaking = true; t.vadSeen = true; }
+                    if (carried !== undefined) { t.live.push(carried); if (!t.vadSeen) t.lastSpeechAt = at; }
+                    steppedAside = { outcome: 'stepped-aside', turn: steppedFrom };
                 }
             }
             t.detected = true;
             t.detectedAt = at;
             if (verdict === 'not-a-question') t.notAQuestion = true;
-            return revived;
+            return revived ?? steppedAside;
         },
 
         candidateSpoke(at: number): void {

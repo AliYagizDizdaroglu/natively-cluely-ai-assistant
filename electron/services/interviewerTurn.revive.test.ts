@@ -77,6 +77,8 @@ describe('main.ts wiring (source pin: main.ts is not unit-testable)', () => {
     });
     it('passes the detection text to the machine and logs the declined and revived lines', () => {
         expect(src).toContain("this.turn.detected(d.source, now, undefined, undefined, undefined, undefined, d.source === 'live' ? (d.liveText ?? d.question) : d.question)");
+        expect(src).toContain("out.outcome === 'stepped-aside'");
+        expect(src).toContain('console.log(`[Main] turn: close reason=not-a-question`)');
         expect(src).toContain('[Main] turn: declined finals=${out.finals} turn=${out.turn}');
         expect(src).toContain('[Main] turn: revived source=${d.source} score=${out.score.toFixed(2)} finals=${out.finals} turn=${out.turn}');
     });
@@ -171,6 +173,102 @@ describe('turn revive (flag on)', () => {
         const { turn, id } = statementDeclined();
         turn.detected('whisper', T + 3000, undefined, undefined, undefined, undefined, 'Which background?');
         expect(turn.snapshot().id).not.toBe(id);
+    });
+
+    it('RV10 (F1): a step-aside while the voice is on keeps the fresh turn speaking: no dispatch mid-question', () => {
+        const { turn } = statementDeclined();
+        turn.speech(true, T + 2500);
+        turn.liveClaim('Tell me about weekends and hobbies', T + 3400);
+        turn.detected('live', T + 3400);
+        expect(turn.snapshot()).toMatchObject({ speaking: true, live: 1 });
+        expect(turn.tick(T + 7100)).toEqual({ kind: 'hold', reason: 'speaking' });
+    });
+
+    it('RV10b (F1): the same sequence with the flag off holds speaking too (the baseline the fix matches)', () => {
+        const turn = mk(false);
+        turn.final(STATEMENT, T);
+        turn.speech(false, T + 300);
+        const c = turn.tick(T + 1500);
+        turn.detected('whisper', T + 2000, 'not-a-question', (c as any).turn, 1, 0);
+        turn.tick(T + 2000);
+        turn.speech(true, T + 2500);
+        turn.liveClaim('Tell me about weekends and hobbies', T + 3400);
+        turn.detected('live', T + 3400);
+        expect(turn.tick(T + 7100)).toEqual({ kind: 'hold', reason: 'speaking' });
+    });
+
+    it('RV11 (F2): a step-aside is reported to main, naming the closed turn', () => {
+        const { turn, id } = statementDeclined();
+        const r = turn.detected('whisper', T + 3400, undefined, undefined, undefined, undefined, 'Tell me about weekends and hobbies');
+        expect(r).toEqual({ outcome: 'stepped-aside', turn: id });
+    });
+
+    it('RV12 (F3): the fit threshold: 2 shared words of 6 step aside, exactly 0.5 with 2 shared revives, a long superset claim steps aside', () => {
+        const fit = (claim: string) => {
+            const { turn, id } = statementDeclined();
+            const r = turn.detected('whisper', T + 3000, undefined, undefined, undefined, undefined, claim);
+            return { r, same: turn.snapshot().id === id };
+        };
+        // STATEMENT content words: thanks that gives good picture your background
+        const low = fit('good picture alpha bravo charlie delta');
+        expect(low.same).toBe(false);
+        expect(low.r).toMatchObject({ outcome: 'stepped-aside' });
+        const half = fit('good picture alpha bravo');
+        expect(half.same).toBe(true);
+        expect(half.r).toMatchObject({ outcome: 'revived', score: 0.5 });
+        const superset = fit('thanks that gives good picture your background alpha bravo charlie delta echo foxtrot golf hotel');
+        expect(superset.same).toBe(false);
+    });
+
+    it('RV13 (F7): a second decline after a rejoin and re-classify parks the turn again with a new clock', () => {
+        const { turn, id } = statementDeclined();
+        turn.final('So how would you shard that table?', T + 4000);
+        turn.speech(false, T + 4200);
+        const c = turn.tick(T + 5400);
+        expect(c).toMatchObject({ kind: 'classify', finals: 2 });
+        const r = turn.detected('whisper', T + 6000, 'not-a-question', (c as any).turn, 2, 0);
+        expect(r).toMatchObject({ outcome: 'declined', finals: 2, turn: id });
+        expect(turn.tick(T + 6000)).toMatchObject({ kind: 'hold' });
+        expect(drain(turn, T + 6000, T + 30000).map((o) => o.at)).toEqual([T + 14000]);
+    });
+
+    it('RV14 (F7): rejoin, then a "question" verdict, dispatches the grown text', () => {
+        const { turn, id } = statementDeclined();
+        turn.final('So how would you shard that table?', T + 4000);
+        turn.speech(false, T + 4200);
+        const c = turn.tick(T + 5400);
+        turn.detected('whisper', T + 5800, 'question', (c as any).turn, 2, 0);
+        const d = turn.tick(T + 5800);
+        expect(d).toMatchObject({ kind: 'dispatch', finals: 2 });
+        expect((d as any).text).toContain('shard that table');
+        expect(turn.snapshot().id).toBe(id);
+    });
+
+    it('RV15 (F7): reset while declined forgets the turn', () => {
+        const { turn } = statementDeclined();
+        turn.reset();
+        expect(turn.snapshot().open).toBe(false);
+        expect(turn.tick(T + 3000)).toEqual({ kind: 'idle' });
+    });
+
+    it('RV16 (F7): a candidate interruption while declined closes the turn as candidate', () => {
+        const { turn } = statementDeclined();
+        turn.candidateSpoke(T + 3000);
+        expect(turn.tick(T + 3000)).toEqual({ kind: 'close', reason: 'candidate' });
+    });
+
+    it('RV17 (F7): a positive after the expiry but before the tick opens a fresh turn (today\'s path)', () => {
+        const { turn, id } = statementDeclined();
+        turn.detected('whisper', T + 12000, undefined, undefined, undefined, undefined, STATEMENT);
+        expect(turn.snapshot().id).not.toBe(id);
+        expect(turn.snapshot()).toMatchObject({ finals: 0, detected: true });
+    });
+
+    it('RV18 (F8): a Live claim with surrounding whitespace is still carried to the fresh turn', () => {
+        const { turn } = statementDeclined();
+        turn.liveClaim('  Tell me about weekends and hobbies  ', T + 3400);
+        turn.detected('live', T + 3400, undefined, undefined, undefined, undefined, '  Tell me about weekends and hobbies  ');
+        expect(turn.snapshot()).toMatchObject({ finals: 0, live: 1, detected: true });
     });
 
     it('RV9: the outcome of detected() names what happened, for the log lines', () => {
