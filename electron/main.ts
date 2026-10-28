@@ -2185,6 +2185,7 @@ export class AppState {
       if (d.source === 'live') this.turn.liveClaim(d.liveText ?? d.question, now);
       // The text lets a parked ("declined") turn tell whether this positive quotes it (turn revive); the machine ignores it otherwise.
       const out = this.turn.detected(d.source, now, undefined, undefined, undefined, undefined, d.source === 'live' ? (d.liveText ?? d.question) : d.question);
+      if (out && out.outcome === 'stepped-aside') console.log(`[Main] turn: close reason=not-a-question`);
       if (out && out.outcome === 'revived') console.log(`[Main] turn: revived source=${d.source} score=${out.score.toFixed(2)} finals=${out.finals} turn=${out.turn}`);
       // R26: liveClaim/detected may have silently replaced a stale turn (reopenIfStale) —
       // sync before merging this detection in, so a fresh turn's state is not carried

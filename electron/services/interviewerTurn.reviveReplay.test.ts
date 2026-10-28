@@ -52,7 +52,7 @@ describe.skipIf(runs.length === 0)('RP3: every whole-turn run since 2026-10-12, 
         const items = (JSON.parse(fs.readFileSync(path.join(RUNS, run, 'interview60.timeline.json'), 'utf8')).items) as { id: string; playedAt: number; clipSecs: number }[];
         const off = replayLogEvents(ev, { revive: false });
         const on = replayLogEvents(ev, { revive: true });
-        const newDoubles: string[] = [], unexplained: string[] = [], reviveTwice: string[] = [];
+        const newDoubles: string[] = [], unexplained: string[] = [], reviveTwice: string[] = [], statementGains: string[] = [], revivedIds: string[] = [];
         let revived = 0, differing = 0;
         items.forEach((it, k) => {
             const from = it.playedAt - 2000, to = (items[k + 1]?.playedAt ?? it.playedAt + it.clipSecs * 1000 + 90_000) - 2000;
@@ -60,11 +60,14 @@ describe.skipIf(runs.length === 0)('RP3: every whole-turn run since 2026-10-12, 
             const a = mine(off), b = mine(on);
             const rv = on.outcomes.filter((o) => o.at >= from && o.at < to && o.o.outcome === 'revived').length;
             revived += rv;
+            if (rv > 0) revivedIds.push(it.id);
+            if (/^ST/.test(it.id) && b.length > a.length) statementGains.push(it.id);   // a statement item must never gain an answer
             if (b.length > 1 && a.length <= 1) newDoubles.push(it.id);
             if (rv > 1) reviveTwice.push(it.id);
             if (JSON.stringify(a) !== JSON.stringify(b)) { differing++; if (rv === 0) unexplained.push(it.id); }
         });
-        console.log(`RP3 ${run}: items=${items.length} dispatches off=${off.decisions.filter((o) => o.d.kind === 'dispatch').length} on=${on.decisions.filter((o) => o.d.kind === 'dispatch').length} revived=${revived} differing items=${differing} new doubles=${newDoubles.length}`);
+        console.log(`RP3 ${run}: items=${items.length} dispatches off=${off.decisions.filter((o) => o.d.kind === 'dispatch').length} on=${on.decisions.filter((o) => o.d.kind === 'dispatch').length} revived=${revived} differing items=${differing} new doubles=${newDoubles.length} revived items=[${revivedIds.join(',')}]`);
+        expect(statementGains).toEqual([]);
         expect(newDoubles).toEqual([]);            // no item gains a second answer
         expect(reviveTwice).toEqual([]);           // every `revived` is on its own item
         expect(unexplained).toEqual([]);           // an item whose decline is not followed by a positive decides identically in both arms
