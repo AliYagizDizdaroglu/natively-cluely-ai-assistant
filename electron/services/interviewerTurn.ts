@@ -22,6 +22,8 @@ export interface TurnConstants {
     wordlessGraceMs: number;
 }
 
+import { overlap } from './questionReconcile';
+
 export const DEFAULT_TURN_CONSTANTS: TurnConstants = { gateMs: 1200, settleMs: 400, unfinishedHoldMs: 2500, continuationMs: 8000, maxHoldMs: 8000, wordlessGraceMs: 3000 };
 
 export function turnConstantsFromEnv(env: Record<string, string | undefined> = process.env): TurnConstants {
@@ -38,6 +40,38 @@ export function turnConstantsFromEnv(env: Record<string, string | undefined> = p
         wordlessGraceMs: num('NATIVELY_TURN_WORDLESS_GRACE_MS', DEFAULT_TURN_CONSTANTS.wordlessGraceMs),
     };
 }
+
+/**
+ * NATIVELY_TURN_REVIVE: unset/empty/'0' off, '1' on, anything else throws — a typo must not fly
+ * silently, on or off (the verbal-hedge flag's shape). Off is today's machine exactly.
+ */
+export const TURN_REVIVE_ENV = 'NATIVELY_TURN_REVIVE';
+export function turnReviveEnabled(env: Record<string, string | undefined> = process.env): boolean {
+    const raw = env[TURN_REVIVE_ENV]?.trim();
+    if (!raw || raw === '0') return false;
+    if (raw === '1') return true;
+    throw new Error(`${TURN_REVIVE_ENV}="${raw}" is not "1" for on, or "0" (or unset) for off; a typo must not fly silently on or off`);
+}
+
+/** The startup line; throws (does not log) on a bad value so the caller can refuse to start. */
+export function describeTurnReviveAtStartup(env: Record<string, string | undefined> = process.env): string {
+    return `[Main] turn revive: ${turnReviveEnabled(env) ? 'on' : 'off'}`;
+}
+
+export interface TurnOptions {
+    /** Decline instead of close on a "not a question" verdict, and let a fitting later positive revive the turn (spec r3-min). */
+    revive?: boolean;
+}
+
+/** What detected() did to a turn, for main's log lines; absent for everything else. */
+export type DetectedOutcome =
+    | { outcome: 'declined'; finals: number; turn: number }
+    | { outcome: 'revived'; score: number; finals: number; turn: number };
+
+/** A positive revives a declined turn when it quotes at least half the finals' content words (questionReconcile's MATCH) and shares at least 2. */
+const REVIVE_FIT = 0.5;
+const REVIVE_MIN_SHARED = 2;
+const contentWords = (s: string): Set<string> => { const tokens: string[] = s.toLowerCase().match(/[a-z0-9]+/g) ?? []; return new Set(tokens.filter((w) => w.length > 3)); };
 
 const TRAILING_CONNECTIVE = /\b(and|or|so|but|because|with|for|to|of|the|a|an|then|also|plus|versus|vs|including|like|such as|as)\s*$/i;
 const TERMINATOR = /[.?!]["'”’)\]]*$/;
@@ -78,7 +112,7 @@ export interface InterviewerTurn {
      * neither marks nor (re)opens a turn. Omit it for a live/whisper detector's own
      * fresh detection, which always applies to whatever turn is open.
      */
-    detected(source: 'live' | 'whisper', at: number, verdict?: 'question' | 'not-a-question', forTurn?: number, forFinals?: number, forLive?: number): void;
+    detected(source: 'live' | 'whisper', at: number, verdict?: 'question' | 'not-a-question', forTurn?: number, forFinals?: number, forLive?: number, text?: string): DetectedOutcome | void;
     candidateSpoke(at: number): void;
     tick(now: number): TurnDecision;
     nextTimerAt(now: number): number | null;
@@ -101,6 +135,8 @@ interface OpenTurn {
     detectedAt: number | null;
     classifyAsked: boolean;
     notAQuestion: boolean;
+    /** Revive flag only: a "not a question" verdict parks the turn here instead of closing it; null: not declined. */
+    declined: { at: number } | null;
     candidateAt: number | null;
     dispatched: { at: number; text: string } | null;
     pendingAfterDispatch: boolean;
@@ -119,7 +155,8 @@ interface ClosedTurn {
     voiceAfterDispatch: boolean;
 }
 
-export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS, finished: (text: string) => boolean = readsFinished): InterviewerTurn {
+export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS, finished: (text: string) => boolean = readsFinished, opts: TurnOptions = {}): InterviewerTurn {
+    const revive = opts.revive === true;
     let turn: OpenTurn | null = null;
     // R20: every turn gets its own id, scoped to this machine instance, so a classify
     // verdict that resolves after its turn closed (a candidate interjection, a stale
@@ -156,6 +193,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
                 detectedAt: null,
                 classifyAsked: false,
                 notAQuestion: false,
+                declined: null,
                 candidateAt: null,
                 dispatched: null,
                 pendingAfterDispatch: false,
@@ -177,11 +215,17 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
      */
     const effectiveStopAt = (t: OpenTurn, now: number): number => now - t.lastSpeechAt < c.wordlessGraceMs ? t.lastSpeechAt : -Infinity;
 
+    /** A declined turn's window runs from the LATEST of the verdict, the last final, and the last voice stop that words could still follow — the dispatched turn's clock. */
+    const declinedStaleSince = (t: OpenTurn, now: number): number => Math.max(t.declined!.at, t.lastFinalAt, effectiveStopAt(t, now));
+
     /** R15: text on a dispatched turn is stale — and starts a new turn silently — only once it arrives CONTINUATION_MS past the LATEST of the dispatch, the last final, and the last VAD off-transition that words followed (the same staleness rule the continuation close uses). */
     const reopenIfStale = (at: number): void => {
         if (turn && turn.dispatched) {
             const staleSince = Math.max(turn.dispatched.at, turn.lastFinalAt, effectiveStopAt(turn, at));
             // D2: the turn closed when it BECAME stale, not when this call noticed.
+            if (at - staleSince >= c.continuationMs) close(turn, staleSince + c.continuationMs);
+        } else if (turn && turn.declined) {
+            const staleSince = declinedStaleSince(turn, at);
             if (at - staleSince >= c.continuationMs) close(turn, staleSince + c.continuationMs);
         }
     };
@@ -237,6 +281,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             t.lastFinalAt = at;
             if (!t.vadSeen) t.lastSpeechAt = at; // no VAD on this turn yet: the transcript is the best evidence of when speech ended
             if (t.dispatched) t.pendingAfterDispatch = true;
+            if (t.declined) { t.declined = null; t.classifyAsked = false; } // rejoin: an ordinary undetected turn again, re-classified on the grown text
             return 'joined';
         },
 
@@ -256,7 +301,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             if (!t.vadSeen) t.lastSpeechAt = at;
         },
 
-        detected(_source: 'live' | 'whisper', at: number, verdict?: 'question' | 'not-a-question', forTurn?: number, forFinals?: number, forLive?: number): void {
+        detected(source: 'live' | 'whisper', at: number, verdict?: 'question' | 'not-a-question', forTurn?: number, forFinals?: number, forLive?: number, text?: string): DetectedOutcome | void {
             // R20: a verdict scoped to a specific turn (forTurn given) that isn't the
             // currently open one is stale — ignore it before reopenIfStale/open, so it
             // can neither mark the turn that replaced it nor silently open a new one.
@@ -271,10 +316,33 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
                 return;
             }
             reopenIfStale(at);
-            const t = open(at);
+            let t = open(at);
+            if (revive && verdict === 'not-a-question') {
+                t.declined = { at };
+                return { outcome: 'declined', finals: t.finals.length, turn: t.id };
+            }
+            let revived: DetectedOutcome | undefined;
+            if (t.declined) {
+                // A fresh positive on a parked turn: revive it if it quotes the turn's finals, else step aside.
+                const joined = t.finals.map((f) => f.text).join(' ');
+                const claim = text ?? (source === 'live' ? t.live[t.live.length - 1] : undefined);
+                const score = claim === undefined || t.finals.length === 0 ? 0 : overlap(claim, joined);
+                const shared = claim === undefined ? 0 : Math.round(score * contentWords(claim).size);
+                if (score >= REVIVE_FIT && shared >= REVIVE_MIN_SHARED) {
+                    t.declined = null;
+                    revived = { outcome: 'revived', score, finals: t.finals.length, turn: t.id };
+                } else {
+                    // The claim a Live ear just made (liveClaim ran first) belongs to the fresh turn, not the one stepped aside from.
+                    const carried = source === 'live' && claim !== undefined && t.live[t.live.length - 1] === claim ? t.live.pop() : undefined;
+                    close(t, at);
+                    t = open(at);
+                    if (carried !== undefined) { t.live.push(carried); t.lastSpeechAt = at; }
+                }
+            }
             t.detected = true;
             t.detectedAt = at;
             if (verdict === 'not-a-question') t.notAQuestion = true;
+            return revived;
         },
 
         candidateSpoke(at: number): void {
@@ -293,6 +361,14 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             if (t.notAQuestion) {
                 close(t, now);
                 return { kind: 'close', reason: 'not-a-question' };
+            }
+
+            if (t.declined) {
+                if (!t.speaking && now - declinedStaleSince(t, now) >= c.continuationMs) {
+                    close(t, now);
+                    return { kind: 'close', reason: 'not-a-question' };
+                }
+                return { kind: 'hold', reason: t.speaking ? 'speaking' : 'undetected' };
             }
 
             if (t.dispatched) {
@@ -361,6 +437,12 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             }
             if (t.finals.length > 0) candidates.push(t.lastFinalAt + c.settleMs);
             if (!t.dispatched) { const fs = failSafeAt(t); if (fs !== null) candidates.push(fs); }
+            if (t.declined) {
+                // Same shape as the dispatched turn's close: tick() decides which clock holds.
+                candidates.push(t.declined.at + c.continuationMs);
+                if (t.finals.length > 0) candidates.push(t.lastFinalAt + c.continuationMs);
+                if (t.lastSpeechAt > -Infinity) { candidates.push(t.lastSpeechAt + c.continuationMs); candidates.push(t.lastSpeechAt + c.wordlessGraceMs); }
+            }
             if (t.dispatched && t.pendingAfterDispatch) candidates.push(Math.max(t.lastFinalAt, t.lastSpeechAt) + c.maxHoldMs);
             if (t.dispatched && !t.pendingAfterDispatch) {
                 // The close comes 8 s after the dispatch, or when the last stop's grace runs out

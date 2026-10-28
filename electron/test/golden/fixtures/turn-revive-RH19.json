@@ -1,0 +1,57 @@
+{
+ "run": "2026-10-26T17-33-25-b1-smoke",
+ "item": "RH19",
+ "playedAt": 1793035429062,
+ "clipEndAt": 1793035436382,
+ "from": 1793035427062,
+ "to": 1793035454382,
+ "events": {
+  "finals": [
+   {
+    "at": 1793035430608,
+    "text": "Real time,"
+   },
+   {
+    "at": 1793035435624,
+    "text": "server less or batch transform for a model called 2,000 times a day with"
+   },
+   {
+    "at": 1793035436432,
+    "text": "a two second SLAW,"
+   }
+  ],
+  "marks": [
+   {
+    "at": 1793035439842,
+    "source": "whisper",
+    "text": "Real time, server less or batch transform for a model called 2,000 times a day with a two second SLA?"
+   }
+  ],
+  "classifies": [
+   {
+    "at": 1793035437156,
+    "finals": 3,
+    "verdict": "not-a-question",
+    "returnAt": 1793035438445
+   }
+  ],
+  "voice": [
+   {
+    "at": 1793035429726,
+    "on": true
+   },
+   {
+    "at": 1793035430703,
+    "on": true
+   },
+   {
+    "at": 1793035435582,
+    "on": true
+   },
+   {
+    "at": 1793035440303,
+    "on": false
+   }
+  ]
+ }
+}
