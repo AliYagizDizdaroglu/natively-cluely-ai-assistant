@@ -1,0 +1,41 @@
+{
+ "run": "2026-10-28T06-03-05-b1-smoke",
+ "item": "RE14",
+ "playedAt": 1793167053264,
+ "clipEndAt": 1793167057339,
+ "from": 1793167051264,
+ "to": 1793167075339,
+ "events": {
+  "finals": [
+   {
+    "at": 1793167057290,
+    "text": "Parquet or CSV for storing a large training set."
+   }
+  ],
+  "marks": [
+   {
+    "at": 1793167059268,
+    "source": "whisper",
+    "text": "Parquet or CSV for storing a large training set."
+   }
+  ],
+  "classifies": [
+   {
+    "at": 1793167058042,
+    "finals": 1,
+    "verdict": "not-a-question",
+    "returnAt": 1793167058376
+   }
+  ],
+  "voice": [
+   {
+    "at": 1793167053987,
+    "on": true
+   },
+   {
+    "at": 1793167060856,
+    "on": false
+   }
+  ]
+ }
+}

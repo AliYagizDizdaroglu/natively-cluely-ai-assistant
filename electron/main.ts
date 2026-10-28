@@ -269,7 +269,7 @@ import { isFragment, looksFragmentary } from './services/questionShape'
 import { isSmallTalk } from './services/smallTalk'
 import { resolveSttProvider } from './services/sttProviderOverride'
 import { createEnergyVad, EnergyVad } from './audio/energyVad'
-import { createInterviewerTurn, turnConstantsFromEnv, InterviewerTurn, TurnDecision } from './services/interviewerTurn'
+import { createInterviewerTurn, turnConstantsFromEnv, turnReviveEnabled, describeTurnReviveAtStartup, InterviewerTurn, TurnDecision } from './services/interviewerTurn'
 import { pickTurnDetection, turnDispatchInput, isLateFinalChip } from './services/turnDispatch'
 import { describeVerbalHedgeAtStartup } from './llm/verbalHedge'
 import { describeFollowUpParentAtStartup } from './llm/followUpParent'
@@ -983,7 +983,7 @@ export class AppState {
   });
   // The interviewer turn (spec 2026-09-09 §3): decides WHEN a hands-free answer goes
   // out. Detections mark it; the energy VAD and the transcript finals clock it.
-  private readonly turn: InterviewerTurn = createInterviewerTurn(turnConstantsFromEnv());
+  private readonly turn: InterviewerTurn = createInterviewerTurn(turnConstantsFromEnv(), undefined, { revive: turnReviveEnabled() });
   private turnTimer: NodeJS.Timeout | null = null;
   private turnDetection: DetectionInput | null = null;
   private turnDedupId: number | undefined;
@@ -1041,7 +1041,8 @@ export class AppState {
             // R20: `d.turn` scopes the verdict to the turn that asked for it — the
             // machine itself ignores it if that turn already closed or was replaced.
             if (!this.isMeetingActive) return;
-            this.turn.detected('whisper', Date.now(), v, d.turn, d.finals, d.live);
+            const out = this.turn.detected('whisper', Date.now(), v, d.turn, d.finals, d.live);
+            if (out && out.outcome === 'declined') console.log(`[Main] turn: declined finals=${out.finals} turn=${out.turn}`);
             this.turnTick();
           });
         return;
@@ -2182,7 +2183,9 @@ export class AppState {
         return;
       }
       if (d.source === 'live') this.turn.liveClaim(d.liveText ?? d.question, now);
-      this.turn.detected(d.source, now);
+      // The text lets a parked ("declined") turn tell whether this positive quotes it (turn revive); the machine ignores it otherwise.
+      const out = this.turn.detected(d.source, now, undefined, undefined, undefined, undefined, d.source === 'live' ? (d.liveText ?? d.question) : d.question);
+      if (out && out.outcome === 'revived') console.log(`[Main] turn: revived source=${d.source} score=${out.score.toFixed(2)} finals=${out.finals} turn=${out.turn}`);
       // R26: liveClaim/detected may have silently replaced a stale turn (reopenIfStale) —
       // sync before merging this detection in, so a fresh turn's state is not carried
       // over from the one it replaced.
@@ -3696,6 +3699,7 @@ async function initializeApp() {
     console.log(describeVerbalHedgeAtStartup())
     console.log(`[Main] ${describeFollowUpParentAtStartup()}`)
     console.log(`[Main] ${describeEarlierQuestionAtStartup()}`)
+    console.log(describeTurnReviveAtStartup())
   } catch (e) {
     console.error(`[Main] ${(e as Error).message} — refusing to start`)
     app.exit(1)

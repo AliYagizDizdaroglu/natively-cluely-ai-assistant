@@ -1,0 +1,86 @@
+import { describe, it, expect } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import { parseRunLog, replayLogEvents, type LogEvents } from './interviewerTurn.logReplay';
+
+// Spec: R2-RECHECK-2026-10-27.md section 5, RP1-RP3. RP1/RP1b replay the two recorded losses from committed
+// fixtures (the item's window of the run's natively_debug.log, extracted by interviewerTurn.logReplay's parser);
+// RP3 reads the whole-turn run logs, which live untracked beside the golden files (NATIVELY_RUNS_DIR overrides).
+const FIXTURES = path.resolve(__dirname, '../test/golden/fixtures');
+interface Fixture { run: string; item: string; playedAt: number; clipEndAt: number; from: number; to: number; events: LogEvents }
+const load = (name: string): Fixture => JSON.parse(fs.readFileSync(path.join(FIXTURES, name), 'utf8'));
+
+describe.each([
+    ['RP1 (RH19, 2026-10-26T17-33-25-b1-smoke)', 'turn-revive-RH19.json', 3],
+    ['RP1b (RE14, 2026-10-28T06-03-05-b1-smoke)', 'turn-revive-RE14.json', 1],
+])('%s', (_label, file, finals) => {
+    const f = load(file);
+    const off = replayLogEvents(f.events, { revive: false });
+    const on = replayLogEvents(f.events, { revive: true });
+    const dispatches = (r: typeof on) => r.decisions.filter((o) => o.d.kind === 'dispatch');
+
+    it('flag off: the item is lost (no dispatch; the declined turn closes, then an empty one dies nothing-heard)', () => {
+        expect(dispatches(off)).toHaveLength(0);
+        expect(off.decisions.filter((o) => o.d.kind === 'close').map((o) => (o.d as any).reason)).toEqual(['not-a-question', 'nothing-heard']);
+    });
+
+    it('flag on: answered once from the turn\'s own finals, no later than 3.7 s after the clip ended', () => {
+        const d = dispatches(on);
+        expect(d).toHaveLength(1);
+        expect(d[0].d).toMatchObject({ kind: 'dispatch', finals, fromLive: false });
+        expect(d[0].at - f.clipEndAt).toBeLessThanOrEqual(3700);
+        expect(on.decisions.map((o) => o.d.kind === 'close' ? (o.d as any).reason : o.d.kind)).not.toContain('nothing-heard');
+        expect(on.outcomes.map((o) => o.o.outcome)).toEqual(['declined', 'revived']);
+    });
+
+    it('flag on: the dispatch is made under the SAME open turn id the classify was asked under (the router arbiter pairs on it)', () => {
+        const classify = on.turnIds.filter((x) => x.kind === 'classify');
+        const dispatch = on.turnIds.filter((x) => x.kind === 'dispatch');
+        expect(classify).toHaveLength(1);
+        expect(dispatch).toHaveLength(1);
+        expect(dispatch[0].id).toBe(classify[0].id);
+    });
+});
+
+// ---- RP3: no recorded whole-turn run gains a second answer -----------------------------------------------------
+const RUNS = process.env.NATIVELY_RUNS_DIR ?? path.resolve(__dirname, '../test/golden/interview60.runs');
+const runs = fs.existsSync(RUNS) ? fs.readdirSync(RUNS).filter((n) => n >= '2026-10-12' && fs.existsSync(path.join(RUNS, n, 'natively_debug.log')) && fs.existsSync(path.join(RUNS, n, 'interview60.timeline.json'))) : [];
+
+describe.skipIf(runs.length === 0)('RP3: every whole-turn run since 2026-10-12, flag on vs off', () => {
+    it.each(runs)('%s', (run) => {
+        const ev = parseRunLog(fs.readFileSync(path.join(RUNS, run, 'natively_debug.log'), 'utf8'));
+        const items = (JSON.parse(fs.readFileSync(path.join(RUNS, run, 'interview60.timeline.json'), 'utf8')).items) as { id: string; playedAt: number; clipSecs: number }[];
+        const off = replayLogEvents(ev, { revive: false });
+        const on = replayLogEvents(ev, { revive: true });
+        const newDoubles: string[] = [], unexplained: string[] = [], reviveTwice: string[] = [];
+        let revived = 0, differing = 0;
+        items.forEach((it, k) => {
+            const from = it.playedAt - 2000, to = (items[k + 1]?.playedAt ?? it.playedAt + it.clipSecs * 1000 + 90_000) - 2000;
+            const mine = (r: typeof on) => r.decisions.filter((o) => o.at >= from && o.at < to && o.d.kind === 'dispatch');
+            const a = mine(off), b = mine(on);
+            const rv = on.outcomes.filter((o) => o.at >= from && o.at < to && o.o.outcome === 'revived').length;
+            revived += rv;
+            if (b.length > 1 && a.length <= 1) newDoubles.push(it.id);
+            if (rv > 1) reviveTwice.push(it.id);
+            if (JSON.stringify(a) !== JSON.stringify(b)) { differing++; if (rv === 0) unexplained.push(it.id); }
+        });
+        console.log(`RP3 ${run}: items=${items.length} dispatches off=${off.decisions.filter((o) => o.d.kind === 'dispatch').length} on=${on.decisions.filter((o) => o.d.kind === 'dispatch').length} revived=${revived} differing items=${differing} new doubles=${newDoubles.length}`);
+        expect(newDoubles).toEqual([]);            // no item gains a second answer
+        expect(reviveTwice).toEqual([]);           // every `revived` is on its own item
+        expect(unexplained).toEqual([]);           // an item whose decline is not followed by a positive decides identically in both arms
+    });
+
+    it('the flag-on arm does revive the two recorded losses (red by absence on a machine without the flag)', () => {
+        const losses = [['2026-10-26T17-33-25-b1-smoke', 'RH19'], ['2026-10-28T06-03-05-b1-smoke', 'RE14']].filter(([run]) => runs.includes(run));
+        expect(losses.length).toBeGreaterThan(0);
+        for (const [run, id] of losses) {
+            const ev = parseRunLog(fs.readFileSync(path.join(RUNS, run, 'natively_debug.log'), 'utf8'));
+            const items = (JSON.parse(fs.readFileSync(path.join(RUNS, run, 'interview60.timeline.json'), 'utf8')).items) as { id: string; playedAt: number }[];
+            const k = items.findIndex((i) => i.id === id);
+            const on = replayLogEvents(ev, { revive: true });
+            const inItem = (at: number) => at >= items[k].playedAt - 2000 && at < items[k + 1].playedAt - 2000;
+            expect(on.outcomes.filter((o) => inItem(o.at) && o.o.outcome === 'revived'), `${run} ${id}`).toHaveLength(1);
+            expect(on.decisions.filter((o) => inItem(o.at) && o.d.kind === 'dispatch'), `${run} ${id}`).toHaveLength(1);
+        }
+    });
+});
