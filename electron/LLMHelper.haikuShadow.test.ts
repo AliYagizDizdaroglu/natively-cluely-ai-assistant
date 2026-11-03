@@ -97,7 +97,7 @@ const settle = async () => {
 };
 
 describe('the haiku shadow leg beside the verbal hedge', () => {
-    const saved = { hedge: process.env[VERBAL_HEDGE_ENV], shadow: process.env[SHADOW_ENV], type: (process as any).type };
+    const saved = { hedge: process.env[VERBAL_HEDGE_ENV], shadow: process.env[SHADOW_ENV], claude: process.env.CLAUDE_API_KEY, type: (process as any).type };
     let dir: string;
     let logs: ReturnType<typeof vi.spyOn>, cwdSpy: ReturnType<typeof vi.spyOn>, warnSpy: ReturnType<typeof vi.spyOn>, appendSpy: ReturnType<typeof vi.spyOn>;
     const record = () => {
@@ -113,6 +113,7 @@ describe('the haiku shadow leg beside the verbal hedge', () => {
         shadow = 'ok'; events = textEvents(); gate = null;
         process.env[VERBAL_HEDGE_ENV] = '1';
         process.env[SHADOW_ENV] = '1';
+        delete process.env.CLAUDE_API_KEY;   // a shell-exported key must not leak into any test; tests that need one set it
         (process as any).type = 'browser';   // the main-process guard of verbal-diag.log
         dir = fs.mkdtempSync(path.join(os.tmpdir(), 'haiku-shadow-'));
         cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(dir);
@@ -129,6 +130,7 @@ describe('the haiku shadow leg beside the verbal hedge', () => {
         logs.mockRestore(); cwdSpy.mockRestore(); warnSpy.mockRestore(); appendSpy.mockRestore();   // not restoreAllMocks: it would wipe the module mocks' implementations
         if (saved.hedge === undefined) delete process.env[VERBAL_HEDGE_ENV]; else process.env[VERBAL_HEDGE_ENV] = saved.hedge;
         if (saved.shadow === undefined) delete process.env[SHADOW_ENV]; else process.env[SHADOW_ENV] = saved.shadow;
+        if (saved.claude === undefined) delete process.env.CLAUDE_API_KEY; else process.env.CLAUDE_API_KEY = saved.claude;
         (process as any).type = saved.type;
         fs.rmSync(dir, { recursive: true, force: true });
     });
@@ -180,9 +182,6 @@ describe('the haiku shadow leg beside the verbal hedge', () => {
 
     describe('the Claude key fallback (Ollama mode holds no stored key)', () => {
         const FAKE = 'test-key-not-real';
-        const savedKey = process.env.CLAUDE_API_KEY;
-        beforeEach(() => { delete process.env.CLAUDE_API_KEY; });
-        afterEach(() => { if (savedKey === undefined) delete process.env.CLAUDE_API_KEY; else process.env.CLAUDE_API_KEY = savedKey; });
         const noKeyLines = () => logs.mock.calls.filter((c) => String(c[0]).includes('haiku shadow: no key'));
 
         it('no stored key + CLAUDE_API_KEY in the env: the client gets the env key (trimmed), no "no key" line', async () => {
@@ -221,7 +220,7 @@ describe('the haiku shadow leg beside the verbal hedge', () => {
             }
         });
 
-        it('the key never appears in a record or a logged line (success and error path)', async () => {
+        it('the key never appears in a record or a logged line (success path; the error half is not a redaction proof: the mock error never contains the key)', async () => {
             process.env.CLAUDE_API_KEY = FAKE;
             await drain(technical(new LLMHelper('fake-gemini-key')));
             await settle();
