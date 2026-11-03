@@ -20,6 +20,7 @@ import { capturePrompt } from "./llm/promptCapture"
 import { geminiThinkingLevelFromEnv, firstTokenTimeoutMs, screenshotFirstTokenTimeoutMs, dropdownThinking, thinkingLevelForModel, type GeminiThinkingLevel } from "./llm/geminiThinking"
 import { verbalPrimaryModel } from "./llm/verbalPrimaryModel"
 import { verbalHedgeEnabled, verbalHedgeTriggerMs } from "./llm/verbalHedge"
+import { haikuShadowEnabled, runHaikuShadow } from "./llm/haikuShadow"
 import { deepVariableReplacer, getByPath, injectImageIntoMessages } from './utils/curlUtils';
 import curl2Json from "@bany/curl-to-json";
 import { CustomProvider, CurlProvider } from './services/CredentialsManager';
@@ -3575,6 +3576,20 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     const t0 = Date.now();
     const since = () => Date.now() - t0;
     console.log(`[LLMHelper] verbal hedge: front=${FRONT} back=${BACK} trigger=${triggerMs}ms`);
+    // Measurement only (NATIVELY_HAIKU_SHADOW=1): claude-haiku-5-5 on the same two strings, detached — not awaited, never aborted,
+    // never yielded; runHaikuShadow catches everything (the try covers a synchronous throw on the way in).
+    if (haikuShadowEnabled()) {
+      try {
+        void runHaikuShadow({
+          apiKey: this.claudeApiKey, systemInstruction, userMessage, t0, hedgeFront: FRONT,
+          loadImages: async () => {
+            const out: { mimeType: string; data: string }[] = [];
+            for (const p of imagePaths ?? []) if (fs.existsSync(p)) out.push(await this.processImageForVision(p));   // the Gemini legs' own reader
+            return out;
+          },
+        });
+      } catch (e) { console.warn(`[LLMHelper] haiku shadow: not started: ${(e as Error)?.message}`); }
+    }
     type First = { kind: 'token'; value: string } | { kind: 'empty' } | { kind: 'error'; err: unknown };
     const start = (model: string) => {
       const stop = new AbortController();
