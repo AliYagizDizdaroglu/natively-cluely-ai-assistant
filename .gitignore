@@ -15,6 +15,8 @@ env
 # Rotated logs too: `*.log` does NOT match `natively_debug.log.1`, which is how
 # a debug log carrying an API key ended up committed.
 *.log.*
+# The haiku shadow's per-call record (NATIVELY_HAIKU_SHADOW=1), written to the cwd; a run must not dirty the tree
+haiku-shadow.jsonl
 /Users/evin/natively-cluely-ai-assistant/natively
 natively
 npm-debug.log*

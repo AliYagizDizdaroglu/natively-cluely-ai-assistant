@@ -89,12 +89,17 @@ const geminiStrings = () => {
 };
 const technical = (helper: LLMHelper, images?: string[]) =>
     helper.streamChat(USER_MESSAGE, images, undefined, VERBAL_WHAT_TO_ANSWER_PROMPT, false, 'gemini-3.1-flash-lite');
-const settle = async () => { for (let i = 0; i < 5; i++) await vi.advanceTimersByTimeAsync(10); };
+/** Appends are async now (fs.promises.appendFile): every one the code started is in `writes`; settle awaits them. */
+const writes: Promise<unknown>[] = [];
+const settle = async () => {
+    for (let i = 0; i < 5; i++) await vi.advanceTimersByTimeAsync(10);
+    await Promise.all(writes.splice(0));
+};
 
 describe('the haiku shadow leg beside the verbal hedge', () => {
     const saved = { hedge: process.env[VERBAL_HEDGE_ENV], shadow: process.env[SHADOW_ENV], type: (process as any).type };
     let dir: string;
-    let logs: ReturnType<typeof vi.spyOn>, cwdSpy: ReturnType<typeof vi.spyOn>, warnSpy: ReturnType<typeof vi.spyOn>;
+    let logs: ReturnType<typeof vi.spyOn>, cwdSpy: ReturnType<typeof vi.spyOn>, warnSpy: ReturnType<typeof vi.spyOn>, appendSpy: ReturnType<typeof vi.spyOn>;
     const record = () => {
         const f = path.join(dir, 'haiku-shadow.jsonl');
         return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
@@ -113,10 +118,15 @@ describe('the haiku shadow leg beside the verbal hedge', () => {
         cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(dir);
         logs = vi.spyOn(console, 'log').mockImplementation(() => {});
         warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        writes.length = 0;
+        const realAppend = fs.promises.appendFile.bind(fs.promises);
+        appendSpy = vi.spyOn(fs.promises, 'appendFile').mockImplementation(((...a: Parameters<typeof realAppend>) => {
+            const p = realAppend(...a); writes.push(p.catch(() => {})); return p;
+        }) as any);
     });
     afterEach(() => {
         vi.useRealTimers();
-        logs.mockRestore(); cwdSpy.mockRestore(); warnSpy.mockRestore();   // not restoreAllMocks: it would wipe the module mocks' implementations
+        logs.mockRestore(); cwdSpy.mockRestore(); warnSpy.mockRestore(); appendSpy.mockRestore();   // not restoreAllMocks: it would wipe the module mocks' implementations
         if (saved.hedge === undefined) delete process.env[VERBAL_HEDGE_ENV]; else process.env[VERBAL_HEDGE_ENV] = saved.hedge;
         if (saved.shadow === undefined) delete process.env[SHADOW_ENV]; else process.env[SHADOW_ENV] = saved.shadow;
         (process as any).type = saved.type;
@@ -141,7 +151,8 @@ describe('the haiku shadow leg beside the verbal hedge', () => {
         ctorCalls.length = 0;
         await drain(technical(helper));
         await settle();
-        expect(ctorCalls).toEqual([{ apiKey: 'sk-fake-claude', baseURL: 'https://api.anthropic.com' }]);
+        // maxRetries 0: an SDK retry would show up as a slow ttft with no error; authToken null: ANTHROPIC_AUTH_TOKEN in the environment must not leak in.
+        expect(ctorCalls).toEqual([{ apiKey: 'sk-fake-claude', baseURL: 'https://api.anthropic.com', maxRetries: 0, authToken: null }]);
         expect(streamCalls).toHaveLength(1);
         const p = streamCalls[0].params;
         const g = geminiStrings();
@@ -167,18 +178,44 @@ describe('the haiku shadow leg beside the verbal hedge', () => {
         expect(logs.mock.calls.filter((c) => String(c[0]).includes('haiku shadow: no key'))).toHaveLength(1);
     });
 
-    it('screenshot turns: the same files go as base64 image blocks BEFORE the text', async () => {
+    it('screenshot turns: no request, no image work of the shadow\'s own; one skip record and one console line', async () => {
         const img = path.join(dir, 'shot.png');
         fs.writeFileSync(img, Buffer.from('not-really-a-png'));
-        const helper = mkHelper();
-        await drain(technical(helper, [img]));
+        const prep = vi.spyOn(LLMHelper.prototype as any, 'processImageForVision');
+        try {
+            const helper = mkHelper();
+            ctorCalls.length = 0;
+            await drain(technical(helper, [img]));
+            await settle();
+            expect(prep).toHaveBeenCalledTimes(1);   // the front Gemini leg's own, nothing more
+        } finally { prep.mockRestore(); }
+        expect(ctorCalls).toHaveLength(0);
+        expect(streamCalls).toHaveLength(0);
+        const g = geminiStrings();
+        const recs = record();
+        expect(recs).toHaveLength(1);
+        expect(Object.keys(recs[0]).sort()).toEqual(['hedgeFront', 'promptSha', 'skipped', 'startedAt']);
+        expect(recs[0].skipped).toBe('images');
+        expect(recs[0].hedgeFront).toBe('gemini-3.5-flash-lite');
+        expect(recs[0].promptSha).toBe(createHash('sha256').update(g.system + '\u0000' + g.user).digest('hex').slice(0, 12));
+        expect(logs.mock.calls.filter((c) => String(c[0]) === '[LLMHelper] haiku shadow: skipped (images)')).toHaveLength(1);
+    });
+
+    it('the main-process guard: from a renderer-type process no file is written', async () => {
+        (process as any).type = 'renderer';
+        await drain(technical(mkHelper()));
         await settle();
-        const content = streamCalls[0].params.messages[0].content;
-        expect(content).toHaveLength(2);
-        expect(content[0].type).toBe('image');
-        expect(content[0].source.type).toBe('base64');
-        expect(typeof content[0].source.data).toBe('string');
-        expect(content[1]).toEqual({ type: 'text', text: geminiStrings().user });
+        expect(streamCalls).toHaveLength(1);   // it still ran
+        expect(fs.existsSync(path.join(dir, 'haiku-shadow.jsonl'))).toBe(false);
+    });
+
+    it('timer cleanup: after a finished shadow no timer is left and its signal is never aborted', async () => {
+        await drain(technical(mkHelper()));
+        await settle();
+        expect(record()).toHaveLength(1);
+        expect(vi.getTimerCount()).toBe(0);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(streamCalls[0].opts.signal.aborted).toBe(false);
     });
 
     describe('the hedge is unchanged whatever the shadow does', () => {
