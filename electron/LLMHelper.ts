@@ -20,7 +20,7 @@ import { capturePrompt } from "./llm/promptCapture"
 import { geminiThinkingLevelFromEnv, firstTokenTimeoutMs, screenshotFirstTokenTimeoutMs, dropdownThinking, thinkingLevelForModel, type GeminiThinkingLevel } from "./llm/geminiThinking"
 import { verbalPrimaryModel } from "./llm/verbalPrimaryModel"
 import { verbalHedgeEnabled, verbalHedgeTriggerMs } from "./llm/verbalHedge"
-import { haikuShadowEnabled, runHaikuShadow } from "./llm/haikuShadow"
+import { haikuShadowEnabled, runHaikuShadow, noteHaikuShadowSkipped } from "./llm/haikuShadow"
 import { deepVariableReplacer, getByPath, injectImageIntoMessages } from './utils/curlUtils';
 import curl2Json from "@bany/curl-to-json";
 import { CustomProvider, CurlProvider } from './services/CredentialsManager';
@@ -3580,14 +3580,9 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     // never yielded; runHaikuShadow catches everything (the try covers a synchronous throw on the way in).
     if (haikuShadowEnabled()) {
       try {
-        void runHaikuShadow({
-          apiKey: this.claudeApiKey, systemInstruction, userMessage, t0, hedgeFront: FRONT,
-          loadImages: async () => {
-            const out: { mimeType: string; data: string }[] = [];
-            for (const p of imagePaths ?? []) if (fs.existsSync(p)) out.push(await this.processImageForVision(p));   // the Gemini legs' own reader
-            return out;
-          },
-        });
+        // Screenshot turns are skipped (one record): the shadow's image prep would compete with the front leg's own.
+        if (imagePaths?.length) noteHaikuShadowSkipped({ systemInstruction, userMessage, t0, hedgeFront: FRONT });
+        else void runHaikuShadow({ apiKey: this.claudeApiKey, systemInstruction, userMessage, t0, hedgeFront: FRONT });
       } catch (e) { console.warn(`[LLMHelper] haiku shadow: not started: ${(e as Error)?.message}`); }
     }
     type First = { kind: 'token'; value: string } | { kind: 'empty' } | { kind: 'error'; err: unknown };

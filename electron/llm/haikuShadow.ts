@@ -17,53 +17,57 @@ export function haikuShadowEnabled(env: NodeJS.ProcessEnv = process.env): boolea
     return env[HAIKU_SHADOW_ENV]?.trim() === '1';
 }
 
-export type ShadowImage = { mimeType: string; data: string };
-
-/** One JSON line per call, from the Electron main process only (same guard as routerDiag's verbal-diag.log, ce4e730). */
+/** One JSON line per call, from the Electron main process only (same guard as routerDiag's verbal-diag.log, ce4e730).
+ *  Async: up to ~30 KB into a OneDrive-synced folder must not block the main thread's event loop. */
 function writeRecord(rec: Record<string, unknown>): void {
     if (process.type !== 'browser') return;
-    try { fs.appendFileSync(path.join(process.cwd(), 'haiku-shadow.jsonl'), JSON.stringify(rec) + '\n'); } catch { /* never break the app */ }
+    try { fs.promises.appendFile(path.join(process.cwd(), 'haiku-shadow.jsonl'), JSON.stringify(rec) + '\n').catch(() => {}); } catch { /* never break the app */ }
+}
+
+const baseRecord = (a: { t0: number; hedgeFront: string; systemInstruction: string; userMessage: string }) => ({
+    startedAt: new Date(a.t0).toISOString(),
+    hedgeFront: a.hedgeFront,
+    promptSha: createHash('sha256').update(a.systemInstruction + '\u0000' + a.userMessage).digest('hex').slice(0, 12),
+});
+
+/**
+ * Screenshot turns are not shadowed: the shadow's image prep (readFile + sharp) would compete with the
+ * front leg's own for the same cores and break "the hedge's timing is unchanged". One skip record instead.
+ */
+export function noteHaikuShadowSkipped(a: { t0: number; hedgeFront: string; systemInstruction: string; userMessage: string }): void {
+    writeRecord({ ...baseRecord(a), skipped: 'images' });
+    console.log('[LLMHelper] haiku shadow: skipped (images)');
 }
 
 /**
  * Fire-and-forget: the caller must not await it. Every failure is caught here and logged; nothing
- * propagates. The consumer stopping the hedge never aborts it — only its own 60 s timer does (a plain
+ * propagates. The consumer stopping the hedge never aborts it â€” only its own 60 s timer does (a plain
  * AbortController + setTimeout; never AbortSignal.any, it leaks under Electron 33).
  */
 export async function runHaikuShadow(a: {
     apiKey: string | null;
     systemInstruction: string;
     userMessage: string;
-    loadImages: () => Promise<ShadowImage[]>;
     t0: number;
     hedgeFront: string;
 }): Promise<void> {
     if (!a.apiKey) { console.log('[LLMHelper] haiku shadow: no key; skipped'); return; }
-    const rec: Record<string, unknown> = {
-        startedAt: new Date(a.t0).toISOString(),
-        hedgeFront: a.hedgeFront,
-        promptSha: createHash('sha256').update(a.systemInstruction + '\u0000' + a.userMessage).digest('hex').slice(0, 12),
-    };
+    const rec: Record<string, unknown> = baseRecord(a);
     const stop = new AbortController();
     const timer = setTimeout(() => stop.abort(), TIMEOUT_MS);
     let ttftMs: number | null = null, thinkingChars = 0, text = '';
     let stopReason: string | null = null, inputTokens = 0, outputTokens = 0, cacheReadTokens = 0, cacheWriteTokens = 0;
     try {
-        const images = await a.loadImages();
-        const client = new Anthropic({ apiKey: a.apiKey, baseURL: 'https://api.anthropic.com' });
+        // maxRetries 0: an SDK retry would read as a slow ttft with no error, which the Gemini legs never get.
+        // authToken null: ANTHROPIC_AUTH_TOKEN in the environment must not ride along.
+        const client = new Anthropic({ apiKey: a.apiKey, baseURL: 'https://api.anthropic.com', maxRetries: 0, authToken: null });
         const stream = client.messages.stream({
             model: HAIKU_SHADOW_MODEL,
             max_tokens: MAX_TOKENS,
             thinking: { type: 'adaptive' },
             output_config: { effort: 'medium' },   // replay of 43 prompts: 37 acceptable vs 35 at low, 30 with thinking off
             system: [{ type: 'text', text: a.systemInstruction, cache_control: { type: 'ephemeral' } }],
-            messages: [{
-                role: 'user',
-                content: [
-                    ...images.map((i) => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: i.mimeType as 'image/jpeg' | 'image/png', data: i.data } })),
-                    { type: 'text' as const, text: a.userMessage },
-                ],
-            }],
+            messages: [{ role: 'user', content: [{ type: 'text', text: a.userMessage }] }],
         }, { signal: stop.signal });
         for await (const ev of stream) {
             if (ev.type === 'message_start') {
