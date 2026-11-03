@@ -178,6 +178,66 @@ describe('the haiku shadow leg beside the verbal hedge', () => {
         expect(logs.mock.calls.filter((c) => String(c[0]).includes('haiku shadow: no key'))).toHaveLength(1);
     });
 
+    describe('the Claude key fallback (Ollama mode holds no stored key)', () => {
+        const FAKE = 'test-key-not-real';
+        const savedKey = process.env.CLAUDE_API_KEY;
+        beforeEach(() => { delete process.env.CLAUDE_API_KEY; });
+        afterEach(() => { if (savedKey === undefined) delete process.env.CLAUDE_API_KEY; else process.env.CLAUDE_API_KEY = savedKey; });
+        const noKeyLines = () => logs.mock.calls.filter((c) => String(c[0]).includes('haiku shadow: no key'));
+
+        it('no stored key + CLAUDE_API_KEY in the env: the client gets the env key (trimmed), no "no key" line', async () => {
+            process.env.CLAUDE_API_KEY = '  ' + FAKE + '  ';
+            const helper = new LLMHelper('fake-gemini-key');
+            ctorCalls.length = 0;
+            await drain(technical(helper));
+            await settle();
+            expect(ctorCalls).toHaveLength(1);
+            expect(ctorCalls[0].apiKey).toBe(FAKE);
+            expect(streamCalls).toHaveLength(1);
+            expect(noKeyLines()).toHaveLength(0);
+        });
+
+        it('a stored key wins over the env key', async () => {
+            process.env.CLAUDE_API_KEY = FAKE;
+            const helper = mkHelper();
+            ctorCalls.length = 0;
+            await drain(technical(helper));
+            await settle();
+            expect(ctorCalls).toHaveLength(1);
+            expect(ctorCalls[0].apiKey).toBe('sk-fake-claude');
+        });
+
+        it('env key missing, empty or whitespace: the "no key" line, no client', async () => {
+            for (const v of [undefined, '', '   ']) {
+                if (v === undefined) delete process.env.CLAUDE_API_KEY; else process.env.CLAUDE_API_KEY = v;
+                logs.mockClear();
+                const helper = new LLMHelper('fake-gemini-key');
+                ctorCalls.length = 0; streamCalls.length = 0; generateContentStream.mockClear();
+                await drain(technical(helper));
+                await settle();
+                expect(ctorCalls).toHaveLength(0);
+                expect(streamCalls).toHaveLength(0);
+                expect(noKeyLines()).toHaveLength(1);
+            }
+        });
+
+        it('the key never appears in a record or a logged line (success and error path)', async () => {
+            process.env.CLAUDE_API_KEY = FAKE;
+            await drain(technical(new LLMHelper('fake-gemini-key')));
+            await settle();
+            expect(record()).toHaveLength(1);
+            expect(JSON.stringify(record())).not.toContain(FAKE);
+            const lines = () => [...logs.mock.calls, ...warnSpy.mock.calls].map((c) => c.map(String).join(' ')).join('\n');
+            expect(lines()).not.toContain(FAKE);
+            shadow = 'reject';
+            await drain(technical(new LLMHelper('fake-gemini-key')));
+            await settle();
+            expect(record()).toHaveLength(2);
+            expect(JSON.stringify(record())).not.toContain(FAKE);
+            expect(lines()).not.toContain(FAKE);
+        });
+    });
+
     it('screenshot turns: no request, no image work of the shadow\'s own; one skip record and one console line', async () => {
         const img = path.join(dir, 'shot.png');
         fs.writeFileSync(img, Buffer.from('not-really-a-png'));

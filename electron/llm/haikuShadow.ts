@@ -17,6 +17,11 @@ export function haikuShadowEnabled(env: NodeJS.ProcessEnv = process.env): boolea
     return env[HAIKU_SHADOW_ENV]?.trim() === '1';
 }
 
+/** The shadow's key: the stored one, else CLAUDE_API_KEY (Ollama mode builds the helper without env keys). Empty/whitespace counts as none. */
+export function shadowKey(stored: string | null, env: NodeJS.ProcessEnv = process.env): string | null {
+    return stored || env.CLAUDE_API_KEY?.trim() || null;
+}
+
 /** One JSON line per call, from the Electron main process only (same guard as routerDiag's verbal-diag.log, ce4e730).
  *  Async: up to ~30 KB into a OneDrive-synced folder must not block the main thread's event loop. */
 function writeRecord(rec: Record<string, unknown>): void {
