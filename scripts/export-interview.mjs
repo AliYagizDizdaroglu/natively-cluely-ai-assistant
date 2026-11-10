@@ -93,12 +93,19 @@ function listMeetings(db) {
         SELECT m.id, m.title, m.start_time, m.duration_ms, m.is_processed,
                (SELECT COUNT(*) FROM transcripts t WHERE t.meeting_id = m.id) AS lines,
                (SELECT COUNT(*) FROM ai_interactions a WHERE a.meeting_id = m.id) AS answers
-        FROM meetings m ORDER BY m.start_time DESC, m.rowid DESC LIMIT ?
+        FROM meetings m WHERE typeof(m.start_time) = 'integer' ORDER BY m.start_time DESC, m.rowid DESC LIMIT ?
     `).all(LIST_LIMIT);
 }
 
-function printList(rows, dbPath) {
-    if (rows.length === 0) fail(`no meetings in ${dbPath}`);
+// Corrupt databases have shown stray rows (other tables' records read back as meetings) whose start_time is
+// TEXT. SQLite sorts TEXT above every integer, so they would be "newest": skip them, loudly.
+function countSkipped(db) {
+    return db.prepare("SELECT COUNT(*) AS n FROM meetings WHERE typeof(start_time) <> 'integer'").get().n;
+}
+const skippedNote = (n) => `skipped ${n} malformed meeting row(s) (start_time is not an integer)`;
+
+function printList(rows, dbPath, skipped) {
+    if (rows.length === 0) fail(`no meetings in ${dbPath}` + (skipped ? ` (${skippedNote(skipped)})` : ''));
     process.stdout.write('idx  start             duration  lines  answers  processed  title\n');
     rows.forEach((m, i) => {
         const s = localStamp(m.start_time);
@@ -106,17 +113,18 @@ function printList(rows, dbPath) {
             `${String(i).padEnd(4)} ${s.date} ${s.hm}  ${mmss(m.duration_ms).padEnd(8)}  ${String(m.lines).padEnd(5)}  ${String(m.answers).padEnd(7)}  ${(m.is_processed ? 'yes' : 'no').padEnd(9)}  ${m.title}\n`
         );
     });
+    if (skipped) process.stdout.write(`${skippedNote(skipped)}\n`);
 }
 
 function pickMeeting(db, opts, dbPath) {
     if (opts.id !== undefined) {
-        const m = db.prepare('SELECT * FROM meetings WHERE id = ?').get(opts.id);
-        if (!m) fail(`no meeting with id ${opts.id} in ${dbPath}`);
+        const m = db.prepare("SELECT * FROM meetings WHERE id = ? AND typeof(start_time) = 'integer'").get(opts.id);
+        if (!m) fail(`no meeting with id ${opts.id} in ${dbPath} (a row whose start_time is not an integer counts as malformed and is skipped)`);
         return m;
     }
     const idx = opts.index === undefined ? 0 : Number(opts.index);
-    const rows = db.prepare('SELECT * FROM meetings ORDER BY start_time DESC, rowid DESC LIMIT ?').all(idx + 1);
-    if (rows.length === 0) fail(`no meetings in ${dbPath}`);
+    const rows = db.prepare("SELECT * FROM meetings WHERE typeof(start_time) = 'integer' ORDER BY start_time DESC, rowid DESC LIMIT ?").all(idx + 1);
+    if (rows.length === 0) fail(`no meetings in ${dbPath}` + (countSkipped(db) ? ` (${skippedNote(countSkipped(db))})` : ''));
     if (idx >= rows.length) fail(`--index ${idx} is out of range: only ${rows.length} meeting(s) (0 = newest)`);
     return rows[idx];
 }
@@ -135,11 +143,17 @@ function copyLogs(logsDir, outDir, meeting) {
     if (fs.existsSync(diag)) {
         const from = meeting.start_time - DIAG_BEFORE_MS;
         const to = meeting.start_time + meeting.duration_ms + DIAG_AFTER_MS;
-        const kept = fs.readFileSync(diag, 'utf8').split(/\r?\n/).filter((line) => {
+        const allLines = fs.readFileSync(diag, 'utf8').split(/\r?\n/);
+        if (allLines[allLines.length - 1] === '') allLines.pop();
+        // A line without a leading timestamp continues the previous message: it follows that line's fate.
+        let inWindow = false;
+        const kept = allLines.filter((line) => {
             const m = /^\[?(\d{4}-\d{2}-\d{2}T[\d:.]+Z)\]?/.exec(line);
-            if (!m) return false;
-            const t = Date.parse(m[1]);
-            return t >= from && t <= to;
+            if (m) {
+                const t = Date.parse(m[1]);
+                inWindow = t >= from && t <= to;
+            }
+            return inWindow;
         });
         fs.writeFileSync(path.join(logOut, 'verbal-diag.meeting.log'), kept.length ? kept.join('\n') + '\n' : '');
         sliceLines = kept.length;
@@ -148,6 +162,14 @@ function copyLogs(logsDir, outDir, meeting) {
 }
 
 const LABELS = { interviewer: 'INTERVIEWER', user: 'ME', assistant: 'ASSISTANT' };
+
+// The app also writes every answer into the transcript as an ASSISTANT line. When its text equals an ANSWER's
+// answer it is the same thing twice: drop it. ASSISTANT lines with no matching ANSWER (Live-shown answers) stay.
+function dropDuplicatedAssistantLines(transcripts, interactions) {
+    const answers = new Set(interactions.map((a) => (a.ai_response ?? '').trim()).filter(Boolean));
+    const kept = transcripts.filter((t) => !(t.speaker === 'assistant' && answers.has(String(t.content).trim())));
+    return { kept, dropped: transcripts.length - kept.length };
+}
 
 function buildTimeline(meeting, transcripts, interactions) {
     const items = [
@@ -173,24 +195,41 @@ function main() {
     const dbPath = path.resolve(opts.db ?? defaultDbPath());
     const db = openDb(dbPath);
 
+    // The open is lazy: a file that is not a database only fails on the first query.
+    const readDb = (fn) => {
+        try { return fn(); } catch (err) { return fail(`${err?.message ?? err} (database: ${dbPath})`); }
+    };
+
     if (opts.list) {
-        printList(listMeetings(db), dbPath);
+        const [rows, skipped] = readDb(() => [listMeetings(db), countSkipped(db)]);
+        printList(rows, dbPath, skipped);
         return;
     }
 
-    const meeting = pickMeeting(db, opts, dbPath);
-    const transcripts = db.prepare('SELECT * FROM transcripts WHERE meeting_id = ? ORDER BY timestamp_ms, id').all(meeting.id);
-    const interactions = db.prepare('SELECT * FROM ai_interactions WHERE meeting_id = ? ORDER BY timestamp, id').all(meeting.id);
-    const integrity = quickCheck(db);
+    const { meeting, transcripts, interactions, integrity, skipped } = readDb(() => {
+        const meeting = pickMeeting(db, opts, dbPath);
+        return {
+            meeting,
+            transcripts: db.prepare('SELECT * FROM transcripts WHERE meeting_id = ? ORDER BY timestamp_ms, id').all(meeting.id),
+            interactions: db.prepare('SELECT * FROM ai_interactions WHERE meeting_id = ? ORDER BY timestamp, id').all(meeting.id),
+            integrity: quickCheck(db),
+            skipped: countSkipped(db),
+        };
+    });
 
     const s = localStamp(meeting.start_time);
     const outDir = path.resolve(
         opts.out ?? path.join(os.homedir(), 'Documents', 'natively-interviews', `${s.date}_${s.hm.replace(':', '')}_${slug(meeting.title)}`)
     );
-    fs.mkdirSync(outDir, { recursive: true });
-
     const logsDir = path.resolve(opts.logs ?? path.join(SCRIPT_DIR, '..'));
-    const logs = copyLogs(logsDir, outDir, meeting);
+    let logs;
+    try {
+        fs.mkdirSync(outDir, { recursive: true });
+        logs = copyLogs(logsDir, outDir, meeting);
+    } catch (err) {
+        fail(`could not write the export to ${outDir} (logs from ${logsDir}): ${err.message}`);
+    }
+    const timelineTranscripts = dropDuplicatedAssistantLines(transcripts, interactions);
 
     const header = [
         `# ${meeting.title}`,
@@ -201,6 +240,10 @@ function main() {
         `- Answers: ${interactions.length}`,
         `- Processed: ${meeting.is_processed ? 'yes' : 'no'}`,
         `- DB quick_check: ${integrity}`,
+        ...(skipped ? [`- WARNING: ${skippedNote(skipped)}`] : []),
+        ...(timelineTranscripts.dropped
+            ? [`- Timeline note: ${timelineTranscripts.dropped} ASSISTANT line(s) identical to an ANSWER omitted (the app logs each answer in both places; interview.json keeps all rows)`]
+            : []),
         `- Meeting id: ${meeting.id}`,
         `- Logs copied: ${logs.copied.length ? logs.copied.join(', ') : 'none'}`,
         ...(logs.missing.length ? [`- Logs missing: ${logs.missing.join(', ')}`] : []),
@@ -209,18 +252,18 @@ function main() {
         '## Timeline',
         '',
     ];
-    const timeline = buildTimeline(meeting, transcripts, interactions);
-    fs.writeFileSync(path.join(outDir, 'interview.md'), header.join('\n') + timeline.join('\n\n') + '\n');
-    fs.writeFileSync(path.join(outDir, 'interview.json'), JSON.stringify({ meeting, transcripts, interactions, integrity }, null, 2));
+    const timeline = buildTimeline(meeting, timelineTranscripts.kept, interactions);
+    try {
+        fs.writeFileSync(path.join(outDir, 'interview.md'), header.join('\n') + timeline.join('\n\n') + '\n');
+        fs.writeFileSync(path.join(outDir, 'interview.json'), JSON.stringify({ meeting, transcripts, interactions, integrity }, null, 2));
+    } catch (err) {
+        fail(`could not write the export to ${outDir}: ${err.message}`);
+    }
 
     process.stdout.write(
-        `Exported to ${outDir}\n  transcript lines: ${transcripts.length}\n  answers: ${interactions.length}\n  quick_check: ${integrity}\n  logs copied: ${logs.copied.length}, missing: ${logs.missing.length}\n`
+        `Exported to ${outDir}\n  transcript lines: ${transcripts.length}\n  answers: ${interactions.length}\n  quick_check: ${integrity}\n  logs copied: ${logs.copied.length}, missing: ${logs.missing.length}\n` +
+        (skipped ? `  ${skippedNote(skipped)}\n` : '')
     );
 }
 
-try {
-    main();
-} catch (err) {
-    // The open is lazy: a file that is not a database only fails on the first query.
-    fail(`${err?.message ?? err} (database: ${path.resolve(process.argv.includes('--db') ? process.argv[process.argv.indexOf('--db') + 1] : defaultDbPath())})`);
-}
+main();
