@@ -18,7 +18,18 @@ const crypto = require('crypto');
 // ~20 ms at 1000 transcript + 500 answer rows, ~51 ms at a 2-hour estimate, once per 60 s on the main thread.
 export const MEETING_AUTOSAVE_INTERVAL_MS = 60_000;
 
+/** Meeting lifecycle events for the interview archive (electron/archive/InterviewArchive.ts). */
+export interface MeetingLifecycleListener {
+    started(meetingId: string, startMs: number): void;
+    rotated(oldMeetingId: string, newMeetingId: string, newStartMs: number): void;
+    stopped(meetingId: string, durationMs: number): void;
+    discarded(meetingId: string): void;
+    saved(meetingId: string): void;
+    quitting(meetingId: string): void;
+}
+
 export class MeetingPersistence {
+    private lifecycleListener: MeetingLifecycleListener | null = null;
     private session: SessionTracker;
     private llmHelper: LLMHelper;
     // One id per meeting: the autosaves and the final stopMeeting() save all write this row.
@@ -30,6 +41,20 @@ export class MeetingPersistence {
         this.llmHelper = llmHelper;
     }
 
+    public setLifecycleListener(l: MeetingLifecycleListener | null): void {
+        this.lifecycleListener = l;
+    }
+
+    /** A listener failure must never reach the meeting: log it and go on. */
+    private notifyLifecycle(event: keyof MeetingLifecycleListener, call: (l: MeetingLifecycleListener) => void): void {
+        const l = this.lifecycleListener;
+        if (!l) return;
+        try {
+            call(l);
+        } catch (err: any) {            console.error(`[Archive] FAILED meeting=- step=listener:${event} reason=${err?.message ?? err} (meeting unaffected; staging kept)`);
+        }
+    }
+
     /** Meeting became active: start the periodic autosave. Idempotent. */
     public startAutosave(): void {
         if (this.autosaveTimer) return;
@@ -37,6 +62,8 @@ export class MeetingPersistence {
         this.activeMeetingId = crypto.randomUUID();
         this.autosaveTimer = setInterval(() => this.autosaveNow(), MEETING_AUTOSAVE_INTERVAL_MS);
         this.autosaveTimer.unref?.();
+        const id = this.activeMeetingId as string;
+        this.notifyLifecycle('started', l => l.started(id, this.session.getSessionStartTime()));
     }
 
     /** Meeting ended or the session was reset: stop the timer and forget the id. */
@@ -56,7 +83,12 @@ export class MeetingPersistence {
 
     /** The session was reset mid-meeting: keep the timer, save what follows under a new meeting id. */
     public rotateAutosaveId(): void {
-        if (this.activeMeetingId) this.activeMeetingId = crypto.randomUUID();
+        if (!this.activeMeetingId) return;
+        const oldId: string = this.activeMeetingId;
+        const newId: string = crypto.randomUUID();
+        this.activeMeetingId = newId;
+        // IntelligenceManager.reset() calls session.reset() first, so this is the new segment's start.
+        this.notifyLifecycle('rotated', l => l.rotated(oldId, newId, this.session.getSessionStartTime()));
     }
 
     /**
@@ -89,7 +121,9 @@ export class MeetingPersistence {
     /** before-quit: write the active meeting now so the next start's recoverUnprocessedMeetings finishes it. */
     public saveActiveMeetingOnQuit(): void {
         if (!this.activeMeetingId) return;
+        const quitId: string = this.activeMeetingId;
         const lines = this.autosaveNow();
+        this.notifyLifecycle('quitting', l => l.quitting(quitId));
         if (lines !== null) console.log(`[MeetingPersistence] saved active meeting on quit (${lines} transcript lines)`);
         this.stopAutosave();
     }
@@ -129,9 +163,11 @@ export class MeetingPersistence {
         const durationMs = Date.now() - this.session.getSessionStartTime();
         if (durationMs < 1000) {
             console.log("Meeting too short, ignoring.");
+            this.notifyLifecycle('discarded', l => l.discarded(meetingId));
             this.session.reset();
             return null;
         }
+        this.notifyLifecycle('stopped', l => l.stopped(meetingId, durationMs));
 
         const snapshot = {
             transcript: [...this.session.getArchiveTranscript()],
@@ -161,7 +197,9 @@ export class MeetingPersistence {
             console.error("Failed to save placeholder", e);
         }
 
-        this.processAndSaveMeeting(snapshot, meetingId, metadataSnapshot).catch(err => {
+        this.processAndSaveMeeting(snapshot, meetingId, metadataSnapshot).then(() => {
+            this.notifyLifecycle('saved', l => l.saved(meetingId));
+        }).catch(err => {
             console.error('[MeetingPersistence] Background processing failed:', err);
         });
 
