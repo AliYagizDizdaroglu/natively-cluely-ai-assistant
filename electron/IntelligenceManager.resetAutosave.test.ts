@@ -9,7 +9,7 @@ vi.mock('electron', () => ({
     app: { isPackaged: false, getPath: vi.fn(() => 'C:/tmp'), getName: vi.fn(() => 'test'), on: vi.fn() },
     safeStorage: { isEncryptionAvailable: () => false, encryptString: (s: string) => Buffer.from(s), decryptString: (b: Buffer) => b.toString() },
     ipcMain: { handle: vi.fn(), on: vi.fn() },
-    BrowserWindow: { getAllWindows: () => [] },
+    BrowserWindow: { getAllWindows: (): any[] => [] },
 }));
 
 import { IntelligenceManager } from './IntelligenceManager';

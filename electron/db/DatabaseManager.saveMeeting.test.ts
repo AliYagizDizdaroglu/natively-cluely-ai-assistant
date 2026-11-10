@@ -42,7 +42,7 @@ vi.mock('better-sqlite3', async () => {
 let userData = '';
 vi.mock('electron', () => ({
     app: { getPath: vi.fn(() => userData), getName: vi.fn(() => 'test'), on: vi.fn() },
-    BrowserWindow: { getAllWindows: () => [] },
+    BrowserWindow: { getAllWindows: (): any[] => [] },
 }));
 
 import { DatabaseManager, Meeting } from './DatabaseManager';
@@ -127,7 +127,7 @@ describe('recoverUnprocessedMeetings keeps the row own timing (C1)', () => {
         m.date = new Date(S + D).toISOString(); // created_at = the last autosave, 30 min after the start
         db.saveMeeting(m, S, D);
 
-        const persistence = new MeetingPersistence(new SessionTracker(), { generateMeetingSummary: async () => null } as any);
+        const persistence = new MeetingPersistence(new SessionTracker(), { generateMeetingSummary: async (): Promise<any> => null } as any);
         await persistence.recoverUnprocessedMeetings();
 
         const row = (db as any).db.prepare('SELECT start_time, duration_ms, is_processed FROM meetings WHERE id = ?').get('crashed');
