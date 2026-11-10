@@ -51,7 +51,8 @@ export class MeetingPersistence {
         if (!l) return;
         try {
             call(l);
-        } catch (err: any) {            console.error(`[Archive] FAILED meeting=- step=listener:${event} reason=${err?.message ?? err} (meeting unaffected; staging kept)`);
+        } catch (err: any) {
+            console.error(`[Archive] FAILED meeting=- step=listener:${event} reason=${err?.message ?? err} (meeting unaffected; staging kept)`);
         }
     }
 
