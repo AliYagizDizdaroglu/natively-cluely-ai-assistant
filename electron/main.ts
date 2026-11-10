@@ -274,6 +274,13 @@ import { pickTurnDetection, turnDispatchInput, isLateFinalChip } from './service
 import { describeVerbalHedgeAtStartup } from './llm/verbalHedge'
 import { describeFollowUpParentAtStartup } from './llm/followUpParent'
 import { describeEarlierQuestionAtStartup } from './llm/earlierQuestion'
+import { InterviewArchive } from './archive/InterviewArchive'
+import { resolveArchiveMode, describeArchiveAtStartup } from './archive/archiveMode'
+import { readAppCommit, readDistBuiltAt } from './archive/appInfo'
+
+// Where interviews are archived: local only, never under OneDrive-synced Desktop/Documents. Null off Windows.
+const archiveRoot = (): string | null =>
+  process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'natively', 'interviews') : null
 
 export class AppState {
   private static instance: AppState | null = null
@@ -286,6 +293,7 @@ export class AppState {
   public processingHelper: ProcessingHelper
 
   private intelligenceManager: IntelligenceManager
+  private interviewArchive: InterviewArchive | null = null
   private themeManager: ThemeManager
   private ragManager: RAGManager | null = null
   private knowledgeOrchestrator: any = null
@@ -533,6 +541,26 @@ export class AppState {
 
     // Initialize IntelligenceManager with LLMHelper
     this.intelligenceManager = new IntelligenceManager(this.processingHelper.getLLMHelper())
+
+    // Interview archive: records every meeting the user starts (unless off) and sweeps crashed ones at startup.
+    // AppState is built after the log rotation in whenReady, so getLogFile() holds THIS session's header.
+    const archiveDir = archiveRoot()
+    if (archiveDir) {
+      const mode = resolveArchiveMode(process.env, app.isPackaged)
+      this.interviewArchive = new InterviewArchive({
+        root: archiveDir,
+        recording: mode.on,
+        modeReason: mode.reason,
+        debugLogPath: getLogFile() ?? '',
+        diagLogPath: path.join(process.cwd(), 'verbal-diag.log'),
+        readMeeting: id => DatabaseManager.getInstance().getMeetingExportRows(id),
+        integrity: () => DatabaseManager.getInstance().getStartupIntegrity(),
+        appInfo: { commit: readAppCommit(app.getAppPath()), distBuiltAt: readDistBuiltAt(app.getAppPath()) },
+        now: Date.now,
+        openStream: f => fs.createWriteStream(f, { flags: 'a' }),
+      })
+      if (mode.on) this.intelligenceManager.setMeetingLifecycleListener(this.interviewArchive)
+    }
 
     // Initialize ThemeManager
     this.themeManager = ThemeManager.getInstance()
@@ -1442,6 +1470,7 @@ export class AppState {
             console.log(`[Main] SystemAudio->STT: chunk #${_sysChunkCount}, ${chunk.length}B, googleSTT=${this.googleSTT ? 'active' : 'NULL'}`);
           }
           this.writeInterviewerStt(chunk);
+          this.archiveAudio('interviewer', chunk);   // raw chunk (not earPcm): a fault drill's ear mute must not reach the archive
           this.onInterviewerAudio(chunk);
           // Live Mode tee — no-ops unless the live router is connected.
           this.liveRouter?.write(this.earPcm(chunk), this.systemAudioCapture?.getSampleRate() ?? 16000);
@@ -1464,8 +1493,9 @@ export class AppState {
 
       if (!this.microphoneCapture) {
         this.microphoneCapture = new MicrophoneCapture();
-        this.microphoneCapture.on('data', (_chunk: Buffer) => {
+        this.microphoneCapture.on('data', (chunk: Buffer) => {
           // Mic audio not routed to STT — interviewer channel only
+          this.archiveAudio('me', chunk);
         });
         this.microphoneCapture.on('sample_rate_changed', (rate: number) => {
           console.log(`[Main] MicrophoneCapture rate updated dynamically to ${rate}Hz`);
@@ -1560,6 +1590,7 @@ export class AppState {
           console.log(`[Main] (Reconfigured) SystemAudio->STT: chunk #${_rcfgSysChunkCount}, ${chunk.length}B, googleSTT=${this.googleSTT ? 'active' : 'NULL'}`);
         }
         this.writeInterviewerStt(chunk);
+        this.archiveAudio('interviewer', chunk);   // raw chunk (not earPcm): a fault drill's ear mute must not reach the archive
         this.onInterviewerAudio(chunk);
         // Live Mode tee — no-ops unless the live router is connected.
         this.liveRouter?.write(this.earPcm(chunk), this.systemAudioCapture?.getSampleRate() ?? 16000);
@@ -1603,6 +1634,7 @@ export class AppState {
             console.log(`[Main] (Default) SystemAudio->STT: chunk #${_dfltSysChunkCount}, ${chunk.length}B, googleSTT=${this.googleSTT ? 'active' : 'NULL'}`);
           }
           this.writeInterviewerStt(chunk);
+          this.archiveAudio('interviewer', chunk);   // raw chunk (not earPcm): a fault drill's ear mute must not reach the archive
           this.onInterviewerAudio(chunk);
           // Live Mode tee — no-ops unless the live router is connected.
           this.liveRouter?.write(this.earPcm(chunk), this.systemAudioCapture?.getSampleRate() ?? 16000);
@@ -1649,8 +1681,9 @@ export class AppState {
       this.microphoneCapture = new MicrophoneCapture(inputDeviceId || undefined);
       this._micSttRateApplied = false;
 
-      this.microphoneCapture.on('data', (_chunk: Buffer) => {
+      this.microphoneCapture.on('data', (chunk: Buffer) => {
         // Mic audio not routed to STT — interviewer channel only
+        this.archiveAudio('me', chunk);
       });
       this.microphoneCapture.on('sample_rate_changed', (rate: number) => {
         console.log(`[Main] (Reconfigured) MicrophoneCapture rate updated dynamically to ${rate}Hz`);
@@ -1674,8 +1707,9 @@ export class AppState {
         this.microphoneCapture = new MicrophoneCapture(); // Default
         this._micSttRateApplied = false;
 
-        this.microphoneCapture.on('data', (_chunk: Buffer) => {
+        this.microphoneCapture.on('data', (chunk: Buffer) => {
           // Mic audio not routed to STT — interviewer channel only
+          this.archiveAudio('me', chunk);
         });
         this.microphoneCapture.on('sample_rate_changed', (rate: number) => {
           console.log(`[Main] (Reconfigured Default) MicrophoneCapture rate updated dynamically to ${rate}Hz`);
@@ -1865,8 +1899,9 @@ export class AppState {
         }
 
         // Re-wire the listeners that reconfigureAudio normally sets up.
-        this.microphoneCapture.on('data', (_chunk: Buffer) => {
+        this.microphoneCapture.on('data', (chunk: Buffer) => {
           // Mic audio not routed to STT — interviewer channel only
+          this.archiveAudio('me', chunk);
         });
         this.microphoneCapture.on('sample_rate_changed', () => { });
         this.microphoneCapture.on('speech_ended', () => { });
@@ -2475,6 +2510,22 @@ export class AppState {
    */
   private writeInterviewerStt(chunk: Buffer): void {
     this.sttChannel.write(chunk);
+  }
+
+  /** Tee of one raw capture chunk into the interview archive (no-op when the archive is off or no meeting is recording). */
+  private archiveAudio(track: 'interviewer' | 'me', chunk: Buffer): void {
+    this.interviewArchive?.writeAudio(
+      track,
+      chunk,
+      (track === 'interviewer' ? this.systemAudioCapture : this.microphoneCapture)?.getSampleRate() ?? 48000,
+    )
+  }
+
+  /** Startup: archive the interviews a crash, kill or quit left in staging. Runs after recovery has titled their rows. */
+  public sweepInterviewArchive(): Promise<void> | undefined {
+    return this.interviewArchive?.sweep().catch(err => {
+      console.error(`[Archive] FAILED meeting=- step=sweep reason=${(err as Error)?.message ?? err} (meeting unaffected; staging kept)`)
+    })
   }
 
   public setSttEnabled(enabled: boolean): void {
@@ -3704,6 +3755,7 @@ async function initializeApp() {
     console.log(`[Main] ${describeFollowUpParentAtStartup()}`)
     console.log(`[Main] ${describeEarlierQuestionAtStartup()}`)
     console.log(describeTurnReviveAtStartup())
+    console.log(describeArchiveAtStartup(process.env, app.isPackaged, archiveRoot()))
   } catch (e) {
     console.error(`[Main] ${(e as Error).message} — refusing to start`)
     app.exit(1)
@@ -3923,7 +3975,7 @@ async function initializeApp() {
   // Recover unprocessed meetings (persistence check)
   appState.getIntelligenceManager().recoverUnprocessedMeetings().catch(err => {
     console.error('[Main] Failed to recover unprocessed meetings:', err);
-  });
+  }).then(() => appState.sweepInterviewArchive());
 
   // Note: We do NOT force dock show here anymore, respecting stealth mode.
 
