@@ -345,20 +345,109 @@ class StuckStream extends EventEmitter {
 }
 
 describe('InterviewArchive: fix round 1', () => {
-    it('I1. a THROWING db read keeps the staging folder (never "no row"), logs step=db, and a later sweep archives it', async () => {
+    it('N2. a THROWING db read still archives everything but the DB content (no gate), records the failure and says how to re-export', async () => {
         const env = mkEnv();
-        await crashSession(env, 'A', { audioSec: 5, checkpointAtSec: 5, prompts: 0 });
+        await crashSession(env, 'A', { audioSec: 5, checkpointAtSec: 5, prompts: 1 });
         env.rows.A = () => { throw new Error('SQLITE_CORRUPT: database disk image is malformed'); };
         nextSession(env);
         await env.make().sweep();
-        expect(staging(env.root)).toEqual(['A']);
-        expect(finals(env.root)).toEqual([]);
-        expect(errors.some((e) => e.includes('step=db') && e.includes('SQLITE_CORRUPT'))).toBe(true);
-        expect(logs).toContain('[Archive] sweep found=1 archived=0 skipped=0 failed=1 owned=0');
-        env.rows.A = rowsFor('A');
-        await env.make().sweep();
-        expect(finals(env.root)).toHaveLength(1);
         expect(staging(env.root)).toEqual([]);
+        expect(finals(env.root)).toEqual(['2026-11-10_1200_db-unreadable']);
+        expect(logs).toContain('[Archive] sweep found=1 archived=1 skipped=0 failed=0 owned=0');
+        const dir = path.join(env.root, finals(env.root)[0]);
+        expect(listAll(dir)).toEqual([
+            'audio/interviewer.wav', 'audio/me.wav', 'interview.md', 'logs/natively_debug.log', 'logs/verbal-diag.meeting.log', 'manifest.json', 'prompts.jsonl.gz',
+        ]);
+        const md = fs.readFileSync(path.join(dir, 'interview.md'), 'utf8');
+        expect(md).toContain('DB unreadable at archive time: SQLITE_CORRUPT: database disk image is malformed; re-export the transcript later with scripts/export-interview.mjs --id A');
+        expect(md).toContain('- Meeting id: A');
+        const man = manifestOf(env.root, finals(env.root)[0]);
+        expect(man.failures.find((f: any) => f.step === 'db')).toEqual({ step: 'db', reason: 'DB read failed for meeting A: SQLITE_CORRUPT: database disk image is malformed' });
+        expect(man.counts.promptLines).toBe(1);
+        expectWav(path.join(dir, 'audio', 'interviewer.wav'), 5, 0.1);
+    });
+
+    it('N2b. a throwing read on the stop path also archives (no staging left) even with no content', async () => {
+        const env = mkEnv();
+        env.rows.A = () => { throw new Error('SQLITE_CORRUPT'); };
+        const a = env.make();
+        a.started('A', START);
+        feed(a, env, 2);
+        a.stopped('A', 2000);
+        a.saved('A');
+        await a.whenIdle();
+        expect(staging(env.root)).toEqual([]);
+        expect(finals(env.root)).toEqual(['2026-11-10_1200_db-unreadable']);
+    });
+
+    it('N1. the render time is counted exactly once in syncMs', async () => {
+        const env = mkEnv();
+        await crashSession(env, 'A', { audioSec: 5, checkpointAtSec: 5, prompts: 0 });
+        let calls = 0;
+        const title = { toString() { if (calls++ === 0) { const end = performance.now() + 100; while (performance.now() < end) { /* busy */ } } return 'Slow Title'; } };
+        env.rows.A = { ...(rowsFor('A') as any), meeting: { id: 'A', title, start_time: START, duration_ms: 5000, is_processed: 1 } };
+        nextSession(env);
+        await env.make().sweep();
+        const l = logs.find((x) => x.startsWith('[Archive] archived '))!;
+        const syncMs = Number(/syncMs=([\d.]+)/.exec(l)![1]);
+        expect(syncMs).toBeGreaterThanOrEqual(90); // the 100 ms render is counted ...
+        expect(syncMs).toBeLessThan(190);          // ... once, not twice
+    });
+
+    it('N1b. syncMs grows with the diag slice (virtual clock, +1 ms per reading)', async () => {
+        const run = async (bytes: number) => {
+            const env = mkEnv();
+            await crashSession(env, 'A', { audioSec: 5, checkpointAtSec: 5, prompts: 0 });
+            const line = `[${iso(1000)}] ${'d'.repeat(1000)}\n`;
+            fs.appendFileSync(env.diagLog, line.repeat(Math.ceil(bytes / line.length)));
+            env.rows.A = rowsFor('A');
+            nextSession(env);
+            let t = 0;
+            const spy = vi.spyOn(performance, 'now').mockImplementation(() => (t += 1));
+            logs.length = 0;
+            try { await env.make().sweep(); } finally { spy.mockRestore(); }
+            return Number(/syncMs=([\d.]+)/.exec(logs.find((x) => x.startsWith('[Archive] archived '))!)![1]);
+        };
+        const small = await run(50_000);
+        const big = await run(4_000_000);
+        expect(big).toBeGreaterThan(small + 20);
+    });
+
+    it('N3. a prompt backlog failure and a prompt stream error are recorded in the manifest', async () => {
+        for (const kind of ['backlog', 'error'] as const) {
+            const env = mkEnv();
+            const stub = new StuckStream();
+            if (kind === 'error') stub.write = () => { setImmediate(() => stub.emit('error', new Error('EIO: disk gone'))); return true; };
+            const a = env.make({ openStream: (f) => (f.endsWith('prompts.jsonl') ? (stub as any) : (fs.createWriteStream(f) as any)) });
+            a.started('A', START);
+            feed(a, env, 2);
+            if (kind === 'backlog') for (let i = 0; i < 12; i++) prompt('p'.repeat(1_000_000)); else { prompt('x'); await wait(20); }
+            a.stopped('A', 2000);
+            a.saved('A');
+            await a.whenIdle();
+            const man = manifestOf(env.root, finals(env.root)[0]);
+            const f = man.failures.find((x: any) => x.step === 'prompts');
+            expect(f, kind).toBeDefined();
+            expect(f.reason, kind).toMatch(kind === 'backlog' ? /backlog/ : /EIO/);
+        }
+    });
+
+    it('N4. the discard rename is retried like the final rename (EPERM twice, then success)', async () => {
+        const env = mkEnv();
+        await crashSession(env, 'A', { audioSec: 5, checkpointAtSec: 5, prompts: 0, zeroTail: 56 });
+        env.rows.A = { ok: false, reason: 'no row' };
+        nextSession(env);
+        const realRename = fs.promises.rename.bind(fs.promises);
+        let blocked = 0;
+        const sr = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from: any, to: any) => {
+            if (String(to).endsWith('.discard') && blocked++ < 2) throw Object.assign(new Error('EPERM: locked'), { code: 'EPERM' });
+            return realRename(from, to);
+        });
+        await env.make().sweep();
+        sr.mockRestore();
+        expect(blocked).toBe(3);
+        expect(staging(env.root)).toEqual([]);
+        expect(errors.filter((e) => e.includes('[Archive] FAILED'))).toEqual([]);
     });
 
     it('I2a. the manifest write fails, then the rename fails: recording.json is still there and a later sweep archives', async () => {

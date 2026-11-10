@@ -214,6 +214,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
                 checkpointFailedLogged: false, metaChain: Promise.resolve(),
             };
             this.open = rec;
+            this.failedStarts.delete(id);
             this.ownedThisProcess.add(id);
             setPromptArchiveSink((line) => this.capturePromptLine(line));
             if (!this.checkpointTimer) {
@@ -245,6 +246,15 @@ export class InterviewArchive implements MeetingLifecycleListener {
         }
     }
 
+    /** First prompt-capture failure of a recording: log it, stop writing, and persist it so the manifest can list it. */
+    private failPrompts(r: Recording, reason: string): void {
+        if (r.promptFailed) return;
+        r.promptFailed = true;
+        r.meta.promptFailure = reason;
+        this.logFailed(r.id, 'prompts', reason);
+        this.persistMeta(r).catch((): void => undefined);
+    }
+
     capturePromptLine(line: CapturedPrompt): void {
         const r = this.open;
         if (!r || r.promptFailed) return;
@@ -254,21 +264,17 @@ export class InterviewArchive implements MeetingLifecycleListener {
                 const s = this.deps.openStream(path.join(r.dir, 'prompts.jsonl'));
                 r.promptClosed = new Promise<void>((res) => s.once('close', () => res()));
                 s.on('error', (err: unknown) => {
-                    if (r.promptFailed) return;
-                    r.promptFailed = true;
-                    this.logFailed(r.id, 'prompts', errMsg(err));
+                    this.failPrompts(r, errMsg(err));
                 });
                 r.promptStream = s;
             }
             r.promptStream.write(JSON.stringify(line) + '\n');
             r.promptLines++;
             if (r.promptStream.writableLength > PROMPT_BACKLOG_MAX_BYTES) {
-                r.promptFailed = true;
-                this.logFailed(r.id, 'prompts', `disk backlog ${r.promptStream.writableLength} bytes exceeds ${PROMPT_BACKLOG_MAX_BYTES}`);
+                this.failPrompts(r, `disk backlog ${r.promptStream.writableLength} bytes exceeds ${PROMPT_BACKLOG_MAX_BYTES}`);
             }
         } catch (err) {
-            r.promptFailed = true;
-            this.logFailed(r.id, 'prompts', errMsg(err));
+            this.failPrompts(r, errMsg(err));
         }
         const dt = performance.now() - t0;
         r.promptSyncTotal += dt;
@@ -539,13 +545,16 @@ export class InterviewArchive implements MeetingLifecycleListener {
 
         // 2. db + content gate (D10)
         let rows: ExportRows;
+        let dbThrew: string | null = null;
         try {
             rows = this.deps.readMeeting(id);
         } catch (err) {
-            // A read ERROR (corrupt db) is not "no row": the content was never seen, so nothing may be deleted. Abort
-            // here with the staging folder intact; the next start tries again.
-            this.logFailed(id, 'db', errMsg(err));
-            return 'failed';
+            // A read ERROR (corrupt db) is not "no row": the content was never seen, so there is no gate and nothing is
+            // deleted. Archive everything that does not need the DB now (a retry could wait for ever on a db that
+            // keeps throwing, and the session log rotates away); the md says how to re-export the transcript later.
+            dbThrew = errMsg(err);
+            fail('db', `DB read failed for meeting ${id}: ${dbThrew}`);
+            rows = { ok: false, reason: 'db read failed' };
         }
         const stats: Record<Track, TrackMeta> | null = rec.tracks ?? null; // closed: final; unclosed: last checkpoint; null: unknown
         const realSec = stats ? Math.max(stats.interviewer?.realSec ?? 0, stats.me?.realSec ?? 0) : null;
@@ -553,7 +562,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
         const answers = rows.ok ? rows.interactions.length : 0;
         // (the repo is not strictNullChecks, so `!rows.ok` does not narrow the union)
         const rowErr: string | null = rows.ok ? null : (rows as { ok: false; reason: string }).reason;
-        const unprovable = rowErr === 'db not open' || rowErr === 'start_time not integer';
+        const unprovable = dbThrew !== null || rowErr === 'db not open' || rowErr === 'start_time not integer';
         const keep = unprovable || lines > 0 || answers > 0 || realSec === null || realSec >= MIN_REAL_SEC_TO_KEEP;
         if (!keep) {
             const detail = `0 transcript lines, 0 answers, ${(realSec ?? 0).toFixed(1)} s real audio`;
@@ -562,7 +571,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
             const discard = dir + DISCARD_SUFFIX;
             try {
                 await m.io(fs.promises.rm(discard, { recursive: true, force: true })); // a stale one from an earlier kill
-                await m.io(fs.promises.rename(dir, discard));
+                await this.renameWithRetry(dir, discard, m);
             } catch (err) {
                 this.logFailed(id, 'db', `could not discard the staging folder: ${errMsg(err)}`);
                 return 'failed';
@@ -576,7 +585,8 @@ export class InterviewArchive implements MeetingLifecycleListener {
             }
             return 'skipped';
         }
-        if (rowErr !== null) fail('db', `no DB row for meeting ${id}: ${rowErr}`);
+        if (rowErr !== null && dbThrew === null) fail('db', `no DB row for meeting ${id}: ${rowErr}`);
+        if (rec.promptFailure) fail('prompts', rec.promptFailure);
         const closed = rec.closed === true;
         let durationMs: number | null;
         if (closed) durationMs = rec.durationMs;
@@ -717,14 +727,33 @@ export class InterviewArchive implements MeetingLifecycleListener {
             for (const [name, render] of [['md', renderInterviewMarkdown], ['json', renderInterviewJson]] as const) {
                 try {
                     const dst = path.join(dir, name === 'md' ? 'interview.md' : 'interview.json');
-                    const t0 = performance.now(); // rendering is synchronous main-thread work: it is part of syncMs
+                    // (rendering is synchronous main-thread work; the meter is running here, so it is counted once, by itself)
                     const text = (render as (a: typeof args) => string)(args);
-                    m.add(performance.now() - t0);
                     await m.io(fs.promises.writeFile(dst + '.tmp', text));
                     await m.io(fs.promises.rename(dst + '.tmp', dst));
                 } catch (err) {
                     fail(name, errMsg(err));
                 }
+            }
+        } else if (dbThrew !== null) {
+            // No transcript to render: leave a notice (and the way back to the content) where interview.md would be.
+            try {
+                const s = localStamp(rec.startTimeMs);
+                const text = [
+                    `# Interview ${id} (DB unreadable)`,
+                    '',
+                    `- DB unreadable at archive time: ${dbThrew}; re-export the transcript later with scripts/export-interview.mjs --id ${id}`,
+                    `- Start (local): ${s.date} ${s.hm}`,
+                    `- Meeting id: ${id}`,
+                    `- Logs copied: ${copiedLogs.length ? copiedLogs.join(', ') : 'none'}`,
+                    ...(sliceLines !== null ? [`- verbal-diag.meeting.log: ${sliceLines} line(s)`] : []),
+                    '',
+                ].join('\n');
+                const dst = path.join(dir, 'interview.md');
+                await m.io(fs.promises.writeFile(dst + '.tmp', text));
+                await m.io(fs.promises.rename(dst + '.tmp', dst));
+            } catch (err) {
+                fail('md', errMsg(err));
             }
         }
         await this.afterStep(id, 'md+json');
@@ -732,7 +761,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
         // 7. manifest
         const startMs: number = rows.ok ? rows.meeting.start_time : rec.startTimeMs;
         const title: string | null = rows.ok ? rows.meeting.title ?? null : null;
-        const folderBase = interviewFolderName(startMs, rows.ok ? (title === PLACEHOLDER_TITLE ? 'interview' : title) : 'no-db-row');
+        const folderBase = interviewFolderName(startMs, rows.ok ? (title === PLACEHOLDER_TITLE ? 'interview' : title) : (dbThrew !== null ? 'db-unreadable' : 'no-db-row'));
         const tracksOut: Record<string, any> = {};
         for (const t of TRACKS) {
             const w = wav[t];
@@ -760,7 +789,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
                 archivedAt: new Date(this.deps.now()).toISOString(), archivedBy: by, modeReason: rec.modeReason,
                 appCommit: rec.appCommit, distBuiltAt: rec.distBuiltAt, sessionHeader: rec.sessionHeader ?? null,
                 splitFrom: rec.splitFrom ?? null, splitTo: rec.splitTo ?? null, folderBase,
-                counts: { transcriptLines: lines, answers, promptLines },
+                counts: { transcriptLines: dbThrew !== null ? null : lines, answers: dbThrew !== null ? null : answers, promptLines },
                 statsAsOf: rec.statsAsOf ?? null, recordingClosed: closed, tracks: tracksOut,
                 prompts: { rawBytes, gzBytes, syncMsTotal: rec.promptSync?.syncMsTotal ?? null, syncMsMax: rec.promptSync?.syncMsMax ?? null },
                 logs: { debug: debugLog, diagSliceLines: sliceLines },
@@ -788,6 +817,20 @@ export class InterviewArchive implements MeetingLifecycleListener {
         return out;
     }
 
+    /** Windows: an AV scan or the search indexer can hold a just-closed file; retry after 200, 400, 800 ms. */
+    private async renameWithRetry(from: string, to: string, m: SyncMeter): Promise<void> {
+        let attempt = 0;
+        for (;;) {
+            try {
+                await m.io(fs.promises.rename(from, to));
+                return;
+            } catch (err: any) {
+                if (!['EPERM', 'EBUSY', 'EACCES'].includes(err?.code) || attempt >= RENAME_RETRY_MS.length) throw err;
+                await m.io(sleep(RENAME_RETRY_MS[attempt++]));
+            }
+        }
+    }
+
     private async finalRename(id: string, by: string, dir: string, folderBase: string, failureCount: number, m: SyncMeter): Promise<JobResult> {
         try {
             for (const f of await m.io(this.listLeftoverTmp(dir))) await m.io(fs.promises.rm(path.join(dir, f), { force: true }));
@@ -797,16 +840,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
                 if (!(await m.io(exists(candidate)))) target = candidate;
             }
             if (target === null) throw new Error(`all folder names ${folderBase} .. ${folderBase}-${MAX_NAME_SUFFIX} exist`);
-            let attempt = 0;
-            for (;;) {
-                try {
-                    await m.io(fs.promises.rename(dir, target));
-                    break;
-                } catch (err: any) {
-                    if (!['EPERM', 'EBUSY', 'EACCES'].includes(err?.code) || attempt >= RENAME_RETRY_MS.length) throw err;
-                    await m.io(sleep(RENAME_RETRY_MS[attempt++]));
-                }
-            }
+            await this.renameWithRetry(dir, target, m);
             // The rename succeeded: only now is recording.json (the resume state) no longer needed. A kill before this
             // line leaves one harmless extra file in the final folder.
             await m.io(fs.promises.rm(path.join(target, 'recording.json'), { force: true }));
