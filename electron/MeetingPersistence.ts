@@ -387,8 +387,11 @@ Return ONLY valid JSON (no markdown code blocks):
                 // EC-07 fix: guard against malformed duration strings (e.g. corrupted DB row)
                 const mins = parseInt(parts[0]) || 0;
                 const secs = parseInt(parts[1]) || 0;
-                const durationMs = ((mins * 60) + secs) * 1000;
-                const startTime = new Date(details.date).getTime();
+                // Keep the row's own timing: details.date is created_at, i.e. the last autosave time, and
+                // using it shifts start_time to the END of a crashed meeting (negative export offsets).
+                const timing = db.getMeetingTiming(m.id);
+                const durationMs = timing?.durationMs ?? ((mins * 60) + secs) * 1000;
+                const startTime = timing?.startTimeMs ?? new Date(details.date).getTime();
 
                 const snapshot = {
                     transcript: details.transcript as TranscriptSegment[],

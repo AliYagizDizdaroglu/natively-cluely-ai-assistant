@@ -1017,9 +1017,9 @@ export class DatabaseManager {
         const deleteInteractions = this.db.prepare('DELETE FROM ai_interactions WHERE meeting_id = ?');
 
         const runTransaction = this.db.transaction(() => {
-            // 0. Re-save (autosave, then the final save): INSERT OR REPLACE only cascades to children when
-            // PRAGMA foreign_keys is ON, which this class never sets. Clear them explicitly so a re-save
-            // replaces the meeting instead of duplicating its transcript and answers.
+            // 0. Re-save (autosave, then the final save). better-sqlite3 enables foreign keys by default, so
+            // REPLACE already cascades; the explicit deletes are defence in case that default ever changes
+            // (this class never sets PRAGMA foreign_keys itself), so a re-save can never duplicate children.
             deleteTranscripts.run(meeting.id);
             deleteInteractions.run(meeting.id);
 
@@ -1256,6 +1256,14 @@ export class DatabaseManager {
             console.error(`[DatabaseManager] Failed to delete meeting ${id}:`, error);
             return false;
         }
+    }
+
+    /** The meeting's own recorded start and duration (not created_at, which is the last save time). */
+    public getMeetingTiming(id: string): { startTimeMs: number; durationMs: number } | null {
+        if (!this.db) return null;
+        const row = this.db.prepare('SELECT start_time, duration_ms FROM meetings WHERE id = ?').get(id) as any;
+        if (!row || typeof row.start_time !== 'number' || typeof row.duration_ms !== 'number') return null;
+        return { startTimeMs: row.start_time, durationMs: row.duration_ms };
     }
 
     public getUnprocessedMeetings(): Meeting[] {

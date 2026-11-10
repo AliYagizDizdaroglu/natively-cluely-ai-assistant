@@ -42,9 +42,12 @@ vi.mock('better-sqlite3', async () => {
 let userData = '';
 vi.mock('electron', () => ({
     app: { getPath: vi.fn(() => userData), getName: vi.fn(() => 'test'), on: vi.fn() },
+    BrowserWindow: { getAllWindows: () => [] },
 }));
 
 import { DatabaseManager, Meeting } from './DatabaseManager';
+import { MeetingPersistence } from '../MeetingPersistence';
+import { SessionTracker } from '../SessionTracker';
 
 function meeting(id: string, nTranscript: number, nUsage: number, isProcessed = false): Meeting {
     return {
@@ -112,5 +115,25 @@ describe('DatabaseManager startup integrity check', () => {
         expect(err).toBeDefined();
         expect(String(err[0])).toContain('bad page 4');
         expect(String(err[0])).not.toContain('bad page 5');
+    });
+});
+
+describe('recoverUnprocessedMeetings keeps the row own timing (C1)', () => {
+    it('start_time and duration_ms survive recovery of an autosaved row whose created_at is later', async () => {
+        const db = DatabaseManager.getInstance();
+        const S = Date.UTC(2026, 10, 10, 12, 0, 0);
+        const D = 1_800_000;
+        const m = meeting('crashed', 3, 1); // isProcessed false, as an autosave writes it
+        m.date = new Date(S + D).toISOString(); // created_at = the last autosave, 30 min after the start
+        db.saveMeeting(m, S, D);
+
+        const persistence = new MeetingPersistence(new SessionTracker(), { generateMeetingSummary: async () => null } as any);
+        await persistence.recoverUnprocessedMeetings();
+
+        const row = (db as any).db.prepare('SELECT start_time, duration_ms, is_processed FROM meetings WHERE id = ?').get('crashed');
+        expect(row.is_processed).toBe(1);
+        expect(row.start_time).toBe(S);
+        expect(row.duration_ms).toBe(D);
+        expect(count('transcripts', 'crashed')).toBe(3);
     });
 });
