@@ -26,6 +26,7 @@ export interface TrackStream {
     end(): unknown;
     on(event: string, cb: (...args: any[]) => void): unknown;
     once(event: string, cb: (...args: any[]) => void): unknown;
+    removeListener(event: string, cb: (...args: any[]) => void): unknown;
     readonly writableLength: number;
 }
 
@@ -150,13 +151,23 @@ export class AudioTrackWriter {
             try {
                 const total = Math.round(durationMs * RATE / 1000);
                 let remaining = (total - this.written) * 2;
-                while (remaining > 0 && !this.failed) {
-                    const bytes = Math.min(remaining, CLOSE_PAD_SLICE_BYTES);
-                    const ok = stream.write(ZERO.subarray(0, bytes));
-                    this.written += bytes / 2;
-                    this.paddedSamples += bytes / 2;
-                    remaining -= bytes;
-                    if (!ok) await new Promise<void>((resolve) => { stream.once('drain', () => resolve()); stream.once('close', () => resolve()); });
+                // One drain/close listener pair for the whole tail (a listener per slice would trip MaxListeners).
+                let wake: (() => void) | null = null;
+                const onWake = () => { const w = wake; wake = null; w?.(); };
+                stream.on('drain', onWake);
+                stream.on('close', onWake);
+                try {
+                    while (remaining > 0 && !this.failed) {
+                        const bytes = Math.min(remaining, CLOSE_PAD_SLICE_BYTES);
+                        const ok = stream.write(ZERO.subarray(0, bytes));
+                        this.written += bytes / 2;
+                        this.paddedSamples += bytes / 2;
+                        remaining -= bytes;
+                        if (!ok) await new Promise<void>((resolve) => { wake = resolve; });
+                    }
+                } finally {
+                    stream.removeListener('drain', onWake);
+                    stream.removeListener('close', onWake);
                 }
             } catch (err) {
                 this.fail(err);

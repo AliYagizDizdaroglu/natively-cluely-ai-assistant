@@ -188,7 +188,15 @@ describe('AudioTrackWriter', () => {
         fs.writeFileSync(f, wavHeader(0)); // the fake stream writes nothing; close() still repairs the header of this file
         const w = new AudioTrackWriter(f, START, () => fake, label);
         for (let k = 1; k <= 500; k++) w.write(c48(500), 48000, START + 20 * k); // 10 s of speech
+        // M1: one wait per close(), not one 'close' listener per pad slice (11 live listeners print MaxListenersExceededWarning)
+        let maxClose = 0;
+        const origOn = fake.on.bind(fake);
+        const origOnce = fake.once.bind(fake);
+        const track = () => { maxClose = Math.max(maxClose, fake.listenerCount('close')); };
+        fake.on = ((e: string, cb: any) => { const r = origOn(e, cb); track(); return r; }) as any;
+        fake.once = ((e: string, cb: any) => { const r = origOnce(e, cb); track(); return r; }) as any;
         await w.close(3_600_000);
+        expect(maxClose).toBeLessThanOrEqual(3);
         expect(err).not.toHaveBeenCalled();
         expect(w.stats().writtenSamples / 16000).toBeCloseTo(3600, 1);
         expect(fake.peak).toBeLessThanOrEqual(8 * 1024 * 1024);
