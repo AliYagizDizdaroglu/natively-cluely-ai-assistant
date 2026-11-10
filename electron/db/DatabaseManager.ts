@@ -103,10 +103,30 @@ export class DatabaseManager {
                 console.warn('[DatabaseManager] Vector search will fall back to JS cosine similarity');
             }
 
+            this.logIntegrity();
             this.runMigrations();
         } catch (error) {
             console.error('[DatabaseManager] Failed to initialize database:', error);
             throw error;
+        }
+    }
+
+    /**
+     * One-time startup check (log only: no repair, no refusal). natively.db was found b-tree corrupt
+     * and nothing reported it. quick_check is O(db size), a few ms on a database this small.
+     */
+    private logIntegrity() {
+        if (!this.db) return;
+        try {
+            const rows = this.db.pragma('quick_check') as Array<{ quick_check: string }>;
+            const lines = rows.map(r => r.quick_check);
+            if (lines.length === 1 && lines[0] === 'ok') {
+                console.log('[DatabaseManager] integrity: ok');
+            } else {
+                console.error(`[DatabaseManager] INTEGRITY FAILED: ${lines.slice(0, 5).join(' | ')}`);
+            }
+        } catch (err) {
+            console.error(`[DatabaseManager] INTEGRITY FAILED: quick_check threw: ${(err as Error)?.message ?? err}`);
         }
     }
 
@@ -993,7 +1013,16 @@ export class DatabaseManager {
             detailedSummary: meeting.detailedSummary
         });
 
+        const deleteTranscripts = this.db.prepare('DELETE FROM transcripts WHERE meeting_id = ?');
+        const deleteInteractions = this.db.prepare('DELETE FROM ai_interactions WHERE meeting_id = ?');
+
         const runTransaction = this.db.transaction(() => {
+            // 0. Re-save (autosave, then the final save): INSERT OR REPLACE only cascades to children when
+            // PRAGMA foreign_keys is ON, which this class never sets. Clear them explicitly so a re-save
+            // replaces the meeting instead of duplicating its transcript and answers.
+            deleteTranscripts.run(meeting.id);
+            deleteInteractions.run(meeting.id);
+
             // 1. Insert Meeting
             insertMeeting.run(
                 meeting.id,
