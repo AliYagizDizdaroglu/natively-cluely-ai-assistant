@@ -2038,6 +2038,9 @@ export class AppState {
       this.intelligenceManager.setMeetingMetadata(metadata);
     }
 
+    // Persist the interview every 60 s from here on, so a crash, kill or quit does not lose it.
+    this.intelligenceManager.startMeetingAutosave();
+
     // Reset overlay position to default center so each new meeting starts
     // with the overlay in a predictable centered position, regardless of where
     // the user moved it during the previous meeting session.
@@ -3956,6 +3959,13 @@ async function initializeApp() {
   app.on("before-quit", (event) => {
     console.log("App is quitting, cleaning up resources...");
     appState.setQuitting(true);
+
+    // A meeting still open at quit is written now (synchronous); recoverUnprocessedMeetings finishes it next start.
+    try {
+      appState.getIntelligenceManager().saveActiveMeetingOnQuit();
+    } catch (e) {
+      console.error('[Main] Failed to save active meeting on quit:', e);
+    }
 
     // Dispose CropperWindowHelper to clean up IPC listeners and prevent memory leaks
     // This is critical to prevent resource leaks and ensure proper cleanup
