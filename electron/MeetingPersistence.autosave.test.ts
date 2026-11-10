@@ -100,11 +100,73 @@ describe('MeetingPersistence autosave (R1)', () => {
         persistence.stopAutosave();
     });
 
-    it('skips a session shorter than 1 s', () => {
+    it('skips a session shorter than 1 s (guard exercised: autosave is active)', () => {
         const { session, persistence } = setup();
+        persistence.startAutosave();
         say(session, 'hi');
+        vi.advanceTimersByTime(500);
         expect(persistence.autosaveNow()).toBeNull();
         expect(saveMeeting).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(600);
+        expect(persistence.autosaveNow()).toBe(1);
+        persistence.stopAutosave();
+    });
+
+    it('the meeting starts when autosave starts, not at construction (I1)', () => {
+        const { session, persistence } = setup();
+        vi.advanceTimersByTime(600_000); // ten idle minutes before Start
+        persistence.startAutosave();
+        const startedAt = Date.now();
+        say(session, 'first question');
+        vi.advanceTimersByTime(60_000);
+        const [, start, dur] = saveMeeting.mock.calls[0];
+        expect(start).toBe(startedAt);
+        expect(dur).toBe(60_000);
+        persistence.stopAutosave();
+    });
+
+    it('saves what compaction and the usage cap evicted from memory (I3)', async () => {
+        const { session, persistence } = setup();
+        persistence.startAutosave();
+        for (let i = 0; i < 1900; i++) session.handleTranscript({ speaker: 'interviewer', text: `l${i}`, timestamp: i, final: true });
+        for (let i = 0; i < 600; i++) session.pushUsage({ type: 'assist', timestamp: i, question: `q${i}`, answer: `a${i}` });
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(session.getFullTranscript().length).toBeLessThan(1900); // precondition: compaction ran
+        expect(session.getFullUsage()).toHaveLength(500);
+        const saved = saveMeeting.mock.calls.at(-1)![0];
+        expect(saved.transcript).toHaveLength(1900);
+        expect(saved.usage).toHaveLength(600);
+        expect(saved.transcript[0].text).toBe('l0');
+        persistence.stopAutosave();
+    });
+
+    it('rotateAutosaveId keeps the timer and switches the id (I2)', () => {
+        const { session, persistence } = setup();
+        persistence.startAutosave();
+        say(session, 'before');
+        vi.advanceTimersByTime(60_000);
+        const oldId = saveMeeting.mock.calls[0][0].id;
+        session.reset();
+        persistence.rotateAutosaveId();
+        say(session, 'after');
+        vi.advanceTimersByTime(60_000);
+        const last = saveMeeting.mock.calls.at(-1)![0];
+        expect(last.id).not.toBe(oldId);
+        expect(last.transcript.map((t: any) => t.text)).toEqual(['after']);
+        expect(vi.getTimerCount()).toBe(1);
+        persistence.stopAutosave();
+    });
+
+    it('writes the unprocessed placeholder BEFORE background processing can write the processed row (M4)', async () => {
+        const { session, persistence } = setup();
+        session.setMeetingMetadata({ title: 'Calendar title', source: 'calendar' }); // no LLM title await
+        persistence.startAutosave();
+        say(session, 'one line');
+        vi.advanceTimersByTime(5_000);
+        await persistence.stopMeeting();
+        await vi.advanceTimersByTimeAsync(0);
+        const flags = saveMeeting.mock.calls.map((c) => c[0].isProcessed);
+        expect(flags).toEqual([false, true]);
     });
 
     it('saves usage-only sessions', () => {

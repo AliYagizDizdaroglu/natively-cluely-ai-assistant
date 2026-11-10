@@ -32,6 +32,7 @@ export class MeetingPersistence {
     /** Meeting became active: start the periodic autosave. Idempotent. */
     public startAutosave(): void {
         if (this.autosaveTimer) return;
+        this.session.markMeetingStart();
         this.activeMeetingId = crypto.randomUUID();
         this.autosaveTimer = setInterval(() => this.autosaveNow(), MEETING_AUTOSAVE_INTERVAL_MS);
         this.autosaveTimer.unref?.();
@@ -44,6 +45,15 @@ export class MeetingPersistence {
         this.activeMeetingId = null;
     }
 
+    public isAutosaving(): boolean {
+        return this.activeMeetingId !== null;
+    }
+
+    /** The session was reset mid-meeting: keep the timer, save what follows under a new meeting id. */
+    public rotateAutosaveId(): void {
+        if (this.activeMeetingId) this.activeMeetingId = crypto.randomUUID();
+    }
+
     /**
      * Persists the current snapshot as an unprocessed meeting under the active id. Returns the number of
      * transcript lines saved, or null when skipped (no active meeting, <1 s, nothing to save, or a failure).
@@ -53,10 +63,10 @@ export class MeetingPersistence {
         if (!this.activeMeetingId) return null;
         try {
             const durationMs = Date.now() - this.session.getSessionStartTime();
-            const transcript = [...this.session.getFullTranscript()];
+            const transcript = [...this.session.getArchiveTranscript()];
             const interim = this.session.getLastInterimInterviewer();
             if (interim) transcript.push({ ...interim, final: true });
-            const usage = [...this.session.getFullUsage()];
+            const usage = [...this.session.getArchiveUsage()];
             if (durationMs < 1000 || (transcript.length === 0 && usage.length === 0)) return null;
 
             DatabaseManager.getInstance().saveMeeting(
@@ -119,8 +129,8 @@ export class MeetingPersistence {
         }
 
         const snapshot = {
-            transcript: [...this.session.getFullTranscript()],
-            usage: [...this.session.getFullUsage()],
+            transcript: [...this.session.getArchiveTranscript()],
+            usage: [...this.session.getArchiveUsage()],
             startTime: this.session.getSessionStartTime(),
             durationMs: durationMs,
             context: this.session.getFullSessionContext()
@@ -133,11 +143,8 @@ export class MeetingPersistence {
         // 2. Reset state immediately so new meeting can start or UI is clean
         this.session.reset();
 
-        this.processAndSaveMeeting(snapshot, meetingId, metadataSnapshot).catch(err => {
-            console.error('[MeetingPersistence] Background processing failed:', err);
-        });
-
-        // 4. Initial Save (Placeholder)
+        // 4. Initial Save (Placeholder). BEFORE the background worker starts: if the worker finishes without
+        // an await it writes the processed row, and a later placeholder would overwrite it as unprocessed.
         const placeholder = this.placeholderMeeting(meetingId, snapshot.transcript, snapshot.usage, durationMs);
 
         try {
@@ -148,6 +155,10 @@ export class MeetingPersistence {
         } catch (e) {
             console.error("Failed to save placeholder", e);
         }
+
+        this.processAndSaveMeeting(snapshot, meetingId, metadataSnapshot).catch(err => {
+            console.error('[MeetingPersistence] Background processing failed:', err);
+        });
 
         return meetingId;
     }
