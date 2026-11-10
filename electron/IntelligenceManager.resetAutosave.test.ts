@@ -56,6 +56,10 @@ describe('IntelligenceManager.reset during an active meeting (I2)', () => {
         expect(before.isProcessed).toBe(false);
         expect(before.transcript.map((t: any) => t.text)).toEqual(['before the reset']);
 
+        const line = (console.log as any).mock.calls.map((c: any[]) => String(c[0])).find((l: string) => l.startsWith('[MeetingPersistence] reset mid-meeting'));
+        const newId = (m as any).persistence.activeMeetingId;
+        expect(line).toBe(`[MeetingPersistence] reset mid-meeting: saved ${before.id} (1 lines), continuing as ${newId}`);
+
         // half 2: autosave continues with the post-reset content under a new id
         say(m, 'after the reset');
         vi.advanceTimersByTime(60_000);
