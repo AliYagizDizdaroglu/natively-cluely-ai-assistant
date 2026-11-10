@@ -277,6 +277,7 @@ import { describeEarlierQuestionAtStartup } from './llm/earlierQuestion'
 import { InterviewArchive } from './archive/InterviewArchive'
 import { resolveArchiveMode, describeArchiveAtStartup } from './archive/archiveMode'
 import { readAppCommit, readDistBuiltAt } from './archive/appInfo'
+import { waitAtMost } from './archive/waitAtMost'
 
 // Where interviews are archived: local only, never under OneDrive-synced Desktop/Documents. Null off Windows.
 const archiveRoot = (): string | null =>
@@ -1470,11 +1471,11 @@ export class AppState {
             console.log(`[Main] SystemAudio->STT: chunk #${_sysChunkCount}, ${chunk.length}B, googleSTT=${this.googleSTT ? 'active' : 'NULL'}`);
           }
           this.writeInterviewerStt(chunk);
-          this.archiveAudio('interviewer', chunk);   // raw chunk (not earPcm): a fault drill's ear mute must not reach the archive
           this.onInterviewerAudio(chunk);
           // Live Mode tee — no-ops unless the live router is connected.
           this.liveRouter?.write(this.earPcm(chunk), this.systemAudioCapture?.getSampleRate() ?? 16000);
           this.routerSession?.write(chunk, this.systemAudioCapture?.getSampleRate() ?? 16000);   // the 3.8 router's own tee (flag on only)
+          this.archiveAudio('interviewer', chunk);   // after every other consumer; the raw chunk (not earPcm) so a fault drill's ear mute never reaches the archive
         });
         this.systemAudioCapture.on('sample_rate_changed', (rate: number) => {
           console.log(`[Main] SystemAudioCapture rate updated dynamically to ${rate}Hz`);
@@ -1590,11 +1591,11 @@ export class AppState {
           console.log(`[Main] (Reconfigured) SystemAudio->STT: chunk #${_rcfgSysChunkCount}, ${chunk.length}B, googleSTT=${this.googleSTT ? 'active' : 'NULL'}`);
         }
         this.writeInterviewerStt(chunk);
-        this.archiveAudio('interviewer', chunk);   // raw chunk (not earPcm): a fault drill's ear mute must not reach the archive
         this.onInterviewerAudio(chunk);
         // Live Mode tee — no-ops unless the live router is connected.
         this.liveRouter?.write(this.earPcm(chunk), this.systemAudioCapture?.getSampleRate() ?? 16000);
         this.routerSession?.write(chunk, this.systemAudioCapture?.getSampleRate() ?? 16000);   // the 3.8 router's own tee (flag on only)
+        this.archiveAudio('interviewer', chunk);   // after every other consumer; the raw chunk (not earPcm) so a fault drill's ear mute never reaches the archive
       });
       this.systemAudioCapture.on('sample_rate_changed', (rate: number) => {
         console.log(`[Main] (Reconfigured) SystemAudioCapture rate updated dynamically to ${rate}Hz`);
@@ -1634,11 +1635,11 @@ export class AppState {
             console.log(`[Main] (Default) SystemAudio->STT: chunk #${_dfltSysChunkCount}, ${chunk.length}B, googleSTT=${this.googleSTT ? 'active' : 'NULL'}`);
           }
           this.writeInterviewerStt(chunk);
-          this.archiveAudio('interviewer', chunk);   // raw chunk (not earPcm): a fault drill's ear mute must not reach the archive
           this.onInterviewerAudio(chunk);
           // Live Mode tee — no-ops unless the live router is connected.
           this.liveRouter?.write(this.earPcm(chunk), this.systemAudioCapture?.getSampleRate() ?? 16000);
           this.routerSession?.write(chunk, this.systemAudioCapture?.getSampleRate() ?? 16000);   // the 3.8 router's own tee (flag on only)
+          this.archiveAudio('interviewer', chunk);   // after every other consumer; the raw chunk (not earPcm) so a fault drill's ear mute never reaches the archive
         });
         this.systemAudioCapture.on('sample_rate_changed', (rate: number) => {
           console.log(`[Main] (Reconfigured Default) SystemAudioCapture rate updated dynamically to ${rate}Hz`);
@@ -3973,9 +3974,13 @@ async function initializeApp() {
   }
 
   // Recover unprocessed meetings (persistence check)
-  appState.getIntelligenceManager().recoverUnprocessedMeetings().catch(err => {
+  const recovery = appState.getIntelligenceManager().recoverUnprocessedMeetings().catch(err => {
     console.error('[Main] Failed to recover unprocessed meetings:', err);
-  }).then(() => appState.sweepInterviewArchive());
+  });
+  // The interview archive sweep waits for recovery (it needs the recovered rows), but at most 120 s: a hung recovery must
+  // not keep a crashed meeting's log from being archived before the next start rotates it away.
+  waitAtMost(recovery, 120_000, () => console.warn('[Archive] WARNING recovery has not finished after 120 s: sweeping anyway'))
+    .then(() => appState.sweepInterviewArchive());
 
   // Note: We do NOT force dock show here anymore, respecting stealth mode.
 
