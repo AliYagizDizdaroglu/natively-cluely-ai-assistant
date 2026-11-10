@@ -65,6 +65,10 @@ export class SessionTracker {
     // Full Session Tracking (Persisted)
     private fullTranscript: TranscriptSegment[] = [];
     private fullUsage: any[] = []; // UsageInteraction
+    // Save-only copies: never compacted, never capped, cleared only by reset(). The LLM context keeps using
+    // fullTranscript/fullUsage. Memory: a few thousand short strings per meeting.
+    private archiveTranscript: TranscriptSegment[] = [];
+    private archiveUsage: any[] = [];
     private sessionStartTime: number = Date.now();
 
     // Rolling summarization: epoch summaries preserve early context when arrays are compacted
@@ -231,6 +235,7 @@ export class SessionTracker {
         if (!isInternalPrompt) {
             // Add to session transcript
             this.fullTranscript.push(segment);
+            this.archiveTranscript.push(segment);
             // Compact transcript with summarization instead of losing early context
             // Fire-and-forget: sync context; errors are caught internally
             void this.compactTranscriptIfNeeded().catch(e =>
@@ -272,13 +277,15 @@ export class SessionTracker {
         });
 
         // Also add to fullTranscript so it persists in the session history (and summaries)
-        this.fullTranscript.push({
+        const assistantSegment: TranscriptSegment = {
             speaker: 'assistant',
             text: cleanText,
             timestamp: Date.now(),
             final: true,
             confidence: 1.0
-        });
+        };
+        this.fullTranscript.push(assistantSegment);
+        this.archiveTranscript.push(assistantSegment);
 
         // Compact transcript with summarization instead of losing early context
         // Fire-and-forget: sync context; errors are caught internally
@@ -446,6 +453,21 @@ export class SessionTracker {
         return this.sessionStartTime;
     }
 
+    /** The meeting begins now: its start (and so its duration and offsets) must not include idle time before Start. */
+    markMeetingStart(): void {
+        this.sessionStartTime = Date.now();
+    }
+
+    /** Every transcript segment of the session, for saving. Unlike getFullTranscript() it survives compaction. */
+    getArchiveTranscript(): TranscriptSegment[] {
+        return this.archiveTranscript;
+    }
+
+    /** Every usage entry of the session, for saving. Unlike getFullUsage() it survives the 500 cap. */
+    getArchiveUsage(): any[] {
+        return this.archiveUsage;
+    }
+
     // ============================================
     // Usage Tracking
     // ============================================
@@ -463,16 +485,19 @@ export class SessionTracker {
      * Public method to log usage from external sources (e.g. IPC direct chat)
      */
     logUsage(type: string, question: string, answer: string): void {
-        this.fullUsage.push({
+        const entry = {
             type,
             timestamp: Date.now(),
             question,
             answer
-        });
+        };
+        this.fullUsage.push(entry);
+        this.archiveUsage.push(entry);
     }
 
     pushUsage(entry: any): void {
         this.fullUsage.push(entry);
+        this.archiveUsage.push(entry);
         this.capUsageArray();
     }
 
@@ -500,6 +525,8 @@ export class SessionTracker {
         this.contextItems = [];
         this.fullTranscript = [];
         this.fullUsage = [];
+        this.archiveTranscript = [];
+        this.archiveUsage = [];
         this.transcriptEpochSummaries = [];
         this.sessionStartTime = Date.now();
         this.lastAssistantMessage = null;
