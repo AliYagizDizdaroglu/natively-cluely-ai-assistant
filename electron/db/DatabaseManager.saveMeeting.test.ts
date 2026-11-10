@@ -1,0 +1,116 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+
+// better-sqlite3 in node_modules is built for Electron's ABI and cannot load under plain node. This shim
+// backs the same API surface DatabaseManager uses with node:sqlite, so saveMeeting's EXACT SQL runs on a
+// real SQLite engine. `shim.foreignKeys` lets a test turn FK enforcement off (the case the code must not rely on).
+const shim = vi.hoisted(() => ({ foreignKeys: true, quickCheck: null as null | Array<{ quick_check: string }> }));
+
+vi.mock('better-sqlite3', async () => {
+    // vite cannot resolve the prefix-only builtin 'node:sqlite' through import(); a real require can.
+    const { DatabaseSync } = (await import('module')).createRequire(process.cwd() + '/')('node:sqlite');
+    class Database {
+        private d: any;
+        constructor(file: string) {
+            this.d = new DatabaseSync(file, { enableForeignKeyConstraints: shim.foreignKeys });
+        }
+        prepare(sql: string) {
+            const s = this.d.prepare(sql);
+            return { run: (...a: any[]) => s.run(...a), get: (...a: any[]) => s.get(...a), all: (...a: any[]) => s.all(...a) };
+        }
+        exec(sql: string) { this.d.exec(sql); }
+        pragma(str: string, opts?: { simple?: boolean }) {
+            if (str.startsWith('quick_check') && shim.quickCheck) return shim.quickCheck;
+            const rows = this.d.prepare(`PRAGMA ${str}`).all() as any[];
+            if (opts?.simple) return rows.length ? Object.values(rows[0])[0] : undefined;
+            return rows;
+        }
+        transaction(fn: () => void) {
+            return () => {
+                this.d.exec('BEGIN');
+                try { fn(); this.d.exec('COMMIT'); } catch (e) { this.d.exec('ROLLBACK'); throw e; }
+            };
+        }
+        loadExtension() { throw new Error('no extension in test shim'); }
+        close() { this.d.close(); }
+    }
+    return { default: Database };
+});
+
+let userData = '';
+vi.mock('electron', () => ({
+    app: { getPath: vi.fn(() => userData), getName: vi.fn(() => 'test'), on: vi.fn() },
+}));
+
+import { DatabaseManager, Meeting } from './DatabaseManager';
+
+function meeting(id: string, nTranscript: number, nUsage: number, isProcessed = false): Meeting {
+    return {
+        id, title: 'Processing...', date: new Date().toISOString(), duration: '0:05', summary: 'Generating summary...',
+        detailedSummary: { actionItems: [], keyPoints: [] },
+        transcript: Array.from({ length: nTranscript }, (_, i) => ({ speaker: 'interviewer', text: `line ${i}`, timestamp: 1000 + i })),
+        usage: Array.from({ length: nUsage }, (_, i) => ({ type: 'assist' as const, timestamp: 2000 + i, question: `q${i}`, answer: `a${i}` })),
+        isProcessed,
+    };
+}
+const count = (table: string, id: string) =>
+    ((DatabaseManager.getInstance() as any).db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE meeting_id = ?`).get(id) as any).n;
+const meetingRows = (id: string) =>
+    ((DatabaseManager.getInstance() as any).db.prepare('SELECT COUNT(*) AS n FROM meetings WHERE id = ?').get(id) as any).n;
+
+beforeEach(() => {
+    userData = fs.mkdtempSync(path.join(os.tmpdir(), 'natively-dbtest-'));
+    (DatabaseManager as any).instance = undefined;
+    shim.quickCheck = null;
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+});
+afterEach(() => {
+    try { (DatabaseManager as any).instance?.db?.close(); } catch { /* already closed */ }
+    (DatabaseManager as any).instance = undefined;
+    fs.rmSync(userData, { recursive: true, force: true });
+    shim.foreignKeys = true;
+    vi.restoreAllMocks();
+});
+
+describe.each([true, false])('DatabaseManager.saveMeeting re-save (foreign keys %s)', (fk) => {
+    it('keeps one meeting row and no duplicate children after repeated autosaves + the final save', () => {
+        shim.foreignKeys = fk;
+        const db = DatabaseManager.getInstance();
+        db.saveMeeting(meeting('m1', 3, 1), 5000, 60000);
+        db.saveMeeting(meeting('m1', 5, 2), 5000, 120000);
+        db.saveMeeting(meeting('m1', 7, 3, true), 5000, 180000);
+        expect(meetingRows('m1')).toBe(1);
+        expect(count('transcripts', 'm1')).toBe(7);
+        expect(count('ai_interactions', 'm1')).toBe(3);
+    });
+
+    it("does not touch another meeting's children", () => {
+        shim.foreignKeys = fk;
+        const db = DatabaseManager.getInstance();
+        db.saveMeeting(meeting('other', 4, 2), 1000, 1000);
+        db.saveMeeting(meeting('m1', 3, 1), 5000, 60000);
+        db.saveMeeting(meeting('m1', 3, 1), 5000, 60000);
+        expect(count('transcripts', 'other')).toBe(4);
+        expect(count('ai_interactions', 'other')).toBe(2);
+    });
+});
+
+describe('DatabaseManager startup integrity check', () => {
+    it('logs ok on a healthy database', () => {
+        DatabaseManager.getInstance();
+        expect((console.log as any).mock.calls.some((c: any[]) => c[0] === '[DatabaseManager] integrity: ok')).toBe(true);
+    });
+
+    it('logs the first 5 result lines on failure', () => {
+        shim.quickCheck = Array.from({ length: 8 }, (_, i) => ({ quick_check: `bad page ${i}` }));
+        DatabaseManager.getInstance();
+        const err = (console.error as any).mock.calls.find((c: any[]) => String(c[0]).startsWith('[DatabaseManager] INTEGRITY FAILED'));
+        expect(err).toBeDefined();
+        expect(String(err[0])).toContain('bad page 4');
+        expect(String(err[0])).not.toContain('bad page 5');
+    });
+});
