@@ -1,0 +1,194 @@
+import { performance } from 'perf_hooks';
+import { resampleTo16kMono } from '../audio/GeminiLiveRouter';
+import { wavHeader, fixWavHeader } from './wav';
+
+// One audio track of an archived interview: 16 kHz mono 16-bit WAV on the meeting's own timeline.
+// The native capture suppresses silence (one 20 ms zero keepalive per 100 ms instead of 5 frames), so plain
+// concatenation would shrink every silence; the writer re-builds the timeline from arrival time. No await and no
+// sync fs call on the write() path: the stream's I/O runs on libuv's pool, write() only queues.
+
+const RATE = 16000;
+// One 20 ms frame (320 samples): arrival jitter below this is ignored, not padded.
+const PAD_MIN_SAMPLES = 320;
+// Speech arrives every 20 ms; a 2 s hole after speech is a capture restart, not jitter (silence is keepalive zeros).
+const GAP_ALWAYS_PAD_MS = 2000;
+// Never allocate or queue one huge buffer for a clock step, a sleep or a dead device: at most 2 s per write() call,
+// the rest is carried to later chunks.
+const MAX_PAD_SAMPLES_PER_WRITE = 32_000;
+const ZERO = Buffer.alloc(2 * MAX_PAD_SAMPLES_PER_WRITE); // shared, never mutated
+const CLOSE_PAD_SLICE_BYTES = 32_000; // 1 s
+// 8 MiB = 262 s of 16 kHz audio queued: the disk has stopped.
+const BACKLOG_MAX_BYTES = 8 * 1024 * 1024;
+
+// The part of fs.WriteStream the writer uses (so tests can inject a stream).
+export interface TrackStream {
+    write(chunk: Buffer): boolean;
+    end(): unknown;
+    on(event: string, cb: (...args: any[]) => void): unknown;
+    once(event: string, cb: (...args: any[]) => void): unknown;
+    readonly writableLength: number;
+}
+
+export interface TrackStats {
+    chunks: number;
+    realSamples: number;
+    paddedSamples: number;
+    droppedZeroSamples: number;
+    writtenSamples: number;
+    syncMsTotal: number;
+    syncMsMax: number;
+    backlogMaxBytes: number;
+    error: string | null;
+}
+
+export class AudioTrackWriter {
+    private stream: TrackStream | null = null;
+    private failed = false;
+    private error: string | null = null;
+    private written = 0;
+    private chunks = 0;
+    private realSamples = 0;
+    private paddedSamples = 0;
+    private droppedZeroSamples = 0;
+    private syncMsTotal = 0;
+    private syncMsMax = 0;
+    private backlogMax = 0;
+    private prevZero = false;
+    private carrying = false;
+    private streamClosed: Promise<void> | null = null;
+    lastAtMs: number | null = null;
+
+    constructor(
+        private readonly file: string,
+        private readonly startMs: number,
+        private readonly openStream: (file: string) => TrackStream,
+        private readonly label: { meetingId: string; track: string },
+    ) {}
+
+    write(chunk: Buffer, sampleRate: number, atMs: number): void {
+        if (this.failed) return;
+        const t0 = performance.now();
+        try {
+            this.writeInner(chunk, sampleRate, atMs);
+        } catch (err) {
+            this.fail(err);
+        }
+        const dt = performance.now() - t0;
+        this.syncMsTotal += dt;
+        if (dt > this.syncMsMax) this.syncMsMax = dt;
+    }
+
+    private writeInner(chunk: Buffer, sampleRate: number, atMs: number): void {
+        const s = resampleTo16kMono(chunk, sampleRate, 1);
+        const n = s.length / 2;
+        let zero = true;
+        for (let i = 0; i < s.length; i++) if (s[i] !== 0) { zero = false; break; }
+        this.chunks++;
+        this.lastAtMs = atMs;
+
+        const target = Math.round((atMs - this.startMs) * 16);
+        const deficit = target - this.written - n;
+
+        // A zero chunk when the track is already ahead of the clock by at least this chunk: drop it (never a real one).
+        if (zero && this.written >= target) {
+            this.droppedZeroSamples += n;
+            this.prevZero = true;
+            return;
+        }
+
+        const first = this.stream === null;
+        const stream = this.ensureStream();
+        const pad = (first || this.prevZero || this.carrying) ? deficit > PAD_MIN_SAMPLES : deficit > GAP_ALWAYS_PAD_MS * 16;
+        if (pad) {
+            const p = Math.min(deficit, MAX_PAD_SAMPLES_PER_WRITE);
+            stream.write(ZERO.subarray(0, 2 * p));
+            this.written += p;
+            this.paddedSamples += p;
+            this.carrying = deficit - p > PAD_MIN_SAMPLES;
+        } else {
+            this.carrying = false;
+        }
+        if (n > 0) {
+            stream.write(s);
+            this.written += n;
+            if (!zero) this.realSamples += n;
+        }
+        this.prevZero = zero;
+        this.checkBacklog(stream);
+    }
+
+    private ensureStream(): TrackStream {
+        if (this.stream) return this.stream;
+        const stream = this.openStream(this.file);
+        stream.on('error', (err: unknown) => this.fail(err));
+        this.streamClosed = new Promise<void>((resolve) => stream.once('close', () => resolve()));
+        this.stream = stream;
+        stream.write(wavHeader(0));
+        return stream;
+    }
+
+    private checkBacklog(stream: TrackStream): void {
+        const len = stream.writableLength;
+        if (len > this.backlogMax) this.backlogMax = len;
+        if (len > BACKLOG_MAX_BYTES) {
+            this.fail(new Error(`disk backlog ${len} bytes exceeds ${BACKLOG_MAX_BYTES}`));
+        }
+    }
+
+    private fail(err: unknown): void {
+        if (this.failed) return;
+        this.failed = true;
+        this.error = err instanceof Error ? err.message : String(err);
+        console.error(`[Archive] FAILED meeting=${this.label.meetingId} step=track:${this.label.track} reason=${this.error} (meeting unaffected; staging kept)`);
+    }
+
+    /** Pads the tail to the meeting's duration, closes the file and fixes its header. Off the audio path. */
+    async close(durationMs: number): Promise<void> {
+        const stream = this.stream;
+        if (!stream) return;
+        if (!this.failed) {
+            try {
+                const total = Math.round(durationMs * RATE / 1000);
+                let remaining = (total - this.written) * 2;
+                while (remaining > 0 && !this.failed) {
+                    const bytes = Math.min(remaining, CLOSE_PAD_SLICE_BYTES);
+                    const ok = stream.write(ZERO.subarray(0, bytes));
+                    this.written += bytes / 2;
+                    this.paddedSamples += bytes / 2;
+                    remaining -= bytes;
+                    if (!ok) await new Promise<void>((resolve) => { stream.once('drain', () => resolve()); stream.once('close', () => resolve()); });
+                }
+            } catch (err) {
+                this.fail(err);
+            }
+        }
+        stream.end();
+        await this.streamClosed;
+        if (!this.failed) {
+            try { await fixWavHeader(this.file); } catch (err) { this.fail(err); }
+        }
+    }
+
+    /** Ends the stream without waiting (quit, discard). The returned promise resolves when it is closed; never rejects. */
+    abandon(): Promise<void> {
+        const stream = this.stream;
+        if (!stream) return Promise.resolve();
+        this.failed = true; // no further writes
+        try { stream.end(); } catch { /* process is exiting */ }
+        return (this.streamClosed ?? Promise.resolve()).then(() => fixWavHeader(this.file)).then((): void => undefined, (): void => undefined);
+    }
+
+    stats(): TrackStats {
+        return {
+            chunks: this.chunks,
+            realSamples: this.realSamples,
+            paddedSamples: this.paddedSamples,
+            droppedZeroSamples: this.droppedZeroSamples,
+            writtenSamples: this.written,
+            syncMsTotal: this.syncMsTotal,
+            syncMsMax: this.syncMsMax,
+            backlogMaxBytes: this.backlogMax,
+            error: this.error,
+        };
+    }
+}
