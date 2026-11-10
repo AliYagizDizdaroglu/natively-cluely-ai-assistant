@@ -424,3 +424,311 @@ describe('InterviewArchive: ids that are not ours, two meetings, quit, double st
         await a.whenIdle();
     });
 });
+
+// ------------------------------------------------------------------ crash recovery and the startup sweep
+
+const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const H1 = '=== Natively session started 2026-11-10T09:00:00.000Z ===';
+const H2 = '=== Natively session started 2026-11-10T13:00:00.000Z ===';
+
+/** Instance 1 of a crashed session: records, then "dies" (its streams are destroyed, nothing is closed or repaired). */
+async function crashSession(env: Env, id: string, o: { audioSec?: number; checkpointAtSec?: number | null; prompts?: number; zeroTail?: number } = {}) {
+    const streams: any[] = [];
+    const a1 = env.make({ openStream: (f) => { const s = fs.createWriteStream(f); streams.push(s); return s as any; } });
+    a1.started(id, START);
+    const audioSec = o.audioSec ?? 70;
+    const cp = o.checkpointAtSec === undefined ? 61 : o.checkpointAtSec;
+    feed(a1, env, cp ?? audioSec);
+    for (let i = 0; i < (o.prompts ?? 2); i++) prompt(`prompt ${i}`);
+    if (cp !== null) await a1.checkpoint();
+    if (cp !== null && audioSec > cp) feed(a1, env, audioSec - cp);
+    if (o.zeroTail) { feedKeepalive(a1, env, o.zeroTail); }
+    if (cp !== null) { env.clock.t += 500; await a1.checkpoint(); }
+    await wait(150); // the OS has the bytes; a kill loses nothing already written
+    for (const s of streams) s.destroy();
+    await wait(50);
+    setPromptArchiveSink(null);
+    return a1;
+}
+
+/** The new app session: its own log first, the crashed one's log as .1. */
+function nextSession(env: Env) {
+    fs.copyFileSync(env.debugLog, env.debugLog + '.1');
+    fs.writeFileSync(env.debugLog, `${H2}\nnew session\n`);
+}
+
+describe('InterviewArchive: sweep', () => {
+    it('8. a crash is archived by the next start: headers repaired, duration from the last audio write', async () => {
+        const env = mkEnv();
+        fs.writeFileSync(env.debugLog, `${H1}\ncrashed session line\n`);
+        env.rows.A = rowsFor('A', { durationMs: 61_000 });
+        // Instance 1 (reads H1): last chunk at +70 s, checkpoints at +61 s and +70.5 s, then dies. Its diag lines follow the offset.
+        const streams: any[] = [];
+        const c = env.make({ openStream: (f) => { const s = fs.createWriteStream(f); streams.push(s); return s as any; } });
+        c.started('A', START);
+        fs.appendFileSync(env.diagLog, `[${iso(1000)}] early\n[${iso(70_500 + 299_000)}] kept\n[${iso(70_500 + 301_000)}] not kept\n[${iso(70_500 + 400_000)}] never read\n`);
+        feed(c, env, 61);
+        prompt('p0'); prompt('p1');
+        await c.checkpoint();
+        feed(c, env, 9);
+        env.clock.t += 500;
+        await c.checkpoint();
+        await wait(150);
+        for (const s of streams) s.destroy();
+        await wait(50);
+        setPromptArchiveSink(null);
+        nextSession(env);
+        const a2 = env.make();
+        await a2.sweep();
+
+        expect(logs).toContain('[Archive] sweep found=1 archived=1 skipped=0 failed=0 owned=0');
+        expect(logs.filter((l) => l.startsWith('[Archive] header repaired meeting=A track='))).toHaveLength(2);
+        const folder = finals(env.root);
+        expect(folder).toEqual(['2026-11-10_1200_backend-interview']);
+        const dir = path.join(env.root, folder[0]);
+        const man = manifestOf(env.root, folder[0]);
+        expect(man.archivedBy).toBe('sweep');
+        expect(man.recordingClosed).toBe(false);
+        expect(man.durationMs).toBe(70_500);
+        expect(man.dbDurationMs).toBe(61_000);
+        expect(man.tracks.interviewer.headerRepaired).toBe(true);
+        expect(man.tracks.me.headerRepaired).toBe(true);
+        expect(man.failures).toHaveLength(1);
+        expect(man.failures[0].step).toBe('close');
+        expect(man.failures[0].reason).toMatch(/^recording not closed \(crash, kill or quit\): stats as of 20\d\d-/);
+        expect(man.tracks.interviewer.realSec).toBeCloseTo(70, 0);
+        expectWav(path.join(dir, 'audio', 'interviewer.wav'), 70, 0.05);
+        expectWav(path.join(dir, 'audio', 'me.wav'), 70, 0.05);
+        expect(zlib.gunzipSync(fs.readFileSync(path.join(dir, 'prompts.jsonl.gz'))).toString('utf8').trim().split('\n')).toHaveLength(2);
+        expect(fs.readFileSync(path.join(dir, 'logs', 'natively_debug.log'), 'utf8')).toBe(`${H1}\ncrashed session line\n`);
+        expect(fs.readFileSync(path.join(dir, 'logs', 'verbal-diag.meeting.log'), 'utf8'))
+            .toBe(`[${iso(1000)}] early\n[${iso(70_500 + 299_000)}] kept\n`);
+        expect(staging(env.root)).toEqual([]);
+    });
+
+    it('9. the Ctrl+R first half is archived by the next start, pointing at its second half', async () => {
+        const env = mkEnv();
+        env.rows.A = rowsFor('A');
+        const a1 = env.make();
+        a1.started('A', START);
+        feed(a1, env, 3);
+        a1.rotated('A', 'B', START + 3000);
+        feed(a1, env, 2);
+        a1.stopped('B', 2000);
+        a1.saved('B');
+        await a1.whenIdle();
+        expect(finals(env.root)).toHaveLength(1);
+        nextSession(env);
+        const a2 = env.make();
+        await a2.sweep();
+        expect(finals(env.root)).toHaveLength(2);
+        const mine = finals(env.root).map((n) => manifestOf(env.root, n)).find((m) => m.meetingId === 'A');
+        expect(mine.splitTo).toBe('B');
+        expect(mine.archivedBy).toBe('sweep');
+        expect(mine.recordingClosed).toBe(true);
+    });
+
+    it('4c. a killed 0/0 meeting with a checkpoint at 31 s real audio and no DB row is kept as no-db-row', async () => {
+        const env = mkEnv();
+        await crashSession(env, 'A', { audioSec: 31, checkpointAtSec: 31, prompts: 1 });
+        env.rows.A = { ok: false, reason: 'no row' };
+        nextSession(env);
+        const a2 = env.make();
+        await a2.sweep();
+        expect(finals(env.root)).toEqual(['2026-11-10_1200_no-db-row']);
+        const man = manifestOf(env.root, '2026-11-10_1200_no-db-row');
+        expect(man.failures.map((f: any) => f.step).sort()).toEqual(['close', 'db']);
+        expect(man.tracks.interviewer.realSec).toBeCloseTo(31, 0);
+    });
+
+    it('4e + 10. no row and no checkpoint ever (unknown real audio) is kept: audio, prompts, logs, manifest, no md/json', async () => {
+        const env = mkEnv();
+        await crashSession(env, 'A', { audioSec: 5, checkpointAtSec: null, prompts: 2 });
+        env.rows.A = { ok: false, reason: 'no row' };
+        nextSession(env);
+        const a2 = env.make();
+        await a2.sweep();
+        const dir = path.join(env.root, '2026-11-10_1200_no-db-row');
+        expect(listAll(dir)).toEqual([
+            'audio/interviewer.wav', 'audio/me.wav', 'logs/natively_debug.log', 'logs/verbal-diag.meeting.log', 'manifest.json', 'prompts.jsonl.gz',
+        ]);
+        const man = manifestOf(env.root, '2026-11-10_1200_no-db-row');
+        expect(man.durationMs).toBeNull();
+        expect(man.failures).toEqual([
+            { step: 'db', reason: 'no DB row for meeting A: no row' },
+            { step: 'close', reason: 'recording not closed (crash, kill or quit): stats as of never' },
+        ]);
+        expect(man.counts.promptLines).toBe(2);
+        expectWav(path.join(dir, 'audio', 'interviewer.wav'), 5, 0.1);
+    });
+
+    it('4f. no row, only 5 s of real audio at the checkpoint: dropped', async () => {
+        const env = mkEnv();
+        await crashSession(env, 'A', { audioSec: 5, checkpointAtSec: 5, prompts: 0, zeroTail: 56 });
+        env.rows.A = { ok: false, reason: 'no row' };
+        nextSession(env);
+        const a2 = env.make();
+        await a2.sweep();
+        expect(finals(env.root)).toEqual([]);
+        expect(staging(env.root)).toEqual([]);
+        expect(logs).toContain('[Archive] skipped meeting=A reason=no content (no DB row: 0 transcript lines, 0 answers, 5.0 s real audio) staging deleted');
+        expect(logs).toContain('[Archive] sweep found=1 archived=0 skipped=1 failed=0 owned=0');
+    });
+
+    it('4g. db not open: nothing can be proven, so the 5 s recording is kept', async () => {
+        const env = mkEnv();
+        await crashSession(env, 'A', { audioSec: 5, checkpointAtSec: 5, prompts: 0 });
+        env.rows.A = { ok: false, reason: 'db not open' };
+        nextSession(env);
+        await env.make().sweep();
+        expect(finals(env.root)).toEqual(['2026-11-10_1200_no-db-row']);
+    });
+
+    it('11. a meeting this process recorded is left alone by its own sweep', async () => {
+        const env = mkEnv();
+        const a = env.make();
+        a.started('C', START);
+        await a.sweep();
+        expect(logs).toContain('[Archive] sweep found=1 archived=0 skipped=0 failed=0 owned=1');
+        expect(staging(env.root)).toEqual(['C']);
+        a.quitting('C');
+        await a.whenIdle();
+    });
+
+    it('sweep with no root or no .staging reports zeros', async () => {
+        const env = mkEnv();
+        await env.make().sweep();
+        expect(logs).toContain('[Archive] sweep found=0 archived=0 skipped=0 failed=0 owned=0');
+    });
+
+    it('12. every name taken: FAILED at rename with staging kept; a later sweep archives it; EPERM twice then success', async () => {
+        const env = mkEnv();
+        await crashSession(env, 'A', { audioSec: 5, checkpointAtSec: 5, prompts: 0 });
+        env.rows.A = rowsFor('A');
+        nextSession(env);
+        const base = '2026-11-10_1200_backend-interview';
+        fs.mkdirSync(path.join(env.root, base), { recursive: true });
+        for (let n = 2; n <= 99; n++) fs.mkdirSync(path.join(env.root, `${base}-${n}`));
+        await env.make().sweep();
+        expect(errors.filter((e) => e.includes('step=rename'))).toHaveLength(1);
+        expect(logs).toContain('[Archive] sweep found=1 archived=0 skipped=0 failed=1 owned=0');
+        expect(listAll(path.join(env.root, '.staging', 'A'))).toEqual(expect.arrayContaining(['interview.md', 'interview.json', 'manifest.json']));
+
+        fs.rmdirSync(path.join(env.root, base));
+        const real = fs.promises.rename.bind(fs.promises);
+        let blocked = 0;
+        vi.spyOn(fs.promises, 'rename').mockImplementation(async (from: any, to: any) => {
+            if (String(from).endsWith(path.join('.staging', 'A')) && blocked++ < 2) throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+            return real(from, to);
+        });
+        errors.length = 0;
+        await env.make().sweep();
+        expect(blocked).toBe(3);
+        expect(errors).toEqual([]);
+        expect(staging(env.root)).toEqual([]);
+        expect(fs.existsSync(path.join(env.root, base, 'manifest.json'))).toBe(true);
+    });
+});
+
+describe('InterviewArchive: a kill at any step of the archive job (13)', () => {
+    const SEQ = ['wav', 'db', 'gzip', 'logs', 'diag', 'md+json', 'manifest', 'rename'];
+    let template: Env;
+
+    /** The crash recorded ONCE; every case starts from a copy so the measured syncMs numbers are identical. */
+    function caseEnv(): Env {
+        const e = mkEnv();
+        fs.copyFileSync(template.debugLog, e.debugLog);
+        fs.copyFileSync(template.debugLog + '.1', e.debugLog + '.1');
+        fs.copyFileSync(template.diagLog, e.diagLog);
+        fs.mkdirSync(e.root, { recursive: true });
+        fs.cpSync(path.join(template.root, '.staging'), path.join(e.root, '.staging'), { recursive: true });
+        e.rows.A = rowsFor('A', { durationMs: 61_000 });
+        return e;
+    }
+
+    function snapshot(env: Env) {
+        const names = finals(env.root);
+        expect(names).toHaveLength(1);
+        const dir = path.join(env.root, names[0]);
+        const files: Record<string, string> = {};
+        for (const f of listAll(dir)) {
+            if (f === 'manifest.json') continue;
+            const buf = fs.readFileSync(path.join(dir, f));
+            files[f] = f === 'prompts.jsonl.gz' ? zlib.gunzipSync(buf).toString('utf8') : buf.toString('latin1');
+        }
+        const man = manifestOf(env.root, names[0]);
+        delete man.archivedAt;
+        delete man.prompts.rawBytes;
+        delete man.tracks.interviewer.headerRepaired;
+        delete man.tracks.me.headerRepaired;
+        return { name: names[0], files, man };
+    }
+
+    beforeEach(async () => {
+        template = mkEnv();
+        fs.writeFileSync(template.debugLog, `${H1}\ncrashed session line\n`);
+        template.rows.A = rowsFor('A');
+        await crashSession(template, 'A', { audioSec: 70, checkpointAtSec: 61, prompts: 2 });
+        nextSession(template);
+        setPromptArchiveSink(null);
+    });
+
+    it('baseline vs a run aborted after each step and resumed: identical content', async () => {
+        const base = caseEnv();
+        await base.make().sweep();
+        const want = snapshot(base);
+        expect(Object.keys(want.files).sort()).toEqual([
+            'audio/interviewer.wav', 'audio/me.wav', 'interview.json', 'interview.md', 'logs/natively_debug.log', 'logs/verbal-diag.meeting.log', 'prompts.jsonl.gz',
+        ]);
+        for (let k = 0; k < SEQ.length; k++) {
+            const env = caseEnv();
+            const killed = env.make({ onStep: (_id, step) => { if (step === SEQ[k]) throw new Error(`test abort after ${step}`); } });
+            await expect(killed.sweep(), `abort after ${SEQ[k]}`).rejects.toThrow(`test abort after ${SEQ[k]}`);
+            if (SEQ[k] !== 'rename') expect(staging(env.root)).toEqual(['A']);
+            await env.make().sweep();
+            const got = snapshot(env);
+            expect(got.name, SEQ[k]).toBe(want.name);
+            expect(got.files, SEQ[k]).toEqual(want.files);
+            expect(got.man, SEQ[k]).toEqual(want.man);
+            expect(staging(env.root), SEQ[k]).toEqual([]);
+            const all = listAll(path.join(env.root, got.name));
+            expect(all.filter((f) => f.endsWith('.tmp') || f === 'prompts.jsonl' || f === 'recording.json')).toEqual([]);
+        }
+    });
+
+    it('a truncated prompts.jsonl.gz beside the raw file is rebuilt with every line', async () => {
+        const env = caseEnv();
+        const dir = path.join(env.root, '.staging', 'A');
+        const raw = fs.readFileSync(path.join(dir, 'prompts.jsonl'), 'utf8');
+        expect(raw.trim().split('\n')).toHaveLength(2);
+        fs.writeFileSync(path.join(dir, 'prompts.jsonl.gz'), zlib.gzipSync(raw).subarray(0, 10));
+        await env.make().sweep();
+        const got = snapshot(env);
+        expect(got.files['prompts.jsonl.gz']).toBe(raw);
+    });
+});
+
+describe('InterviewArchive: quit then sweep (16, second half)', () => {
+    it('the quit recording is archived by the next start with the checkpoint duration and no repair needed', async () => {
+        const env = mkEnv();
+        env.rows.A = rowsFor('A');
+        const a = env.make();
+        a.started('A', START);
+        feed(a, env, 61);
+        await a.checkpoint();
+        prompt('before quit');
+        a.quitting('A');
+        await a.whenIdle();
+        setPromptArchiveSink(null);
+        nextSession(env);
+        logs.length = 0;
+        await env.make().sweep();
+        const folder = finals(env.root);
+        expect(folder).toHaveLength(1);
+        const man = manifestOf(env.root, folder[0]);
+        expect(man.recordingClosed).toBe(false);
+        expect(man.durationMs).toBe(61_000);
+        expect(logs.filter((l) => l.includes('header repaired'))).toEqual([]);
+        expect(man.tracks.interviewer.headerRepaired).toBe(false);
+    });
+});

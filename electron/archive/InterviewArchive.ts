@@ -62,7 +62,7 @@ interface Recording {
     dir: string;
     meta: any; // the recording.json content
     tracks: Record<Track, AudioTrackWriter>;
-    promptStream: fs.WriteStream | null;
+    promptStream: TrackStream | null;
     promptClosed: Promise<void> | null;
     promptLines: number;
     promptSyncTotal: number;
@@ -242,9 +242,9 @@ export class InterviewArchive implements MeetingLifecycleListener {
         const t0 = performance.now();
         try {
             if (!r.promptStream) {
-                const s = fs.createWriteStream(path.join(r.dir, 'prompts.jsonl'), { flags: 'a' });
+                const s = this.deps.openStream(path.join(r.dir, 'prompts.jsonl'));
                 r.promptClosed = new Promise<void>((res) => s.once('close', () => res()));
-                s.on('error', (err) => {
+                s.on('error', (err: unknown) => {
                     if (r.promptFailed) return;
                     r.promptFailed = true;
                     this.logFailed(r.id, 'prompts', errMsg(err));

@@ -22,7 +22,7 @@ const BACKLOG_MAX_BYTES = 8 * 1024 * 1024;
 
 // The part of fs.WriteStream the writer uses (so tests can inject a stream).
 export interface TrackStream {
-    write(chunk: Buffer): boolean;
+    write(chunk: Buffer | string): boolean;
     end(): unknown;
     on(event: string, cb: (...args: any[]) => void): unknown;
     once(event: string, cb: (...args: any[]) => void): unknown;
