@@ -4,7 +4,7 @@
 //   node scripts/export-interview.mjs --list
 //   node scripts/export-interview.mjs [--id <meetingId> | --index <n>] [--db <path>] [--logs <dir>] [--out <dir>]
 //
-// --index 0 is the newest meeting (the default), as numbered by --list. Needs Node >= 22 (node:sqlite).
+// --index 0 is the newest meeting (the default), as numbered by --list. Needs Node >= 22.18 (node:sqlite, and type stripping for electron/archive/interviewFormat.ts).
 // The database is opened read-only, so it is safe while the app is running (WAL).
 
 import fs from 'node:fs';
@@ -17,9 +17,8 @@ const require = createRequire(import.meta.url);
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const LOG_FILES = ['natively_debug.log', 'natively_debug.log.1', 'verbal-diag.log'];
 const LIST_LIMIT = 15;
-// verbal-diag slice: a little before the start (pre-roll) and well after the end (late answers, summaries).
-const DIAG_BEFORE_MS = 60_000;
-const DIAG_AFTER_MS = 300_000;
+// The format (labels, timeline, md/json rendering, diag slicing) is shared with the app's archive: one source.
+let fmt;
 
 function fail(message) {
     process.stderr.write(`export-interview: ${message}\n`);
@@ -47,21 +46,6 @@ function defaultDbPath() {
     if (process.env.APPDATA) return path.join(process.env.APPDATA, 'natively', 'natively.db');
     if (process.platform === 'darwin') return path.join(os.homedir(), 'Library', 'Application Support', 'natively', 'natively.db');
     return path.join(os.homedir(), '.config', 'natively', 'natively.db');
-}
-
-const pad = (n) => String(n).padStart(2, '0');
-function localStamp(ms) {
-    const d = new Date(ms);
-    return { date: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`, hm: `${pad(d.getHours())}:${pad(d.getMinutes())}` };
-}
-function mmss(ms) {
-    const sign = ms < 0 ? '-' : '';
-    const total = Math.floor(Math.abs(ms) / 1000);
-    return `${sign}${pad(Math.floor(total / 60))}:${pad(total % 60)}`;
-}
-function slug(title) {
-    const s = String(title ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
-    return s || 'untitled';
 }
 
 function openDb(dbPath) {
@@ -102,9 +86,9 @@ function listMeetings(db) {
 function countSkipped(db) {
     return db.prepare("SELECT COUNT(*) AS n FROM meetings WHERE typeof(start_time) <> 'integer'").get().n;
 }
-const skippedNote = (n) => `skipped ${n} malformed meeting row(s) (start_time is not an integer)`;
 
 function printList(rows, dbPath, skipped) {
+    const { localStamp, mmss, skippedNote } = fmt;
     if (rows.length === 0) fail(`no meetings in ${dbPath}` + (skipped ? ` (${skippedNote(skipped)})` : ''));
     process.stdout.write('idx  start             duration  lines  answers  processed  title\n');
     rows.forEach((m, i) => {
@@ -117,6 +101,7 @@ function printList(rows, dbPath, skipped) {
 }
 
 function pickMeeting(db, opts, dbPath) {
+    const { skippedNote } = fmt;
     if (opts.id !== undefined) {
         const m = db.prepare("SELECT * FROM meetings WHERE id = ? AND typeof(start_time) = 'integer'").get(opts.id);
         if (!m) fail(`no meeting with id ${opts.id} in ${dbPath} (a row whose start_time is not an integer counts as malformed and is skipped)`);
@@ -141,56 +126,21 @@ function copyLogs(logsDir, outDir, meeting) {
     let sliceLines = null;
     const diag = path.join(logsDir, 'verbal-diag.log');
     if (fs.existsSync(diag)) {
-        const from = meeting.start_time - DIAG_BEFORE_MS;
-        const to = meeting.start_time + meeting.duration_ms + DIAG_AFTER_MS;
         const allLines = fs.readFileSync(diag, 'utf8').split(/\r?\n/);
         if (allLines[allLines.length - 1] === '') allLines.pop();
-        // A line without a leading timestamp continues the previous message: it follows that line's fate.
-        let inWindow = false;
-        const kept = allLines.filter((line) => {
-            const m = /^\[?(\d{4}-\d{2}-\d{2}T[\d:.]+Z)\]?/.exec(line);
-            if (m) {
-                const t = Date.parse(m[1]);
-                inWindow = t >= from && t <= to;
-            }
-            return inWindow;
-        });
+        const kept = fmt.sliceDiagLines(allLines, meeting.start_time, meeting.duration_ms);
         fs.writeFileSync(path.join(logOut, 'verbal-diag.meeting.log'), kept.length ? kept.join('\n') + '\n' : '');
         sliceLines = kept.length;
     }
     return { copied, missing, sliceLines };
 }
 
-const LABELS = { interviewer: 'INTERVIEWER', user: 'ME', assistant: 'ASSISTANT' };
-
-// The app also writes every answer into the transcript as an ASSISTANT line. When its text equals an ANSWER's
-// answer it is the same thing twice: drop it. ASSISTANT lines with no matching ANSWER (Live-shown answers) stay.
-function dropDuplicatedAssistantLines(transcripts, interactions) {
-    const answers = new Set(interactions.map((a) => (a.ai_response ?? '').trim()).filter(Boolean));
-    const kept = transcripts.filter((t) => !(t.speaker === 'assistant' && answers.has(String(t.content).trim())));
-    return { kept, dropped: transcripts.length - kept.length };
-}
-
-function buildTimeline(meeting, transcripts, interactions) {
-    const items = [
-        ...transcripts.map((t, i) => ({ t: t.timestamp_ms, order: 0, seq: i, kind: 't', row: t })),
-        ...interactions.map((a, i) => ({ t: a.timestamp, order: 1, seq: i, kind: 'a', row: a })),
-    ];
-    items.sort((x, y) => (x.t - y.t) || (x.order - y.order) || (x.seq - y.seq));
-    return items.map((it) => {
-        const off = mmss(it.t - meeting.start_time);
-        if (it.kind === 't') {
-            const label = LABELS[it.row.speaker] ?? String(it.row.speaker).toUpperCase();
-            return `[${off}] ${label}: ${it.row.content}`;
-        }
-        const a = it.row;
-        const q = a.user_query ? ` (question: ${a.user_query})` : '';
-        const body = a.ai_response ?? a.metadata_json ?? '';
-        return `[${off}] ANSWER [${a.type}]${q}\n${body}`;
-    });
-}
-
-function main() {
+async function main() {
+    try {
+        fmt = await import(new URL('../electron/archive/interviewFormat.ts', import.meta.url).href);
+    } catch (err) {
+        fail(`could not load electron/archive/interviewFormat.ts (Node >= 22.18 needed for type stripping, running ${process.version}): ${err.message}`);
+    }
     const opts = parseArgs(process.argv.slice(2));
     const dbPath = path.resolve(opts.db ?? defaultDbPath());
     const db = openDb(dbPath);
@@ -217,9 +167,9 @@ function main() {
         };
     });
 
-    const s = localStamp(meeting.start_time);
+    const { skippedNote } = fmt;
     const outDir = path.resolve(
-        opts.out ?? path.join(os.homedir(), 'Documents', 'natively-interviews', `${s.date}_${s.hm.replace(':', '')}_${slug(meeting.title)}`)
+        opts.out ?? path.join(os.homedir(), 'Documents', 'natively-interviews', fmt.interviewFolderName(meeting.start_time, meeting.title))
     );
     const logsDir = path.resolve(opts.logs ?? path.join(SCRIPT_DIR, '..'));
     let logs;
@@ -229,33 +179,10 @@ function main() {
     } catch (err) {
         fail(`could not write the export to ${outDir} (logs from ${logsDir}): ${err.message}`);
     }
-    const timelineTranscripts = dropDuplicatedAssistantLines(transcripts, interactions);
-
-    const header = [
-        `# ${meeting.title}`,
-        '',
-        `- Start (local): ${s.date} ${s.hm}`,
-        `- Duration: ${mmss(meeting.duration_ms)}`,
-        `- Transcript lines: ${transcripts.length}`,
-        `- Answers: ${interactions.length}`,
-        `- Processed: ${meeting.is_processed ? 'yes' : 'no'}`,
-        `- DB quick_check: ${integrity}`,
-        ...(skipped ? [`- WARNING: ${skippedNote(skipped)}`] : []),
-        ...(timelineTranscripts.dropped
-            ? [`- Timeline note: ${timelineTranscripts.dropped} ASSISTANT line(s) identical to an ANSWER omitted (the app logs each answer in both places; interview.json keeps all rows)`]
-            : []),
-        `- Meeting id: ${meeting.id}`,
-        `- Logs copied: ${logs.copied.length ? logs.copied.join(', ') : 'none'}`,
-        ...(logs.missing.length ? [`- Logs missing: ${logs.missing.join(', ')}`] : []),
-        ...(logs.sliceLines !== null ? [`- verbal-diag.meeting.log: ${logs.sliceLines} line(s)`] : []),
-        '',
-        '## Timeline',
-        '',
-    ];
-    const timeline = buildTimeline(meeting, timelineTranscripts.kept, interactions);
     try {
-        fs.writeFileSync(path.join(outDir, 'interview.md'), header.join('\n') + timeline.join('\n\n') + '\n');
-        fs.writeFileSync(path.join(outDir, 'interview.json'), JSON.stringify({ meeting, transcripts, interactions, integrity }, null, 2));
+        const renderArgs = { meeting, transcripts, interactions, integrity, skipped, logs };
+        fs.writeFileSync(path.join(outDir, 'interview.md'), fmt.renderInterviewMarkdown(renderArgs));
+        fs.writeFileSync(path.join(outDir, 'interview.json'), fmt.renderInterviewJson(renderArgs));
     } catch (err) {
         fail(`could not write the export to ${outDir}: ${err.message}`);
     }
@@ -266,4 +193,4 @@ function main() {
     );
 }
 
-main();
+await main();
