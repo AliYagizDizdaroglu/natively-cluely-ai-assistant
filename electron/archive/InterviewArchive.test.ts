@@ -3,6 +3,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import zlib from 'zlib';
+import { EventEmitter } from 'events';
 import { InterviewArchive, ExportRows, InterviewArchiveDeps } from './InterviewArchive';
 import { capturePrompt, setPromptArchiveSink } from '../llm/promptCapture';
 
@@ -285,10 +286,12 @@ describe('InterviewArchive: stop path', () => {
         await a.whenIdle();
         const folder = finals(env.root)[0];
         const dir = path.join(env.root, folder);
-        expect(fs.existsSync(path.join(dir, 'logs', 'natively_debug.log'))).toBe(false);
+        // M6: a mismatched log is still copied (named as it is), and the manifest says so
+        expect(fs.readFileSync(path.join(dir, 'logs', 'natively_debug.log'), 'utf8')).toContain('new session');
         const md = fs.readFileSync(path.join(dir, 'interview.md'), 'utf8');
-        expect(md).toContain('- Logs copied: none\n');
-        expect(md).toContain('- Logs missing: natively_debug.log\n');
+        expect(md).toContain('- Logs copied: natively_debug.log\n');
+        expect(md).not.toContain('- Logs missing:');
+        expect(manifestOf(env.root, folder).logs.debug).toMatch(/^session header mismatch: copied natively_debug\.log/);
         expect(manifestOf(env.root, folder).failures).toEqual([
             { step: 'logs', reason: `natively_debug.log is session === Natively session started 2026-11-10T11:00:00.000Z ===, wanted ${SESSION_HEADER}` },
         ]);
@@ -330,6 +333,167 @@ describe('InterviewArchive: stop path', () => {
         expect(fs.existsSync(path.join(dir, 'recording.json.tmp'))).toBe(false);
         a.stopped('A', 61_000);
         await a.whenIdle();
+    });
+});
+
+/** A prompts stream that never drains, to test the backlog cap. */
+class StuckStream extends EventEmitter {
+    writableLength = 0;
+    writes = 0;
+    write(b: Buffer | string): boolean { this.writes++; this.writableLength += Buffer.byteLength(b); return false; }
+    end(): void { setImmediate(() => this.emit('close')); }
+}
+
+describe('InterviewArchive: fix round 1', () => {
+    it('I1. a THROWING db read keeps the staging folder (never "no row"), logs step=db, and a later sweep archives it', async () => {
+        const env = mkEnv();
+        await crashSession(env, 'A', { audioSec: 5, checkpointAtSec: 5, prompts: 0 });
+        env.rows.A = () => { throw new Error('SQLITE_CORRUPT: database disk image is malformed'); };
+        nextSession(env);
+        await env.make().sweep();
+        expect(staging(env.root)).toEqual(['A']);
+        expect(finals(env.root)).toEqual([]);
+        expect(errors.some((e) => e.includes('step=db') && e.includes('SQLITE_CORRUPT'))).toBe(true);
+        expect(logs).toContain('[Archive] sweep found=1 archived=0 skipped=0 failed=1 owned=0');
+        env.rows.A = rowsFor('A');
+        await env.make().sweep();
+        expect(finals(env.root)).toHaveLength(1);
+        expect(staging(env.root)).toEqual([]);
+    });
+
+    it('I2a. the manifest write fails, then the rename fails: recording.json is still there and a later sweep archives', async () => {
+        const env = mkEnv();
+        await crashSession(env, 'A', { audioSec: 5, checkpointAtSec: 5, prompts: 0 });
+        env.rows.A = rowsFor('A');
+        nextSession(env);
+        const realRename = fs.promises.rename.bind(fs.promises);
+        const realWrite = fs.promises.writeFile.bind(fs.promises);
+        const sw = vi.spyOn(fs.promises, 'writeFile').mockImplementation(async (p: any, ...rest: any[]) => {
+            if (String(p).endsWith('manifest.json.tmp')) throw Object.assign(new Error('ENOSPC: no space left'), { code: 'ENOSPC' });
+            return (realWrite as any)(p, ...rest);
+        });
+        const sr = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from: any, to: any) => {
+            if (String(from).endsWith(path.join('.staging', 'A'))) throw Object.assign(new Error('EXDEV: nope'), { code: 'EXDEV' });
+            return realRename(from, to);
+        });
+        await env.make().sweep();
+        sw.mockRestore(); sr.mockRestore();
+        expect(errors.some((e) => e.includes('step=manifest'))).toBe(true);
+        expect(errors.some((e) => e.includes('step=rename'))).toBe(true);
+        expect(fs.existsSync(path.join(env.root, '.staging', 'A', 'recording.json'))).toBe(true);
+        await env.make().sweep();
+        expect(finals(env.root)).toHaveLength(1);
+        expect(fs.existsSync(path.join(env.root, finals(env.root)[0], 'manifest.json'))).toBe(true);
+        expect(staging(env.root)).toEqual([]);
+    });
+
+    it('I2b. a kill in the middle of a skip leaves a .discard folder that the next sweep removes', async () => {
+        const env = mkEnv();
+        await crashSession(env, 'A', { audioSec: 5, checkpointAtSec: 5, prompts: 0, zeroTail: 56 });
+        env.rows.A = { ok: false, reason: 'no row' };
+        nextSession(env);
+        const killed = env.make({ onStep: (_id, step) => { if (step === 'discard') throw new Error('kill mid-skip'); } });
+        await expect(killed.sweep()).rejects.toThrow('kill mid-skip');
+        expect(staging(env.root)).toEqual(['A.discard']);
+        logs.length = 0;
+        await env.make().sweep();
+        expect(staging(env.root)).toEqual([]);
+        expect(finals(env.root)).toEqual([]);
+        expect(logs).toContain('[Archive] sweep found=1 archived=0 skipped=1 failed=0 owned=0');
+    });
+
+    it('I2c. when the discard rename fails the staging folder stays, as a step=db failure', async () => {
+        const env = mkEnv();
+        await crashSession(env, 'A', { audioSec: 5, checkpointAtSec: 5, prompts: 0, zeroTail: 56 });
+        env.rows.A = { ok: false, reason: 'no row' };
+        nextSession(env);
+        const realRename = fs.promises.rename.bind(fs.promises);
+        const sr = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from: any, to: any) => {
+            if (String(to).endsWith('.discard')) throw Object.assign(new Error('EPERM: locked'), { code: 'EPERM' });
+            return realRename(from, to);
+        });
+        await env.make().sweep();
+        sr.mockRestore();
+        expect(staging(env.root)).toEqual(['A']);
+        expect(errors.some((e) => e.includes('step=db') && e.includes('EPERM'))).toBe(true);
+    });
+
+    it('I3. syncMs counts the prompt scans: it grows with the size of the prompts (virtual clock, +1 ms per reading)', async () => {
+        const run = async (bytes: number) => {
+            const env = mkEnv();
+            await crashSession(env, 'A', { audioSec: 5, checkpointAtSec: 5, prompts: 0 });
+            const line = JSON.stringify({ at: 'x', model: 'm', system: 's', user: 'u'.repeat(1000) }) + '\n';
+            fs.writeFileSync(path.join(env.root, '.staging', 'A', 'prompts.jsonl'), line.repeat(Math.ceil(bytes / line.length)));
+            env.rows.A = rowsFor('A');
+            nextSession(env);
+            let t = 0;
+            const spy = vi.spyOn(performance, 'now').mockImplementation(() => (t += 1));
+            logs.length = 0;
+            try { await env.make().sweep(); } finally { spy.mockRestore(); }
+            const l = logs.find((x) => x.startsWith('[Archive] archived '))!;
+            return Number(/syncMs=([\d.]+)/.exec(l)![1]);
+        };
+        const small = await run(50_000);
+        const big = await run(4_000_000);
+        expect(big).toBeGreaterThan(small + 20);
+    });
+
+    it('M2. the prompt stream fails loudly at the backlog cap and stops writing', () => {
+        const env = mkEnv();
+        const stuck = new StuckStream();
+        const a = env.make({ openStream: (f) => (f.endsWith('prompts.jsonl') ? (stuck as any) : (fs.createWriteStream(f) as any)) });
+        a.started('A', START);
+        for (let i = 0; i < 14; i++) prompt('p'.repeat(1_000_000));
+        const failed = errors.filter((e) => e.includes('step=prompts'));
+        expect(failed).toHaveLength(1);
+        expect(failed[0]).toContain('backlog');
+        expect(stuck.writes).toBeLessThanOrEqual(9);
+        a.quitting('A');
+    });
+
+    it('M4. Ctrl+R after a failed start records the second half', async () => {
+        const env = mkEnv();
+        fs.writeFileSync(env.root, 'file in the way');
+        const a = env.make();
+        a.started('A', START);
+        expect(errors.filter((e) => e.includes('step=start'))).toHaveLength(1);
+        fs.rmSync(env.root);
+        a.rotated('A', 'B', START + 1000);
+        expect(staging(env.root)).toEqual(['B']);
+        expect(logs.some((l) => l.startsWith('[Archive] recording meeting=B'))).toBe(true);
+        a.quitting('B');
+        await a.whenIdle();
+    });
+
+    it('M5. an escaped error on the stop path is labelled step=stop', async () => {
+        const env = mkEnv();
+        env.rows.A = { ok: true, meeting: { id: 'A', title: 't', start_time: START, duration_ms: 1000, is_processed: 1 }, transcripts: null as any, interactions: [] };
+        const a = env.make();
+        a.started('A', START);
+        feed(a, env, 2);
+        a.stopped('A', 2000);
+        a.saved('A');
+        await a.whenIdle();
+        expect(errors.some((e) => e.includes('step=stop') && e.includes('FAILED meeting=A'))).toBe(true);
+        expect(errors.some((e) => e.includes('step=sweep'))).toBe(false);
+    });
+
+    it('M6. a session-header mismatch copies both natively_debug.log and .log.1 and says so', async () => {
+        const env = mkEnv();
+        const a = env.make();
+        a.started('A', START);
+        feed(a, env, 2);
+        fs.writeFileSync(env.debugLog + '.1', `${SESSION_HEADER}\nhead of the session\n`);
+        fs.writeFileSync(env.debugLog, '=== Natively session started 2026-11-10T11:00:00.000Z ===\ntail\n');
+        a.stopped('A', 2000);
+        a.saved('A');
+        await a.whenIdle();
+        const folder = finals(env.root)[0];
+        const dir = path.join(env.root, folder);
+        expect(fs.readFileSync(path.join(dir, 'logs', 'natively_debug.log'), 'utf8')).toContain('tail');
+        expect(fs.readFileSync(path.join(dir, 'logs', 'natively_debug.log.1'), 'utf8')).toContain('head of the session');
+        expect(fs.readFileSync(path.join(dir, 'interview.md'), 'utf8')).toContain('- Logs copied: natively_debug.log, natively_debug.log.1\n');
+        expect(manifestOf(env.root, folder).logs.debug).toContain('natively_debug.log.1');
     });
 });
 
@@ -655,7 +819,7 @@ describe('InterviewArchive: sweep', () => {
         errors.length = 0;
         await env.make().sweep();
         expect(blocked).toBe(3);
-        expect(errors).toEqual([]);
+        expect(errors.filter((e) => e.includes('step=rename'))).toEqual([]); // (the crash's own step=close line is expected)
         expect(staging(env.root)).toEqual([]);
         expect(fs.existsSync(path.join(env.root, base, 'manifest.json'))).toBe(true);
     });

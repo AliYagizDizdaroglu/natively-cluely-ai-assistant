@@ -1,6 +1,5 @@
 import fs from 'fs';
 import path from 'path';
-import readline from 'readline';
 import zlib from 'zlib';
 import { pipeline } from 'stream/promises';
 import { performance } from 'perf_hooks';
@@ -20,6 +19,9 @@ import {
 const CHECKPOINT_MS = 60_000;
 const MIN_REAL_SEC_TO_KEEP = 30; // D10: a meeting with no lines and no answers is kept only with this much real audio
 const RENAME_RETRY_MS = [200, 400, 800];
+// Same cap as an audio track: 8 MiB queued means the disk has stopped (prompts are ~32 MB/h, so this is minutes of backlog).
+const PROMPT_BACKLOG_MAX_BYTES = 8 * 1024 * 1024;
+const DISCARD_SUFFIX = '.discard';
 const MAX_NAME_SUFFIX = 99;
 const PLACEHOLDER_TITLE = 'Processing...';
 export const ARCHIVE_STEPS = ['wav', 'db', 'gzip', 'logs', 'diag', 'md+json', 'manifest', 'rename'] as const;
@@ -78,6 +80,8 @@ class SyncMeter {
     total = 0;
     private mark = 0;
     start(): void { this.mark = performance.now(); }
+    /** Adds a synchronous segment measured while the meter was stopped (inside an awaited I/O). */
+    add(ms: number): void { this.total += ms; }
     stop(): void { this.total += performance.now() - this.mark; }
     async io<T>(p: Promise<T>): Promise<T> {
         this.stop();
@@ -100,13 +104,16 @@ function trackMeta(s: TrackStats): TrackMeta {
     };
 }
 
-async function countLines(file: string, gunzip: boolean): Promise<{ lines: number; bytes: number }> {
+/** Counts newlines and bytes (raw or gunzipped); the per-chunk scan is main-thread time and goes into the meter. */
+async function countLines(file: string, gunzip: boolean, m: SyncMeter): Promise<{ lines: number; bytes: number }> {
     let lines = 0;
     let bytes = 0;
     const sink = async (src: AsyncIterable<Buffer>) => {
         for await (const c of src) {
+            const t0 = performance.now();
             bytes += c.length;
-            for (let i = 0; i < c.length; i++) if (c[i] === 10) lines++;
+            for (let i = c.indexOf(10); i !== -1; i = c.indexOf(10, i + 1)) lines++;
+            m.add(performance.now() - t0);
         }
     };
     if (gunzip) await pipeline(fs.createReadStream(file), zlib.createGunzip(), sink);
@@ -140,6 +147,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
     private queueTail: Promise<void> = Promise.resolve();
     private readonly sessionHeader: string | null;
     readonly ownedThisProcess = new Set<string>();
+    private readonly failedStarts = new Set<string>();
 
     constructor(private readonly deps: InterviewArchiveDeps) {
         this.sessionHeader = deps.debugLogPath ? firstLine(deps.debugLogPath) : null;
@@ -216,6 +224,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
         } catch (err) {
             this.open = null;
             this.stopTimerAndSink();
+            this.failedStarts.add(id);
             this.logFailed(id, 'start', errMsg(err));
         }
     }
@@ -253,6 +262,10 @@ export class InterviewArchive implements MeetingLifecycleListener {
             }
             r.promptStream.write(JSON.stringify(line) + '\n');
             r.promptLines++;
+            if (r.promptStream.writableLength > PROMPT_BACKLOG_MAX_BYTES) {
+                r.promptFailed = true;
+                this.logFailed(r.id, 'prompts', `disk backlog ${r.promptStream.writableLength} bytes exceeds ${PROMPT_BACKLOG_MAX_BYTES}`);
+            }
         } catch (err) {
             r.promptFailed = true;
             this.logFailed(r.id, 'prompts', errMsg(err));
@@ -355,6 +368,11 @@ export class InterviewArchive implements MeetingLifecycleListener {
 
     rotated(oldMeetingId: string, newMeetingId: string, newStartMs: number): void {
         const r = this.open;
+        if (!r && this.failedStarts.has(oldMeetingId)) {
+            // The first half never started recording (transient mkdir failure): do not lose the second half too.
+            this.startRecording(newMeetingId, newStartMs, null);
+            return;
+        }
         if (!r || r.id !== oldMeetingId) return;
         try {
             this.closeAsSplit(r, newMeetingId, newStartMs);
@@ -412,7 +430,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
         void this.enqueue(meetingId, async () => {
             await closing;
             return this.runJob(meetingId, 'stop');
-        });
+        }, false, 'stop');
     }
 
     // ---------------------------------------------------------------- queue
@@ -421,7 +439,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
      * One archive job at a time. An onStep abort is silent for the stop path (the queue moves on) and, for the sweep,
      * rejects with the original error. Any other escaped error is logged and counts as failed.
      */
-    private enqueue(id: string, job: () => Promise<JobResult>, rejectOnAbort = false): Promise<JobResult> {
+    private enqueue(id: string, job: () => Promise<JobResult>, rejectOnAbort = false, origin: 'stop' | 'sweep' = 'sweep'): Promise<JobResult> {
         const p = this.queueTail.then(async (): Promise<JobResult> => {
             try {
                 return await job();
@@ -430,7 +448,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
                     if (rejectOnAbort) throw err.original;
                     return 'failed';
                 }
-                this.logFailed(id, 'sweep', errMsg(err));
+                this.logFailed(id, origin, errMsg(err)); // the real origin: a stop-path job is not a sweep
                 return 'failed';
             }
         });
@@ -446,6 +464,12 @@ export class InterviewArchive implements MeetingLifecycleListener {
         } catch { /* no staging folder: nothing to sweep */ }
         let archived = 0, skipped = 0, failed = 0, owned = 0;
         for (const id of ids) {
+            if (id.endsWith(DISCARD_SUFFIX)) {
+                // A skip that was killed after the atomic rename: finish deleting it.
+                const r = await this.enqueue(id, () => this.removeDiscard(id), true);
+                if (r === 'skipped') skipped++; else failed++;
+                continue;
+            }
             if (this.ownedThisProcess.has(id)) { owned++; continue; }
             // An onStep abort (test hook) rejects here with the original error and ends the sweep: that is a simulated kill.
             const r = await this.enqueue(id, () => this.runJob(id, 'sweep'), true);
@@ -455,6 +479,16 @@ export class InterviewArchive implements MeetingLifecycleListener {
     }
 
     // ---------------------------------------------------------------- archive job (R9)
+
+    private async removeDiscard(name: string): Promise<JobResult> {
+        try {
+            await fs.promises.rm(path.join(this.stagingRoot(), name), { recursive: true, force: true });
+            return 'skipped';
+        } catch (err) {
+            this.logFailed(name, 'db', `could not delete ${name}: ${errMsg(err)}`);
+            return 'failed';
+        }
+    }
 
     private async afterStep(id: string, step: string): Promise<void> {
         try { this.deps.onStep?.(id, step); } catch (err) { throw new JobAborted(err); }
@@ -482,16 +516,8 @@ export class InterviewArchive implements MeetingLifecycleListener {
             rec = JSON.parse(await m.io(fs.promises.readFile(recFile, 'utf8')));
             if (rec?.schema !== 1 || rec.meetingId !== id) throw new Error(`recording.json is not schema 1 for ${id}`);
         } catch (err) {
-            // recording.json is deleted only right before the final rename: a manifest means "only the rename is left".
-            if (await m.io(exists(manFile))) {
-                try {
-                    const man = JSON.parse(await m.io(fs.promises.readFile(manFile, 'utf8')));
-                    return await this.finalRename(id, by, dir, man.folderBase, man.failures?.length ?? 0, m);
-                } catch (err2) {
-                    this.logFailed(id, 'sweep', `manifest.json unreadable: ${errMsg(err2)}`);
-                    return 'failed';
-                }
-            }
+            // recording.json is only ever deleted from the FINAL folder after the rename, so a staging folder without a
+            // readable one is not ours to interpret: keep it and say so.
             this.logFailed(id, 'sweep', `recording.json unreadable: ${errMsg(err)}`);
             return 'failed';
         }
@@ -513,7 +539,14 @@ export class InterviewArchive implements MeetingLifecycleListener {
 
         // 2. db + content gate (D10)
         let rows: ExportRows;
-        try { rows = this.deps.readMeeting(id); } catch (err) { rows = { ok: false, reason: `db read threw: ${errMsg(err)}` }; }
+        try {
+            rows = this.deps.readMeeting(id);
+        } catch (err) {
+            // A read ERROR (corrupt db) is not "no row": the content was never seen, so nothing may be deleted. Abort
+            // here with the staging folder intact; the next start tries again.
+            this.logFailed(id, 'db', errMsg(err));
+            return 'failed';
+        }
         const stats: Record<Track, TrackMeta> | null = rec.tracks ?? null; // closed: final; unclosed: last checkpoint; null: unknown
         const realSec = stats ? Math.max(stats.interviewer?.realSec ?? 0, stats.me?.realSec ?? 0) : null;
         const lines = rows.ok ? rows.transcripts.length : 0;
@@ -525,8 +558,22 @@ export class InterviewArchive implements MeetingLifecycleListener {
         if (!keep) {
             const detail = `0 transcript lines, 0 answers, ${(realSec ?? 0).toFixed(1)} s real audio`;
             const reason = rows.ok ? `no content (${detail})` : `no content (no DB row: ${detail})`;
-            await m.io(fs.promises.rm(dir, { recursive: true, force: true }));
+            // Atomic skip: rename first (a folder is either staging or .discard, never half-deleted staging), then remove.
+            const discard = dir + DISCARD_SUFFIX;
+            try {
+                await m.io(fs.promises.rm(discard, { recursive: true, force: true })); // a stale one from an earlier kill
+                await m.io(fs.promises.rename(dir, discard));
+            } catch (err) {
+                this.logFailed(id, 'db', `could not discard the staging folder: ${errMsg(err)}`);
+                return 'failed';
+            }
             console.log(`[Archive] skipped meeting=${id} reason=${reason} staging deleted`);
+            await this.afterStep(id, 'discard');
+            try {
+                await m.io(fs.promises.rm(discard, { recursive: true, force: true }));
+            } catch (err) {
+                this.logFailed(id, 'db', `could not delete ${discard}: ${errMsg(err)} (the next start finishes it)`);
+            }
             return 'skipped';
         }
         if (rowErr !== null) fail('db', `no DB row for meeting ${id}: ${rowErr}`);
@@ -546,10 +593,10 @@ export class InterviewArchive implements MeetingLifecycleListener {
         let gzBytes: number | null = null;
         try {
             if (await m.io(exists(rawFile))) {
-                const raw = await m.io(countLines(rawFile, false));
+                const raw = await m.io(countLines(rawFile, false, m));
                 await m.io(pipeline(fs.createReadStream(rawFile), zlib.createGzip(), fs.createWriteStream(gzFile + '.tmp')));
                 await m.io(fs.promises.rename(gzFile + '.tmp', gzFile));
-                const back = await m.io(countLines(gzFile, true));
+                const back = await m.io(countLines(gzFile, true, m));
                 if (back.lines !== raw.lines || back.bytes !== raw.bytes) {
                     throw new Error(`prompts.jsonl.gz holds ${back.lines} lines / ${back.bytes} bytes, raw has ${raw.lines} / ${raw.bytes}; raw kept`);
                 }
@@ -557,7 +604,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
                 promptLines = back.lines;
                 rawBytes = back.bytes;
             } else if (await m.io(exists(gzFile))) {
-                const back = await m.io(countLines(gzFile, true));
+                const back = await m.io(countLines(gzFile, true, m));
                 promptLines = back.lines;
                 rawBytes = back.bytes;
             }
@@ -570,21 +617,32 @@ export class InterviewArchive implements MeetingLifecycleListener {
         // 4. debug log
         const logsDir = path.join(dir, 'logs');
         let debugLog = 'not copied';
+        const copiedLogs: string[] = [];
         try {
             await m.io(fs.promises.mkdir(logsDir, { recursive: true }));
             const src = by === 'stop' ? this.deps.debugLogPath : this.deps.debugLogPath + '.1';
             const wanted: string | null = rec.sessionHeader ?? null;
             const found = src && (await m.io(exists(src))) ? firstLine(src) : null;
+            const copyOne = async (from: string, name: string) => {
+                const dst = path.join(logsDir, name);
+                await m.io(fs.promises.copyFile(from, dst + '.tmp'));
+                await m.io(fs.promises.rename(dst + '.tmp', dst));
+                copiedLogs.push(name);
+            };
             if (found === null) {
                 debugLog = `natively_debug.log missing at ${src}`;
                 fail('logs', debugLog);
             } else if (wanted === null || found !== wanted) {
-                debugLog = `natively_debug.log is session ${found}, wanted ${wanted}`;
-                fail('logs', debugLog);
+                // Not this session's log (rotated in-session at 10 MB, or two starts since): capture anything. Copy both
+                // generations under their own names and let the manifest say that the header did not match.
+                const reason = `natively_debug.log is session ${found}, wanted ${wanted}`;
+                fail('logs', reason);
+                const cur = this.deps.debugLogPath;
+                if (cur && (await m.io(exists(cur)))) await copyOne(cur, 'natively_debug.log');
+                if (cur && (await m.io(exists(cur + '.1')))) await copyOne(cur + '.1', 'natively_debug.log.1');
+                debugLog = `session header mismatch: copied ${copiedLogs.join(', ') || 'nothing'} (${reason})`;
             } else {
-                const dst = path.join(logsDir, 'natively_debug.log');
-                await m.io(fs.promises.copyFile(src, dst + '.tmp'));
-                await m.io(fs.promises.rename(dst + '.tmp', dst));
+                await copyOne(src, 'natively_debug.log');
                 debugLog = 'copied';
             }
         } catch (err) {
@@ -604,19 +662,38 @@ export class InterviewArchive implements MeetingLifecycleListener {
             } else {
                 const bound = rec.startTimeMs + (durationMs ?? 0) + DIAG_AFTER_MS;
                 const kept: string[] = [];
+                // Chunked by hand (not readline) so the per-chunk splitting and line scan can be timed into the meter.
                 const input = fs.createReadStream(diagPath, { start: rec.diagOffset ?? 0, encoding: 'utf8' });
-                const rl = readline.createInterface({ input, crlfDelay: Infinity });
+                let carry = '';
+                let past = false;
                 m.stop();
                 try {
-                    for await (const line of rl) {
-                        const t = diagLineTime(line);
-                        if (t !== null && t > bound) break;
-                        kept.push(line);
+                    for await (const chunk of input as AsyncIterable<string>) {
+                        const t0 = performance.now();
+                        carry += chunk;
+                        let nl = carry.indexOf('\n');
+                        let from = 0;
+                        while (nl !== -1) {
+                            let line = carry.slice(from, nl);
+                            if (line.endsWith('\r')) line = line.slice(0, -1);
+                            const t = diagLineTime(line);
+                            if (t !== null && t > bound) { past = true; break; }
+                            kept.push(line);
+                            from = nl + 1;
+                            nl = carry.indexOf('\n', from);
+                        }
+                        carry = carry.slice(from);
+                        m.add(performance.now() - t0);
+                        if (past) break;
                     }
                 } finally {
                     m.start();
-                    rl.close();
                     input.destroy();
+                }
+                if (!past && carry !== '') {
+                    const line = carry.endsWith('\r') ? carry.slice(0, -1) : carry;
+                    const t = diagLineTime(line);
+                    if (t === null || t <= bound) kept.push(line);
                 }
                 const dst = path.join(logsDir, 'verbal-diag.meeting.log');
                 await m.io(fs.promises.writeFile(dst + '.tmp', kept.length ? kept.join('\n') + '\n' : ''));
@@ -632,15 +709,18 @@ export class InterviewArchive implements MeetingLifecycleListener {
         // 6. md + json (no DB row: not written)
         if (rows.ok) {
             const logs = {
-                copied: debugLog === 'copied' ? ['natively_debug.log'] : [],
-                missing: debugLog === 'copied' ? [] : ['natively_debug.log'],
+                copied: copiedLogs,
+                missing: copiedLogs.length ? [] : ['natively_debug.log'],
                 sliceLines,
             };
             const args = { meeting: rows.meeting, transcripts: rows.transcripts, interactions: rows.interactions, integrity: `${this.deps.integrity()} (at app start)`, skipped: 0, logs };
             for (const [name, render] of [['md', renderInterviewMarkdown], ['json', renderInterviewJson]] as const) {
                 try {
                     const dst = path.join(dir, name === 'md' ? 'interview.md' : 'interview.json');
-                    await m.io(fs.promises.writeFile(dst + '.tmp', (render as (a: typeof args) => string)(args)));
+                    const t0 = performance.now(); // rendering is synchronous main-thread work: it is part of syncMs
+                    const text = (render as (a: typeof args) => string)(args);
+                    m.add(performance.now() - t0);
+                    await m.io(fs.promises.writeFile(dst + '.tmp', text));
                     await m.io(fs.promises.rename(dst + '.tmp', dst));
                 } catch (err) {
                     fail(name, errMsg(err));
@@ -687,7 +767,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
                 files: files.filter((f) => f.path !== 'manifest.json' && f.path !== 'recording.json'),
                 failures,
             };
-            await m.io(fs.promises.writeFile(manFile + '.tmp', JSON.stringify(manifest, null, 2)));
+            await m.io(fs.promises.writeFile(manFile + '.tmp', JSON.stringify(manifest, null, 2))); // (stringify: ~ms, inside the running meter)
             await m.io(fs.promises.rename(manFile + '.tmp', manFile));
         } catch (err) {
             fail('manifest', errMsg(err));
@@ -711,7 +791,6 @@ export class InterviewArchive implements MeetingLifecycleListener {
     private async finalRename(id: string, by: string, dir: string, folderBase: string, failureCount: number, m: SyncMeter): Promise<JobResult> {
         try {
             for (const f of await m.io(this.listLeftoverTmp(dir))) await m.io(fs.promises.rm(path.join(dir, f), { force: true }));
-            await m.io(fs.promises.rm(path.join(dir, 'recording.json'), { force: true }));
             let target: string | null = null;
             for (let n = 1; n <= MAX_NAME_SUFFIX && target === null; n++) {
                 const candidate = path.join(this.deps.root, n === 1 ? folderBase : `${folderBase}-${n}`);
@@ -728,6 +807,9 @@ export class InterviewArchive implements MeetingLifecycleListener {
                     await m.io(sleep(RENAME_RETRY_MS[attempt++]));
                 }
             }
+            // The rename succeeded: only now is recording.json (the resume state) no longer needed. A kill before this
+            // line leaves one harmless extra file in the final folder.
+            await m.io(fs.promises.rm(path.join(target, 'recording.json'), { force: true }));
             const files = await m.io(this.listFiles(target));
             m.stop();
             const syncMs = m.total;
