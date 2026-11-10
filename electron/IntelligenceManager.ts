@@ -418,6 +418,14 @@ export class IntelligenceManager extends EventEmitter {
         return this.persistence.stopMeeting();
     }
 
+    startMeetingAutosave(): void {
+        this.persistence.startAutosave();
+    }
+
+    saveActiveMeetingOnQuit(): void {
+        this.persistence.saveActiveMeetingOnQuit();
+    }
+
     async recoverUnprocessedMeetings(): Promise<void> {
         return this.persistence.recoverUnprocessedMeetings();
     }
@@ -437,6 +445,7 @@ export class IntelligenceManager extends EventEmitter {
     }
 
     reset(): void {
+        this.persistence.stopAutosave();
         this.session.reset();
         this.engine.reset();
     }

@@ -13,13 +13,87 @@ import {
 } from './llm/summaryContextLimits';
 const crypto = require('crypto');
 
+// Worst-case loss on a crash, kill or power cut is one interval of the interview. A save writes the whole
+// snapshot (a one-hour meeting is a few hundred rows, a few ms on better-sqlite3), so 60 s is cheap.
+export const MEETING_AUTOSAVE_INTERVAL_MS = 60_000;
+
 export class MeetingPersistence {
     private session: SessionTracker;
     private llmHelper: LLMHelper;
+    // One id per meeting: the autosaves and the final stopMeeting() save all write this row.
+    private activeMeetingId: string | null = null;
+    private autosaveTimer: ReturnType<typeof setInterval> | null = null;
 
     constructor(session: SessionTracker, llmHelper: LLMHelper) {
         this.session = session;
         this.llmHelper = llmHelper;
+    }
+
+    /** Meeting became active: start the periodic autosave. Idempotent. */
+    public startAutosave(): void {
+        if (this.autosaveTimer) return;
+        this.activeMeetingId = crypto.randomUUID();
+        this.autosaveTimer = setInterval(() => this.autosaveNow(), MEETING_AUTOSAVE_INTERVAL_MS);
+        this.autosaveTimer.unref?.();
+    }
+
+    /** Meeting ended or the session was reset: stop the timer and forget the id. */
+    public stopAutosave(): void {
+        if (this.autosaveTimer) clearInterval(this.autosaveTimer);
+        this.autosaveTimer = null;
+        this.activeMeetingId = null;
+    }
+
+    /**
+     * Persists the current snapshot as an unprocessed meeting under the active id. Returns the number of
+     * transcript lines saved, or null when skipped (no active meeting, <1 s, nothing to save, or a failure).
+     * Does not touch the session (the pending interim line is copied, not flushed) and sends no UI event.
+     */
+    public autosaveNow(): number | null {
+        if (!this.activeMeetingId) return null;
+        try {
+            const durationMs = Date.now() - this.session.getSessionStartTime();
+            const transcript = [...this.session.getFullTranscript()];
+            const interim = this.session.getLastInterimInterviewer();
+            if (interim) transcript.push({ ...interim, final: true });
+            const usage = [...this.session.getFullUsage()];
+            if (durationMs < 1000 || (transcript.length === 0 && usage.length === 0)) return null;
+
+            DatabaseManager.getInstance().saveMeeting(
+                this.placeholderMeeting(this.activeMeetingId, transcript, usage, durationMs),
+                this.session.getSessionStartTime(),
+                durationMs
+            );
+            return transcript.length;
+        } catch (err) {
+            console.error('[MeetingPersistence] autosave failed', err);
+            return null;
+        }
+    }
+
+    /** before-quit: write the active meeting now so the next start's recoverUnprocessedMeetings finishes it. */
+    public saveActiveMeetingOnQuit(): void {
+        if (!this.activeMeetingId) return;
+        const lines = this.autosaveNow();
+        if (lines !== null) console.log(`[MeetingPersistence] saved active meeting on quit (${lines} transcript lines)`);
+        this.stopAutosave();
+    }
+
+    private placeholderMeeting(id: string, transcript: TranscriptSegment[], usage: any[], durationMs: number): Meeting {
+        const minutes = Math.floor(durationMs / 60000);
+        const seconds = ((durationMs % 60000) / 1000).toFixed(0);
+        const durationStr = `${minutes}:${Number(seconds) < 10 ? '0' : ''}${seconds}`;
+        return {
+            id,
+            title: "Processing...",
+            date: new Date().toISOString(),
+            duration: durationStr,
+            summary: "Generating summary...",
+            detailedSummary: { actionItems: [], keyPoints: [] },
+            transcript,
+            usage,
+            isProcessed: false
+        };
     }
 
     /**
@@ -28,6 +102,10 @@ export class MeetingPersistence {
      */
     public async stopMeeting(): Promise<string | null> {
         console.log('[MeetingPersistence] Stopping meeting and queueing save...');
+
+        // The meeting is ending: keep its autosave id for the final save, drop the timer.
+        const meetingId: string = this.activeMeetingId ?? crypto.randomUUID();
+        this.stopAutosave();
 
         // 0. Force-save any pending interim transcript
         this.session.flushInterimTranscript();
@@ -55,27 +133,12 @@ export class MeetingPersistence {
         // 2. Reset state immediately so new meeting can start or UI is clean
         this.session.reset();
 
-        const meetingId = crypto.randomUUID();
         this.processAndSaveMeeting(snapshot, meetingId, metadataSnapshot).catch(err => {
             console.error('[MeetingPersistence] Background processing failed:', err);
         });
 
         // 4. Initial Save (Placeholder)
-        const minutes = Math.floor(durationMs / 60000);
-        const seconds = ((durationMs % 60000) / 1000).toFixed(0);
-        const durationStr = `${minutes}:${Number(seconds) < 10 ? '0' : ''}${seconds}`;
-
-        const placeholder: Meeting = {
-            id: meetingId,
-            title: "Processing...",
-            date: new Date().toISOString(),
-            duration: durationStr,
-            summary: "Generating summary...",
-            detailedSummary: { actionItems: [], keyPoints: [] },
-            transcript: snapshot.transcript,
-            usage: snapshot.usage,
-            isProcessed: false
-        };
+        const placeholder = this.placeholderMeeting(meetingId, snapshot.transcript, snapshot.usage, durationMs);
 
         try {
             DatabaseManager.getInstance().saveMeeting(placeholder, snapshot.startTime, durationMs);
