@@ -6,7 +6,8 @@
 export function waitAtMost(p: Promise<unknown>, ms: number, onTimeout: () => void): Promise<void> {
     return new Promise<void>((resolve) => {
         const timer = setTimeout(() => { onTimeout(); resolve(); }, ms);
-        const done = () => { clearTimeout(timer); resolve(); };
+        timer.unref?.();
+        const done =() => { clearTimeout(timer); resolve(); };
         p.then(done, done);
     });
 }
