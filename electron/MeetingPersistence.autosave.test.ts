@@ -140,6 +140,25 @@ describe('MeetingPersistence autosave (R1)', () => {
         persistence.stopAutosave();
     });
 
+    it('stopMeeting saves what compaction and the usage cap evicted from memory (I3, final save)', async () => {
+        const { session, persistence } = setup();
+        persistence.startAutosave();
+        for (let i = 0; i < 1900; i++) session.handleTranscript({ speaker: 'interviewer', text: `l${i}`, timestamp: i, final: true });
+        for (let i = 0; i < 600; i++) session.pushUsage({ type: 'assist', timestamp: i, question: `q${i}`, answer: `a${i}` });
+        vi.advanceTimersByTime(5_000); // far from the first autosave tick: only stopMeeting saves
+        await Promise.resolve();
+        expect(session.getFullTranscript().length).toBeLessThan(1900); // precondition: compaction ran
+        expect(session.getFullUsage()).toHaveLength(500);
+        await persistence.stopMeeting();
+        const placeholder = saveMeeting.mock.calls[0][0];
+        expect(placeholder.transcript).toHaveLength(1900);
+        expect(placeholder.usage).toHaveLength(600);
+        await vi.advanceTimersByTimeAsync(0);
+        const processed = saveMeeting.mock.calls.at(-1)![0];
+        expect(processed.transcript).toHaveLength(1900);
+        expect(processed.usage).toHaveLength(600);
+    });
+
     it('rotateAutosaveId keeps the timer and switches the id (I2)', () => {
         const { session, persistence } = setup();
         persistence.startAutosave();

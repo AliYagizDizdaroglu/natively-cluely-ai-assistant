@@ -14,7 +14,8 @@ import {
 const crypto = require('crypto');
 
 // Worst-case loss on a crash, kill or power cut is one interval of the interview. A save writes the whole
-// snapshot (a one-hour meeting is a few hundred rows, a few ms on better-sqlite3), so 60 s is cheap.
+// snapshot (a one-hour meeting is a few hundred rows). Measured by review with node:sqlite (not better-sqlite3):
+// ~20 ms at 1000 transcript + 500 answer rows, ~51 ms at a 2-hour estimate, once per 60 s on the main thread.
 export const MEETING_AUTOSAVE_INTERVAL_MS = 60_000;
 
 export class MeetingPersistence {
@@ -43,6 +44,10 @@ export class MeetingPersistence {
         if (this.autosaveTimer) clearInterval(this.autosaveTimer);
         this.autosaveTimer = null;
         this.activeMeetingId = null;
+    }
+
+    public getActiveMeetingId(): string | null {
+        return this.activeMeetingId;
     }
 
     public isAutosaving(): boolean {
