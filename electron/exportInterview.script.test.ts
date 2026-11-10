@@ -7,8 +7,8 @@ import path from 'path';
 
 // Runs scripts/export-interview.mjs as a child process against a fixture natively.db built with node:sqlite
 // (vite cannot import the prefix-only builtin, so it is required directly). Schema = DatabaseManager migration v1.
-const { DatabaseSync } = createRequire(process.cwd() + '/')('node:sqlite');
-const SCRIPT = path.resolve(process.cwd(), 'scripts', 'export-interview.mjs');
+const { DatabaseSync } = createRequire(__filename)('node:sqlite');
+const SCRIPT = path.resolve(__dirname, '..', 'scripts', 'export-interview.mjs');
 
 const T0 = Date.UTC(2026, 10, 10, 12, 0, 0);
 const iso = (offsetMs: number) => new Date(T0 + offsetMs).toISOString();
@@ -29,11 +29,14 @@ function makeDb(file: string, withMeetings: boolean) {
         const m = db.prepare('INSERT INTO meetings (id, title, start_time, duration_ms, summary_json, is_processed) VALUES (?, ?, ?, ?, ?, ?)');
         m.run('old', 'Older call', T0 - 86_400_000, 60_000, '{}', 1);
         m.run('new', 'Backend Interview: Docker & K8s', T0, 125_000, '{}', 0);
+        // stray row as found in the corrupt production db: an ai_interactions record read back as a meeting
+        m.run('stray', 'stray-title', 'assist', 'x', '{}', 1);
         const t = db.prepare('INSERT INTO transcripts (meeting_id, speaker, content, timestamp_ms) VALUES (?, ?, ?, ?)');
         // inserted out of chronological order on purpose
         t.run('new', 'user', 'I would layer the image.', T0 + 70_000);
         t.run('new', 'interviewer', 'Tell me about Docker.', T0 + 5_000);
         t.run('new', 'assistant', 'Layers are cached snapshots.', T0 + 66_000);
+        t.run('new', 'assistant', 'Docker packages an app with its dependencies.', T0 + 8_500); // same text as the ANSWER below
         t.run('old', 'interviewer', 'OLD-ONLY LINE', T0 - 86_400_000 + 1000);
         const a = db.prepare('INSERT INTO ai_interactions (meeting_id, type, timestamp, user_query, ai_response, metadata_json) VALUES (?, ?, ?, ?, ?, ?)');
         a.run('new', 'assist', T0 + 8_000, 'Tell me about Docker.', 'Docker packages an app with its dependencies.', null);
@@ -55,11 +58,13 @@ beforeAll(() => {
     // natively_debug.log.1 deliberately absent
     fs.writeFileSync(path.join(logs, 'verbal-diag.log'), [
         `[${iso(-120_000)}] too early (more than 60 s before start)`,
+        'continuation of a dropped line',
         `[${iso(-30_000)}] pre-roll inside window`,
         `[${iso(10_000)}] during the meeting`,
         'continuation line without a timestamp',
         `[${iso(125_000 + 299_000)}] just inside the +300 s tail`,
         `[${iso(125_000 + 301_000)}] too late`,
+        'continuation of another dropped line',
         '',
     ].join('\n'));
 });
@@ -73,7 +78,9 @@ describe('export-interview --list', () => {
         expect(lines[1]).toMatch(/^0\s/);
         expect(lines[1]).toContain('02:05');
         expect(lines[1]).toContain('Backend Interview: Docker & K8s');
-        expect(lines[1]).toMatch(/\s3\s+1\s+no\s/);
+        expect(lines[1]).toMatch(/\s4\s+1\s+no\s/);
+        expect(r.stdout).toContain('skipped 1 malformed meeting row(s)');
+        expect(r.stdout).not.toContain('stray-title');
         expect(lines[2]).toMatch(/^1\s/);
         expect(lines[2]).toMatch(/\s1\s+0\s+yes\s/);
     });
@@ -85,14 +92,19 @@ describe('export-interview export', () => {
         const r = run(['--db', path.join(root, 'full.db'), '--logs', path.join(root, 'logs'), '--out', out]);
         expect(r.status).toBe(0);
         expect(r.stdout).toContain(out);
-        expect(r.stdout).toContain('transcript lines: 3');
+        expect(r.stdout).toContain('transcript lines: 4');
+        expect(r.stdout).toContain('skipped 1 malformed meeting row(s)');
         expect(r.stdout).toContain('answers: 1');
         expect(r.stdout).not.toContain('Tell me about Docker');
 
         const md = fs.readFileSync(path.join(out, 'interview.md'), 'utf8');
         expect(md).toContain('# Backend Interview: Docker & K8s');
         expect(md).toContain('- Duration: 02:05');
-        expect(md).toContain('- Transcript lines: 3');
+        expect(md).toContain('- Transcript lines: 4');
+        expect(md).toContain('skipped 1 malformed meeting row(s)');
+        expect(md).toContain('1 ASSISTANT line(s) identical to an ANSWER omitted');
+        expect(md.split('Docker packages an app with its dependencies.').length - 1).toBe(1);
+        expect(md).not.toContain('stray-title');
         expect(md).toContain('- Answers: 1');
         expect(md).toContain('- Processed: no');
         expect(md).toContain('- DB quick_check: ok');
@@ -110,7 +122,7 @@ describe('export-interview export', () => {
 
         const json = JSON.parse(fs.readFileSync(path.join(out, 'interview.json'), 'utf8'));
         expect(json.meeting.id).toBe('new');
-        expect(json.transcripts).toHaveLength(3);
+        expect(json.transcripts).toHaveLength(4);
         expect(json.interactions).toHaveLength(1);
         expect(json.integrity).toBe('ok');
 
@@ -121,6 +133,7 @@ describe('export-interview export', () => {
         expect(slice.map((l) => l.replace(/^\[[^\]]+\] /, ''))).toEqual([
             'pre-roll inside window',
             'during the meeting',
+            'continuation line without a timestamp',
             'just inside the +300 s tail',
         ]);
     });
@@ -167,6 +180,15 @@ describe('export-interview errors', () => {
     it('missing database names the path', () => {
         const missing = path.join(root, 'missing.db');
         expectFail(run(['--db', missing]), missing);
+    });
+    it('an unwritable out dir names the out path, not the database', () => {
+        const blocker = path.join(root, 'blocker');
+        fs.writeFileSync(blocker, 'a file where a directory is needed');
+        const out = path.join(blocker, 'sub');
+        const r = run(['--db', path.join(root, 'full.db'), '--logs', root, '--out', out]);
+        expect(r.status).toBe(1);
+        expect(r.stderr).toContain(out);
+        expect(r.stderr).not.toContain('database:');
     });
     it('unreadable database names the path', () => {
         const junk = path.join(root, 'junk.db');
