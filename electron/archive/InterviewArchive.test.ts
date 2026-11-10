@@ -333,6 +333,37 @@ describe('InterviewArchive: stop path', () => {
     });
 });
 
+describe('InterviewArchive: discard and a shrunk diag log', () => {
+    it('discarded() abandons the tracks and deletes the staging folder', async () => {
+        const env = mkEnv();
+        const a = env.make();
+        a.started('A', START);
+        feed(a, env, 1);
+        prompt('p');
+        a.discarded('A');
+        await a.whenIdle();
+        expect(staging(env.root)).toEqual([]);
+        expect(finals(env.root)).toEqual([]);
+        expect(logs).toContain('[Archive] skipped meeting=A reason=shorter than 1 s staging deleted');
+        expect(a.hasCheckpointTimer).toBe(false);
+        expect(errors).toEqual([]);
+    });
+
+    it('a verbal-diag.log that shrank since the meeting started is reported, the rest of the archive is complete', async () => {
+        const env = mkEnv();
+        const a = env.make();
+        a.started('A', START);
+        feed(a, env, 2);
+        fs.writeFileSync(env.diagLog, '');
+        a.stopped('A', 2000);
+        a.saved('A');
+        await a.whenIdle();
+        const man = manifestOf(env.root, finals(env.root)[0]);
+        expect(man.failures).toEqual([{ step: 'diag', reason: 'verbal-diag.log shrank since the meeting started' }]);
+        expect(man.logs.diagSliceLines).toBeNull();
+    });
+});
+
 describe('InterviewArchive: ids that are not ours, two meetings, quit, double start', () => {
     it('14. lifecycle events for an unknown id are ignored silently', async () => {
         const env = mkEnv();
