@@ -445,8 +445,12 @@ export class IntelligenceManager extends EventEmitter {
     }
 
     reset(): void {
-        this.persistence.stopAutosave();
+        // Mid-meeting reset (Ctrl+R): save what is about to be wiped under the current id, then keep
+        // autosaving the rest of the meeting under a new id. Outside a meeting this is a plain reset.
+        const meetingActive = this.persistence.isAutosaving();
+        if (meetingActive) this.persistence.autosaveNow();
         this.session.reset();
         this.engine.reset();
+        if (meetingActive) this.persistence.rotateAutosaveId();
     }
 }
