@@ -1,0 +1,75 @@
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { readAppCommit, readDistBuiltAt } from './appInfo';
+
+const SHA1 = 'a'.repeat(40);
+const SHA2 = 'b'.repeat(40);
+const SHA3 = 'c'.repeat(40);
+const SHA4 = 'd'.repeat(40);
+
+let root: string;
+const mk = (...p: string[]) => { const d = path.join(root, ...p); fs.mkdirSync(d, { recursive: true }); return d; };
+beforeAll(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'appinfo-')); });
+afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
+
+describe('readAppCommit', () => {
+    it('main checkout with a loose ref', () => {
+        const app = mk('loose');
+        fs.mkdirSync(path.join(app, '.git', 'refs', 'heads'), { recursive: true });
+        fs.writeFileSync(path.join(app, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+        fs.writeFileSync(path.join(app, '.git', 'refs', 'heads', 'main'), SHA1 + '\n');
+        expect(readAppCommit(app)).toBe(SHA1);
+    });
+
+    it('main checkout with packed-refs only', () => {
+        const app = mk('packed');
+        fs.mkdirSync(path.join(app, '.git'), { recursive: true });
+        fs.writeFileSync(path.join(app, '.git', 'HEAD'), 'ref: refs/heads/feat/x\n');
+        fs.writeFileSync(path.join(app, '.git', 'packed-refs'), `# pack-refs\n${SHA2} refs/heads/other\n${SHA3} refs/heads/feat/x\n`);
+        expect(readAppCommit(app)).toBe(SHA3);
+    });
+
+    it('a worktree: .git file + commondir, ref in the common dir', () => {
+        const common = mk('main', '.git');
+        fs.mkdirSync(path.join(common, 'refs', 'heads'), { recursive: true });
+        fs.writeFileSync(path.join(common, 'refs', 'heads', 'wt-branch'), SHA4 + '\n');
+        const gitdir = mk('main', '.git', 'worktrees', 'wt');
+        fs.writeFileSync(path.join(gitdir, 'HEAD'), 'ref: refs/heads/wt-branch\n');
+        fs.writeFileSync(path.join(gitdir, 'commondir'), '../..\n');
+        const app = mk('wt-app');
+        fs.writeFileSync(path.join(app, '.git'), `gitdir: ${gitdir}\n`);
+        expect(readAppCommit(app)).toBe(SHA4);
+    });
+
+    it('detached HEAD', () => {
+        const app = mk('detached');
+        fs.mkdirSync(path.join(app, '.git'), { recursive: true });
+        fs.writeFileSync(path.join(app, '.git', 'HEAD'), SHA2 + '\n');
+        expect(readAppCommit(app)).toBe(SHA2);
+    });
+
+    it('a missing ref, a missing HEAD and a missing .git say which', () => {
+        const app = mk('missingref');
+        fs.mkdirSync(path.join(app, '.git'), { recursive: true });
+        fs.writeFileSync(path.join(app, '.git', 'HEAD'), 'ref: refs/heads/gone\n');
+        expect(readAppCommit(app)).toMatch(/^unknown \(.*refs\/heads\/gone.*\)$/);
+        const nohead = mk('nohead');
+        fs.mkdirSync(path.join(nohead, '.git'), { recursive: true });
+        expect(readAppCommit(nohead)).toMatch(/^unknown \(.*HEAD.*\)$/);
+        expect(readAppCommit(mk('nogit'))).toMatch(/^unknown \(.*\.git.*\)$/);
+    });
+});
+
+describe('readDistBuiltAt', () => {
+    it('ISO mtime of dist-electron/electron/main.js, null without it', () => {
+        const app = mk('dist');
+        expect(readDistBuiltAt(app)).toBeNull();
+        const f = path.join(mk('dist', 'dist-electron', 'electron'), 'main.js');
+        fs.writeFileSync(f, '');
+        const t = new Date('2026-11-10T10:00:00.000Z');
+        fs.utimesSync(f, t, t);
+        expect(readDistBuiltAt(app)).toBe('2026-11-10T10:00:00.000Z');
+    });
+});
