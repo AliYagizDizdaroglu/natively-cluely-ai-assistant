@@ -118,6 +118,50 @@ describe('DatabaseManager startup integrity check', () => {
     });
 });
 
+describe('getMeetingExportRows / getStartupIntegrity (R7)', () => {
+    it('returns the meeting, transcripts ordered by timestamp_ms and answers ordered by timestamp, with the DB column names', () => {
+        const db = DatabaseManager.getInstance();
+        const m = meeting('exp', 0, 0);
+        m.transcript = [
+            { speaker: 'user', text: 'third', timestamp: 3000 },
+            { speaker: 'interviewer', text: 'first', timestamp: 1000 },
+            { speaker: 'assistant', text: 'second', timestamp: 2000 },
+        ];
+        m.usage = [
+            { type: 'assist', timestamp: 2500, question: 'q2', answer: 'a2' },
+            { type: 'assist', timestamp: 1500, question: 'q1', answer: 'a1' },
+        ];
+        db.saveMeeting(m, 5000, 60000);
+        const r = db.getMeetingExportRows('exp');
+        expect(r.ok).toBe(true);
+        if (!r.ok) return;
+        expect(r.meeting.id).toBe('exp');
+        expect(r.meeting.start_time).toBe(5000);
+        expect(r.transcripts.map((t: any) => t.content)).toEqual(['first', 'second', 'third']);
+        expect(r.transcripts[0].timestamp_ms).toBe(1000);
+        expect(r.interactions.map((a: any) => a.ai_response)).toEqual(['a1', 'a2']);
+    });
+
+    it('says why a row is absent', () => {
+        const db = DatabaseManager.getInstance();
+        expect(db.getMeetingExportRows('nope')).toEqual({ ok: false, reason: 'no row' });
+        (db as any).db.prepare('INSERT INTO meetings (id, title, start_time, duration_ms, summary_json, is_processed) VALUES (?, ?, ?, ?, ?, ?)')
+            .run('stray', 't', 'assist', 'x', '{}', 1);
+        expect(db.getMeetingExportRows('stray')).toEqual({ ok: false, reason: 'start_time not integer' });
+        (db as any).db.close();
+        (db as any).db = null;
+        expect(db.getMeetingExportRows('exp')).toEqual({ ok: false, reason: 'db not open' });
+    });
+
+    it('getStartupIntegrity: ok on a healthy database, FAILED: ... on a bad quick_check', () => {
+        expect(DatabaseManager.getInstance().getStartupIntegrity()).toBe('ok');
+        (DatabaseManager as any).instance.db.close();
+        (DatabaseManager as any).instance = undefined;
+        shim.quickCheck = [{ quick_check: 'bad page 1' }, { quick_check: 'bad page 2' }];
+        expect(DatabaseManager.getInstance().getStartupIntegrity()).toBe('FAILED: bad page 1 | bad page 2');
+    });
+});
+
 describe('recoverUnprocessedMeetings keeps the row own timing (C1)', () => {
     it('start_time and duration_ms survive recovery of an autosaved row whose created_at is later', async () => {
         const db = DatabaseManager.getInstance();

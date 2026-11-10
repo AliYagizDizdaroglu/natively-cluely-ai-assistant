@@ -40,6 +40,7 @@ export interface Meeting {
 export class DatabaseManager {
     private static instance: DatabaseManager;
     private db: Database.Database | null = null;
+    private startupIntegrity = 'not checked';
     private dbPath: string;
     private resolvedExtPath: string = '';
 
@@ -121,13 +122,21 @@ export class DatabaseManager {
             const rows = this.db.pragma('quick_check') as Array<{ quick_check: string }>;
             const lines = rows.map(r => r.quick_check);
             if (lines.length === 1 && lines[0] === 'ok') {
+                this.startupIntegrity = 'ok';
                 console.log('[DatabaseManager] integrity: ok');
             } else {
+                this.startupIntegrity = `FAILED: ${lines.slice(0, 5).join(' | ')}`;
                 console.error(`[DatabaseManager] INTEGRITY FAILED: ${lines.slice(0, 5).join(' | ')}`);
             }
         } catch (err) {
+            this.startupIntegrity = `FAILED: quick_check threw: ${(err as Error)?.message ?? err}`;
             console.error(`[DatabaseManager] INTEGRITY FAILED: quick_check threw: ${(err as Error)?.message ?? err}`);
         }
+    }
+
+    /** The verdict of the startup quick_check ('not checked' before init), for the interview archive's notes. */
+    public getStartupIntegrity(): string {
+        return this.startupIntegrity;
     }
 
     // ============================================
@@ -1264,6 +1273,25 @@ export class DatabaseManager {
         const row = this.db.prepare('SELECT start_time, duration_ms FROM meetings WHERE id = ?').get(id) as any;
         if (!row || typeof row.start_time !== 'number' || typeof row.duration_ms !== 'number') return null;
         return { startTimeMs: row.start_time, durationMs: row.duration_ms };
+    }
+
+    /**
+     * The raw rows scripts/export-interview.mjs reads (same SQL), for the interview archive. A row whose
+     * start_time is not an integer is a stray (corrupt db) and is reported as such, not exported.
+     */
+    public getMeetingExportRows(id: string):
+        | { ok: true; meeting: any; transcripts: any[]; interactions: any[] }
+        | { ok: false; reason: 'db not open' | 'no row' | 'start_time not integer' } {
+        if (!this.db) return { ok: false, reason: 'db not open' };
+        const meeting = this.db.prepare('SELECT * FROM meetings WHERE id = ?').get(id) as any;
+        if (!meeting) return { ok: false, reason: 'no row' };
+        if (typeof meeting.start_time !== 'number') return { ok: false, reason: 'start_time not integer' };
+        return {
+            ok: true,
+            meeting,
+            transcripts: this.db.prepare('SELECT * FROM transcripts WHERE meeting_id = ? ORDER BY timestamp_ms, id').all(id) as any[],
+            interactions: this.db.prepare('SELECT * FROM ai_interactions WHERE meeting_id = ? ORDER BY timestamp, id').all(id) as any[],
+        };
     }
 
     public getUnprocessedMeetings(): Meeting[] {
