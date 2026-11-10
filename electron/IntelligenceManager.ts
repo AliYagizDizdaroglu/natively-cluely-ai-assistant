@@ -422,6 +422,10 @@ export class IntelligenceManager extends EventEmitter {
         this.persistence.startAutosave();
     }
 
+    setMeetingLifecycleListener(l: import('./MeetingPersistence').MeetingLifecycleListener | null): void {
+        this.persistence.setLifecycleListener(l);
+    }
+
     saveActiveMeetingOnQuit(): void {
         this.persistence.saveActiveMeetingOnQuit();
     }
