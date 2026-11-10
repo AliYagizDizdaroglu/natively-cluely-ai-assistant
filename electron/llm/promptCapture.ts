@@ -21,6 +21,10 @@ import path from "path";
  * One JSON object per line, appended, never rotated by us — the file matches the repo's
  * `*.log` ignore rule and the flight copies it into the run folder beside the debug log.
  * Failure to write is swallowed: a capture must never break an answer mid-interview.
+ *
+ * The interview archive is the second consumer: while it records a meeting it registers a sink
+ * (setPromptArchiveSink) that receives every line regardless of the env flag; the file above
+ * stays gated on the flag alone.
  */
 export interface CapturedPrompt {
     /** ISO instant the request was issued — how the flight pairs a capture to a question. */
@@ -38,12 +42,28 @@ export function capturePromptsEnabled(env: NodeJS.ProcessEnv = process.env): boo
     return env.NATIVELY_CAPTURE_PROMPTS === "1";
 }
 
+// The interview archive's per-meeting sink (electron/archive/InterviewArchive.ts). Set only while a recording is open.
+let archiveSink: ((line: CapturedPrompt) => void) | null = null;
+
+export function setPromptArchiveSink(sink: ((line: CapturedPrompt) => void) | null): void {
+    archiveSink = sink;
+}
+
 export function capturePrompt(
     entry: Omit<CapturedPrompt, "at">,
     opts: { dir?: string; now?: () => Date; env?: NodeJS.ProcessEnv } = {},
 ): void {
-    if (!capturePromptsEnabled(opts.env ?? process.env)) return;
+    const fileOn = capturePromptsEnabled(opts.env ?? process.env);
+    if (!fileOn && !archiveSink) return;
     const line: CapturedPrompt = { at: (opts.now?.() ?? new Date()).toISOString(), ...entry };
+    if (archiveSink) {
+        try {
+            archiveSink(line);
+        } catch {
+            /* swallow - the sink logs its own failure; a capture must never break an answer */
+        }
+    }
+    if (!fileOn) return;
     try {
         fs.appendFileSync(path.join(opts.dir ?? process.cwd(), CAPTURE_FILE), `${JSON.stringify(line)}\n`);
     } catch {

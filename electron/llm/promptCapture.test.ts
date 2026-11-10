@@ -2,11 +2,11 @@ import { describe, it, expect, afterEach } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { capturePrompt, capturePromptsEnabled, pairCapturesToDispatches, lastInterviewerLine, captureAsksQuestion, CAPTURE_FILE, type CapturedPrompt } from './promptCapture';
+import { capturePrompt, capturePromptsEnabled, pairCapturesToDispatches, lastInterviewerLine, captureAsksQuestion, setPromptArchiveSink, CAPTURE_FILE, type CapturedPrompt } from './promptCapture';
 
 const dirs: string[] = [];
 const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'capture-')); dirs.push(d); return d; };
-afterEach(() => { for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
+afterEach(() => { setPromptArchiveSink(null); for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
 const read = (d: string) => fs.readFileSync(path.join(d, CAPTURE_FILE), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
 
 describe('capturePrompt — off unless the harness asks for it', () => {
@@ -181,5 +181,44 @@ describe('captureAsksQuestion', () => {
     it('reads the LAST interviewer line', () => {
         expect(lastInterviewerLine('[INTERVIEWER]: one\n[ASSISTANT]: x\n[INTERVIEWER]: two')).toBe('two');
         expect(lastInterviewerLine('nothing here')).toBeNull();
+    });
+});
+
+describe('capturePrompt - archive sink', () => {
+    const entry = { model: 'm', system: 'S', user: 'U' };
+    const now = () => new Date('2026-11-10T12:00:00.000Z');
+
+    it('sink set, env off: the sink gets the line once and the legacy file is not written', () => {
+        const d = tmp();
+        const seen: CapturedPrompt[] = [];
+        setPromptArchiveSink((l) => seen.push(l));
+        capturePrompt(entry, { dir: d, env: {} as NodeJS.ProcessEnv, now });
+        expect(seen).toEqual([{ at: '2026-11-10T12:00:00.000Z', model: 'm', system: 'S', user: 'U' }]);
+        expect(fs.existsSync(path.join(d, CAPTURE_FILE))).toBe(false);
+    });
+
+    it('sink set, env on: both get the line', () => {
+        const d = tmp();
+        const seen: CapturedPrompt[] = [];
+        setPromptArchiveSink((l) => seen.push(l));
+        capturePrompt(entry, { dir: d, env: { NATIVELY_CAPTURE_PROMPTS: '1' } as NodeJS.ProcessEnv, now });
+        expect(seen).toHaveLength(1);
+        expect(read(d)).toEqual(seen);
+    });
+
+    it('a throwing sink does not break capturePrompt or the legacy file', () => {
+        const d = tmp();
+        setPromptArchiveSink(() => { throw new Error('sink down'); });
+        expect(() => capturePrompt(entry, { dir: d, env: { NATIVELY_CAPTURE_PROMPTS: '1' } as NodeJS.ProcessEnv, now })).not.toThrow();
+        expect(read(d)).toHaveLength(1);
+    });
+
+    it('setPromptArchiveSink(null) unregisters it', () => {
+        const d = tmp();
+        const seen: CapturedPrompt[] = [];
+        setPromptArchiveSink((l) => seen.push(l));
+        setPromptArchiveSink(null);
+        capturePrompt(entry, { dir: d, env: {} as NodeJS.ProcessEnv, now });
+        expect(seen).toEqual([]);
     });
 });
