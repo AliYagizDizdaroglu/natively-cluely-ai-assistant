@@ -72,7 +72,8 @@ describe('NATIVELY_TURN_REVIVE flag', () => {
 describe('main.ts wiring (source pin: main.ts is not unit-testable)', () => {
     const src = fs.readFileSync(path.resolve(__dirname, '../main.ts'), 'utf8');
     it('reads the flag into the machine and logs its startup line with the other flags', () => {
-        expect(src).toContain('createInterviewerTurn(turnConstantsFromEnv(), undefined, { revive: turnReviveEnabled() })');
+        // bundle-2 adds the seal and rescue options beside it (main.answerQueueWiring.test.ts pins those)
+        expect(src).toContain('createInterviewerTurn(turnConstantsFromEnv(), undefined, { revive: turnReviveEnabled(), seal: turnSealEnabled(), rescue: this.turnRescueOn })');
         expect(src).toContain('console.log(describeTurnReviveAtStartup())');
     });
     it('passes the detection text to the machine and logs the declined and revived lines', () => {
