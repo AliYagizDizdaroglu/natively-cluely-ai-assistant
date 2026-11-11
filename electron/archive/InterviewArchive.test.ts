@@ -363,6 +363,8 @@ describe('InterviewArchive: fix round 1', () => {
         expect(md).toContain('- Meeting id: A');
         const man = manifestOf(env.root, finals(env.root)[0]);
         expect(man.failures.find((f: any) => f.step === 'db')).toEqual({ step: 'db', reason: 'DB read failed for meeting A: SQLITE_CORRUPT: database disk image is malformed' });
+        // V2 (bundle-2 R20): a real failure still logs [Archive] FAILED; only the expected crash note went quiet.
+        expect(errors.some((e) => e.startsWith('[Archive] FAILED meeting=A step=db'))).toBe(true);
         expect(man.counts.promptLines).toBe(1);
         expectWav(path.join(dir, 'audio', 'interviewer.wav'), 5, 0.1);
     });
@@ -777,6 +779,9 @@ describe('InterviewArchive: sweep', () => {
         expect(man.dbDurationMs).toBe(61_000);
         expect(man.tracks.interviewer.headerRepaired).toBe(true);
         expect(man.tracks.me.headerRepaired).toBe(true);
+        // V1 (bundle-2 R20): the expected crash note is a normal log line, not an [ERROR] FAILED; the manifest entry stays.
+        expect(errors.filter((e) => e.includes('step=close'))).toEqual([]);
+        expect(logs.some((l) => l.startsWith('[Archive] note meeting=A step=close reason=recording not closed (crash, kill or quit)'))).toBe(true);
         expect(man.failures).toHaveLength(1);
         expect(man.failures[0].step).toBe('close');
         expect(man.failures[0].reason).toMatch(/^recording not closed \(crash, kill or quit\): stats as of 20\d\d-/);
@@ -908,7 +913,7 @@ describe('InterviewArchive: sweep', () => {
         errors.length = 0;
         await env.make().sweep();
         expect(blocked).toBe(3);
-        expect(errors.filter((e) => e.includes('step=rename'))).toEqual([]); // (the crash's own step=close line is expected)
+        expect(errors.filter((e) => e.includes('step=rename'))).toEqual([]); // (the crash's step=close note is a plain log line now, R20)
         expect(staging(env.root)).toEqual([]);
         expect(fs.existsSync(path.join(env.root, base, 'manifest.json'))).toBe(true);
     });

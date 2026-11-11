@@ -513,7 +513,12 @@ export class InterviewArchive implements MeetingLifecycleListener {
     private async runJobInner(id: string, by: 'stop' | 'sweep', m: SyncMeter): Promise<JobResult> {
         const dir = this.stagingDir(id);
         const failures: Array<{ step: string; reason: string }> = [];
-        const fail = (step: string, reason: string) => { failures.push({ step, reason }); this.logFailed(id, step, reason); };
+        // expected: a known, benign condition (a killed session's unclosed recording): same manifest entry, but a plain log line, not an [ERROR] FAILED (bundle-2 R20).
+        const fail = (step: string, reason: string, o: { expected?: boolean } = {}) => {
+            failures.push({ step, reason });
+            if (o.expected) console.log(`[Archive] note meeting=${id} step=${step} reason=${reason}`);
+            else this.logFailed(id, step, reason);
+        };
         const recFile = path.join(dir, 'recording.json');
         const manFile = path.join(dir, 'manifest.json');
 
@@ -592,7 +597,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
         if (closed) durationMs = rec.durationMs;
         else if (rec.statsAsOfMs != null) durationMs = Math.max(rec.statsAsOfMs, rec.lastAudioAtMs ?? 0) - rec.startTimeMs;
         else durationMs = null;
-        if (!closed) fail('close', `recording not closed (crash, kill or quit): stats as of ${rec.statsAsOf ?? 'never'}`);
+        if (!closed) fail('close', `recording not closed (crash, kill or quit): stats as of ${rec.statsAsOf ?? 'never'}`, { expected: true });
         await this.afterStep(id, 'db');
 
         // 3. gzip the prompts
