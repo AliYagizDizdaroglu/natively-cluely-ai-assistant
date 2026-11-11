@@ -2395,6 +2395,8 @@ export function initializeIpcHandlers(appState: AppState): void {
 
   // MODE 2: What Should I Say (Primary auto-answer)
   safeHandle("generate-what-to-say", async (_, question?: string, imagePaths?: string[]) => {
+    // Bundle-2 QI3: this answer takes over from the hands-free one; the answer queue starts nothing until it ends.
+    const releaseQueue = appState.holdAnswerQueueForTyped();
     try {
       const intelligenceManager = appState.getIntelligenceManager();
       // Question and imagePaths are now optional - IntelligenceManager infers from transcript
@@ -2405,6 +2407,8 @@ export function initializeIpcHandlers(appState: AppState): void {
       return {
         question: question || 'unknown'
       };
+    } finally {
+      releaseQueue();
     }
   });
 
@@ -2413,6 +2417,7 @@ export function initializeIpcHandlers(appState: AppState): void {
     intent: 'verbal' | 'coding' | 'behavioral';
     contextSnapshot: string;
   }) => {
+    const releaseQueue = appState.holdAnswerQueueForTyped();   // bundle-2 QI3, as in generate-what-to-say
     try {
       if (!payload?.question || !payload?.intent) {
           throw new Error('answer-detected-question: missing question or intent');
@@ -2435,6 +2440,8 @@ export function initializeIpcHandlers(appState: AppState): void {
     } catch (e: any) {
       console.error('[IPC] answer-detected-question failed:', e);
       throw e;
+    } finally {
+      releaseQueue();
     }
   });
 
@@ -2447,6 +2454,7 @@ export function initializeIpcHandlers(appState: AppState): void {
     intent?: 'verbal' | 'coding' | 'behavioral';
     contextSnapshot?: string;
   }) => {
+    const releaseQueue = appState.holdAnswerQueueForTyped();   // bundle-2 QI3, as in generate-what-to-say
     try {
       if (!payload?.question) throw new Error('answer-now-fast: missing question');
       console.log(`[IPC] answer-now-fast: "${payload.question.slice(0, 60)}..."`);
@@ -2465,6 +2473,8 @@ export function initializeIpcHandlers(appState: AppState): void {
     } catch (e: any) {
       console.error('[IPC] answer-now-fast failed:', e);
       throw e;
+    } finally {
+      releaseQueue();
     }
   });
 
