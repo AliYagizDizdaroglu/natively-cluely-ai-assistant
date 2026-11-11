@@ -22,7 +22,8 @@ export interface TurnConstants {
     wordlessGraceMs: number;
 }
 
-import { overlap } from './questionReconcile';
+import { overlap, sameAnchor } from './questionReconcile';
+import { FRAME_WORDS } from './ChipDeduper';
 
 export const DEFAULT_TURN_CONSTANTS: TurnConstants = { gateMs: 1200, settleMs: 400, unfinishedHoldMs: 2500, continuationMs: 8000, maxHoldMs: 8000, wordlessGraceMs: 3000 };
 
@@ -61,12 +62,20 @@ export function describeTurnReviveAtStartup(env: Record<string, string | undefin
 export interface TurnOptions {
     /** Decline instead of close on a "not a question" verdict, and let a fitting later positive revive the turn (spec r3-min). */
     revive?: boolean;
+    /**
+     * Bundle-2 R6/R7: a dispatch or supersede whose text is a complete question SEALS its turn; new evidence on a sealed turn
+     * starts a fresh turn instead of merging into it. Absent/false = today's machine (the factory default stays off; main's env reader defaults on).
+     */
+    seal?: boolean;
+    /** Bundle-2 R10: rescue() may revive a declined turn from a dropped stale-mark whisper positive. Absent/false: rescue() does nothing. */
+    rescue?: boolean;
 }
 
 /** What detected() did to a turn, for main's log lines; absent for everything else. */
 export type DetectedOutcome =
     | { outcome: 'declined'; finals: number; turn: number }
-    | { outcome: 'revived'; score: number; finals: number; turn: number }
+    /** `shared`: set only by rescue() (the topic words the stale positive shared with the declined turn). */
+    | { outcome: 'revived'; score: number; finals: number; turn: number; shared?: number }
     /** the positive did not fit: the parked turn `turn` was closed (not-a-question) and a fresh one opened. A parked turn that went stale and was replaced inside reopenIfStale stays silent, as a stale dispatched turn does today. */
     | { outcome: 'stepped-aside'; turn: number };
 
@@ -74,6 +83,16 @@ export type DetectedOutcome =
 const REVIVE_FIT = 0.5;
 const REVIVE_MIN_SHARED = 2;
 const contentWords = (s: string): Set<string> => { const tokens: string[] = s.toLowerCase().match(/[a-z0-9]+/g) ?? []; return new Set(tokens.filter((w) => w.length > 3)); };
+
+/**
+ * Bundle-2 R10 (rescue). 20 s: the longest verdict-to-stale-positive gap in the six revive-era runs was 6.5 s (RH19, Q1:
+ * +8.41 -> +9.91 and +3.56 -> +8.41); 20 s keeps margin without reaching the next question.
+ * Two shared topic words (content words minus the ChipDeduper's question-frame words): the five RH19 drops shared 4 each, the F3 statements 0 and 1.
+ */
+const RESCUE_WINDOW_MS = 20_000;
+const RESCUE_MIN_SHARED = 2;
+const RESCUE_TERMINATED = /[.!]["'”’)\]]*$/;
+const topicWords = (s: string): Set<string> => new Set([...contentWords(s)].filter((w) => !FRAME_WORDS.has(w)));
 
 const TRAILING_CONNECTIVE = /\b(and|or|so|but|because|with|for|to|of|the|a|an|then|also|plus|versus|vs|including|like|such as|as)\s*$/i;
 const TERMINATOR = /[.?!]["'”’)\]]*$/;
@@ -91,12 +110,21 @@ export function readsFinished(text: string): boolean {
     return true;
 }
 
+/**
+ * Bundle-2 R5: a complete question — reads finished AND ends in a question mark (closing quotes/brackets allowed).
+ * A lead-in, a context sentence, a clause cut by a pause, or a statement is not one: its turn keeps merging.
+ */
+export function completeQuestion(text: string): boolean {
+    return readsFinished(text) && /\?["'”’)\]]*$/.test(text.trim());
+}
+
 export type TurnDecision =
     | { kind: 'idle' }
     | { kind: 'hold'; reason: 'speaking' | 'gate' | 'settle' | 'unfinished' | 'undetected' }
     | { kind: 'classify'; text: string; finals: number; live: number; turn: number }
-    | { kind: 'dispatch'; text: string; live: string[]; finished: boolean; gateMs: number; finals: number; fromLive: boolean }
-    | { kind: 'supersede'; text: string; live: string[]; replaces: string; finals: number }
+    /** `sealed`: present (true) only when the seal option is on and this text is a complete question: the turn is sealed at this decision. */
+    | { kind: 'dispatch'; text: string; live: string[]; finished: boolean; gateMs: number; finals: number; fromLive: boolean; sealed?: true }
+    | { kind: 'supersede'; text: string; live: string[]; replaces: string; finals: number; sealed?: true }
     | { kind: 'close'; reason: 'candidate' | 'continuation-expired' | 'not-a-question' | 'nothing-heard' };
 
 export interface FinalProvenance { onsetAt?: number; textSinceAt?: number }
@@ -116,6 +144,12 @@ export interface InterviewerTurn {
      */
     detected(source: 'live' | 'whisper', at: number, verdict?: 'question' | 'not-a-question', forTurn?: number, forFinals?: number, forLive?: number, text?: string): DetectedOutcome | void;
     candidateSpoke(at: number): void;
+    /**
+     * Bundle-2 R10: a whisper detector positive that main dropped as a `stale-mark` (it is worded like the question just answered)
+     * may still belong to the most recent DECLINED turn. Revives it iff the verdict is at most 20 s old, the text shares >= 2 topic words with
+     * the turn's finals, and the turn's last final is unterminated (no `.`/`!`). Does nothing when the `rescue` option is off.
+     */
+    rescue(at: number, text: string): DetectedOutcome | void;
     tick(now: number): TurnDecision;
     nextTimerAt(now: number): number | null;
     reset(): void;
@@ -146,6 +180,10 @@ interface OpenTurn {
     answeredAt: number | null;
     /** D2: every voice-on (VAD speech(true) or Deepgram speech-started) seen on this turn after its dispatch. */
     voiceOnsAfterDispatch: number[];
+    /** Bundle-2 R6: when the turn dispatched or superseded a complete question (seal option); null: not sealed. */
+    sealedAt: number | null;
+    /** Bundle-2 R10: when the "not a question" verdict arrived (a parked turn's `declined.at` too); null: none. */
+    verdictAt: number | null;
 }
 
 /** What the machine remembers of the turn it closed last (D2): only what the late-final absorb rule reads. */
@@ -153,13 +191,21 @@ interface ClosedTurn {
     id: number;
     closedAt: number;
     answeredAt: number | null;
+    /** Bundle-2 QI2: closed by a seal. The absorb keys on this, not on answeredAt: a sealed head waiting in the answer queue is not answered yet. */
+    sealed: boolean;
     /** A voice-on in (dispatch, closedAt], snapshotted AT the close: a voice-on after the close never counts (N1). */
     voiceAfterDispatch: boolean;
 }
 
 export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS, finished: (text: string) => boolean = readsFinished, opts: TurnOptions = {}): InterviewerTurn {
     const revive = opts.revive === true;
+    const sealOn = opts.seal === true;
+    const rescueOn = opts.rescue === true;
     let turn: OpenTurn | null = null;
+    // R10: the turn that last closed on a "not a question" verdict (or whose parked window ran out), whole, so rescue() can reopen it.
+    let lastDeclined: OpenTurn | null = null;
+    // R7: the VAD state a seal-closed turn hands to the fresh turn that replaces it, so a voice that is on stays on (consumed at once).
+    let inherit: { speaking: boolean; lastSpeechAt: number } | null = null;
     // R20: every turn gets its own id, scoped to this machine instance, so a classify
     // verdict that resolves after its turn closed (a candidate interjection, a stale
     // classification racing a fresh turn) can be told apart from the turn that replaced it.
@@ -174,10 +220,43 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             id: t.id,
             closedAt,
             answeredAt: t.dispatched ? t.answeredAt : null,
+            sealed: false,
             voiceAfterDispatch: t.voiceOnsAfterDispatch.some((v) => v <= closedAt),
         };
         turn = null;
     };
+
+    /** A close that is a "not a question" outcome (the tick's close, or a parked turn going stale): keeps the whole turn for rescue(). */
+    const closeDeclined = (t: OpenTurn, closedAt: number): void => {
+        lastDeclined = t;
+        close(t, closedAt);
+    };
+
+    /**
+     * R7: new evidence reached a SEALED turn. The turn closes as of its dispatch (closedAt = sealedAt), so the late-final absorb sees an
+     * interim that began before the dispatch; the voice-on snapshot runs to NOW (G8: a voice that came on after the dispatch means the
+     * final is new speech). The VAD state of any speech after the dispatch is handed to the fresh turn (applyInherit).
+     */
+    const sealClose = (t: OpenTurn, now: number): void => {
+        const dispatchedAt = t.dispatched!.at;
+        lastClosed = {
+            id: t.id,
+            closedAt: t.sealedAt!,
+            answeredAt: t.answeredAt,
+            sealed: true,
+            voiceAfterDispatch: t.voiceOnsAfterDispatch.some((v) => v <= now),
+        };
+        inherit = t.vadSeen && (t.speaking || t.lastSpeechAt > dispatchedAt) ? { speaking: t.speaking, lastSpeechAt: t.lastSpeechAt > dispatchedAt ? t.lastSpeechAt : -Infinity } : null;
+        turn = null;
+    };
+
+    /** Hands a seal-closed turn's VAD state to the turn that replaced it: the VAD sends no new transition while the voice stays on. */
+    const applyInherit = (t: OpenTurn): void => {
+        if (inherit) { t.vadSeen = true; t.speaking = inherit.speaking; t.lastSpeechAt = inherit.lastSpeechAt; }
+        inherit = null;
+    };
+
+    const sealed = (t: OpenTurn | null): t is OpenTurn => sealOn && t !== null && t.sealedAt !== null;
 
     /** Ensures a turn is open, opening a fresh one (no VAD seen yet) if none is. */
     const open = (at: number): OpenTurn => {
@@ -201,6 +280,8 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
                 pendingAfterDispatch: false,
                 answeredAt: null,
                 voiceOnsAfterDispatch: [],
+                sealedAt: null,
+                verdictAt: null,
             };
         }
         return turn;
@@ -228,7 +309,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             if (at - staleSince >= c.continuationMs) close(turn, staleSince + c.continuationMs);
         } else if (turn && turn.declined) {
             const staleSince = declinedStaleSince(turn, at);
-            if (at - staleSince >= c.continuationMs) close(turn, staleSince + c.continuationMs);
+            if (at - staleSince >= c.continuationMs) closeDeclined(turn, staleSince + c.continuationMs);
         }
     };
 
@@ -269,16 +350,20 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
 
         final(text: string, at: number, prov?: FinalProvenance): 'absorbed' | 'joined' {
             reopenIfStale(at);
+            if (sealed(turn)) sealClose(turn, at);   // R7: a complete question never absorbs a later utterance
             // D2: a final whose words were already showing as an interim before an ANSWERED turn closed,
             // with no new voice since that turn's dispatch and no new words merged in after the close,
             // is the tail of that turn's speech, not the start of the next. Absorbed: nothing is pushed,
             // nothing is opened. No provenance (no interim, GoogleSTT) never absorbs.
+            // Bundle-2 QI2: a turn closed by its seal counts as answered here (its answer may still be queued).
             const lc = lastClosed;
             if (lc && prov && prov.onsetAt !== undefined && prov.textSinceAt !== undefined
-                && prov.onsetAt < lc.closedAt && lc.answeredAt !== null && !lc.voiceAfterDispatch && prov.textSinceAt < lc.closedAt) {
+                && prov.onsetAt < lc.closedAt && (lc.answeredAt !== null || lc.sealed) && !lc.voiceAfterDispatch && prov.textSinceAt < lc.closedAt) {
+                inherit = null;
                 return 'absorbed';
             }
             const t = open(at);
+            applyInherit(t);
             t.finals.push({ text: text.trim(), at });
             t.lastFinalAt = at;
             if (!t.vadSeen) t.lastSpeechAt = at; // no VAD on this turn yet: the transcript is the best evidence of when speech ended
@@ -298,7 +383,12 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
 
         liveClaim(text: string, at: number): void {
             reopenIfStale(at);
+            if (sealed(turn)) {
+                if (sameAnchor(text, turn.dispatched!.text)) return;   // R7: the Live ear re-announcing the sealed question opens nothing
+                sealClose(turn, at);
+            }
             const t = open(at);
+            applyInherit(t);
             t.live.push(text.trim());
             if (!t.vadSeen) t.lastSpeechAt = at;
         },
@@ -318,7 +408,14 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
                 return;
             }
             reopenIfStale(at);
+            if (forTurn === undefined && sealed(turn)) {
+                // R7: a fresh positive on a sealed turn. Its own text quoted back opens nothing; anything else is the next question.
+                if (text !== undefined && sameAnchor(text, turn.dispatched!.text)) return;
+                sealClose(turn, at);
+            }
             let t = open(at);
+            applyInherit(t);
+            if (verdict === 'not-a-question') t.verdictAt = at;
             if (revive && verdict === 'not-a-question') {
                 t.declined = { at };
                 return { outcome: 'declined', finals: t.finals.length, turn: t.id };
@@ -360,6 +457,34 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             turn.candidateAt = at;
         },
 
+        rescue(at: number, text: string): DetectedOutcome | void {
+            if (!rescueOn) return;
+            reopenIfStale(at);   // a parked turn whose window ran out becomes lastDeclined here
+            const parked = turn !== null && turn.declined !== null;
+            const src = parked ? turn : lastDeclined;
+            if (!src || src.finals.length === 0) return;
+            const verdictAt = parked ? src.declined!.at : src.verdictAt;
+            if (verdictAt === null || at - verdictAt > RESCUE_WINDOW_MS) return;
+            if (RESCUE_TERMINATED.test(src.finals[src.finals.length - 1].text.trim())) return;   // a statement ends in "." / "!": not a question lost to a missing "?"
+            const joined = src.finals.map((f) => f.text).join(' ');
+            const mine = topicWords(joined);
+            let shared = 0;
+            for (const w of topicWords(text)) if (mine.has(w)) shared++;
+            if (shared < RESCUE_MIN_SHARED) return;
+            if (!parked) {
+                // Rm2: a newer open turn WITH finals blocks the rescue; one without is discarded silently.
+                if (turn && turn.finals.length > 0) return;
+                const speaking = turn?.speaking ?? false;
+                turn = { ...src, declined: null, notAQuestion: false, candidateAt: null, classifyAsked: true, speaking };
+                lastDeclined = null;
+            }
+            const t = turn!;
+            t.declined = null;
+            t.detected = true;   // M4: the revive branch's own `detected` is set by detected() after it returns
+            t.detectedAt = at;
+            return { outcome: 'revived', score: overlap(text, joined), finals: t.finals.length, turn: t.id, shared };
+        },
+
         tick(now: number): TurnDecision {
             if (!turn) return { kind: 'idle' };
             const t = turn;
@@ -369,13 +494,13 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
                 return { kind: 'close', reason: 'candidate' };
             }
             if (t.notAQuestion) {
-                close(t, now);
+                closeDeclined(t, now);
                 return { kind: 'close', reason: 'not-a-question' };
             }
 
             if (t.declined) {
                 if (!t.speaking && now - declinedStaleSince(t, now) >= c.continuationMs) {
-                    close(t, now);
+                    closeDeclined(t, now);
                     return { kind: 'close', reason: 'not-a-question' };
                 }
                 return { kind: 'hold', reason: t.speaking ? 'speaking' : 'undetected' };
@@ -391,7 +516,9 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
                         const replaces = t.dispatched.text;
                         t.dispatched = { at: now, text }; // the dispatch time moves to now
                         t.pendingAfterDispatch = false;
-                        return { kind: 'supersede', text, live: [...t.live], replaces, finals: t.finals.length };
+                        const seals = sealOn && completeQuestion(text);   // R6: the joined text is a complete question: sealed from here
+                        if (seals) t.sealedAt = now;
+                        return { kind: 'supersede', text, live: [...t.live], replaces, finals: t.finals.length, ...(seals ? { sealed: true as const } : {}) };
                     }
                     return { kind: 'hold', reason: holdReason(t, now) };
                 }
@@ -430,7 +557,9 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             const failSafe = fs !== null && now >= fs;
             if (atGate || unfinishedHoldElapsed || failSafe) {
                 t.dispatched = { at: now, text };
-                return { kind: 'dispatch', text, live: [...t.live], finished: isFinished, gateMs: c.gateMs, finals: t.finals.length, fromLive };
+                const seals = sealOn && completeQuestion(text);   // R6: a complete question seals its turn at its dispatch
+                if (seals) t.sealedAt = now;
+                return { kind: 'dispatch', text, live: [...t.live], finished: isFinished, gateMs: c.gateMs, finals: t.finals.length, fromLive, ...(seals ? { sealed: true as const } : {}) };
             }
             return { kind: 'hold', reason: holdReason(t, now) };
         },
@@ -468,6 +597,8 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
         reset(): void {
             turn = null;
             lastClosed = null;
+            lastDeclined = null;
+            inherit = null;
         },
 
         speechEnd() {

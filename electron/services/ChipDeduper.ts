@@ -136,7 +136,7 @@ interface RingEntry extends CacheEntry {
 }
 
 /** Question-frame words longer than 3 letters: contentWords keeps them, but they say nothing about the topic. */
-const FRAME_WORDS = new Set(['would', 'could', 'should', 'what', 'when', 'where', 'which', 'why', 'whose', 'your', 'this', 'that', 'have', 'does', 'about', 'design', 'describe', 'explain', 'walk', 'through', 'tell', 'give', 'between', 'difference', 'like']);
+export const FRAME_WORDS = new Set(['would', 'could', 'should', 'what', 'when', 'where', 'which', 'why', 'whose', 'your', 'this', 'that', 'have', 'does', 'about', 'design', 'describe', 'explain', 'walk', 'through', 'tell', 'give', 'between', 'difference', 'like']);
 
 /** Jaccard over topic words (content words minus FRAME_WORDS); 0 when nothing is shared. */
 function contentJaccard(a: Set<string>, b: Set<string>): number {
