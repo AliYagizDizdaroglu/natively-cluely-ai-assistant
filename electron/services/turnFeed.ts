@@ -9,7 +9,7 @@ import type { AnswerQueue } from './answerQueue';
 type Env = Record<string, string | undefined>;
 
 /** The verbalHedgeEnabled shape: unset, '' or '1' = on; '0' = off; anything else throws (a typo must not fly silently, on or off). */
-function switchOn(name: string, env: Env): boolean {
+export function switchOn(name: string, env: Env): boolean {
     const raw = env[name]?.trim();
     if (!raw || raw === '1') return true;
     if (raw === '0') return false;

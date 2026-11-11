@@ -55,16 +55,17 @@ function statementDeclined() {
 }
 
 describe('NATIVELY_TURN_REVIVE flag', () => {
-    it('unset or 0 is off, 1 is on, anything else refuses with a message naming the flag', () => {
-        expect(turnReviveEnabled({})).toBe(false);
-        expect(turnReviveEnabled({ NATIVELY_TURN_REVIVE: '0' })).toBe(false);
+    it('unset or empty or 1 is on, 0 is off, anything else refuses with a message naming the flag', () => {
+        expect(turnReviveEnabled({})).toBe(true);
+        expect(turnReviveEnabled({ NATIVELY_TURN_REVIVE: '' })).toBe(true);
         expect(turnReviveEnabled({ NATIVELY_TURN_REVIVE: '1' })).toBe(true);
+        expect(turnReviveEnabled({ NATIVELY_TURN_REVIVE: '0' })).toBe(false);
         expect(() => turnReviveEnabled({ NATIVELY_TURN_REVIVE: 'yes' })).toThrow(/NATIVELY_TURN_REVIVE/);
-        expect(() => turnReviveEnabled({ NATIVELY_TURN_REVIVE: '' })).not.toThrow();
     });
     it('the startup line names the value', () => {
-        expect(describeTurnReviveAtStartup({})).toBe('[Main] turn revive: off');
+        expect(describeTurnReviveAtStartup({})).toBe('[Main] turn revive: on');
         expect(describeTurnReviveAtStartup({ NATIVELY_TURN_REVIVE: '1' })).toBe('[Main] turn revive: on');
+        expect(describeTurnReviveAtStartup({ NATIVELY_TURN_REVIVE: '0' })).toBe('[Main] turn revive: off');
         expect(() => describeTurnReviveAtStartup({ NATIVELY_TURN_REVIVE: '2' })).toThrow(/NATIVELY_TURN_REVIVE/);
     });
 });
