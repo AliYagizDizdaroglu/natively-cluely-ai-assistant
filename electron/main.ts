@@ -271,6 +271,12 @@ import { resolveSttProvider } from './services/sttProviderOverride'
 import { createEnergyVad, EnergyVad } from './audio/energyVad'
 import { createInterviewerTurn, turnConstantsFromEnv, turnReviveEnabled, describeTurnReviveAtStartup, InterviewerTurn, TurnDecision } from './services/interviewerTurn'
 import { pickTurnDetection, turnDispatchInput, isLateFinalChip } from './services/turnDispatch'
+import { createAnswerQueue, type AnswerQueue } from './services/answerQueue'
+import {
+  turnSealEnabled, turnRescueEnabled, answerQueueEnabled, answerStallMs,
+  describeTurnSealAtStartup, describeTurnRescueAtStartup, describeAnswerQueueAtStartup, describeAnswerCapAtStartup, describeAnswerStallAtStartup,
+  sealedLine, staleDrop, answerStart, commitAnswer, commitSupersede, type CommitDeps,
+} from './services/turnFeed'
 import { describeVerbalHedgeAtStartup } from './llm/verbalHedge'
 import { describeFollowUpParentAtStartup } from './llm/followUpParent'
 import { describeEarlierQuestionAtStartup } from './llm/earlierQuestion'
@@ -1012,7 +1018,19 @@ export class AppState {
   });
   // The interviewer turn (spec 2026-09-09 §3): decides WHEN a hands-free answer goes
   // out. Detections mark it; the energy VAD and the transcript finals clock it.
-  private readonly turn: InterviewerTurn = createInterviewerTurn(turnConstantsFromEnv(), undefined, { revive: turnReviveEnabled() });
+  private readonly turnRescueOn = turnRescueEnabled();
+  private readonly turn: InterviewerTurn = createInterviewerTurn(turnConstantsFromEnv(), undefined, { revive: turnReviveEnabled(), seal: turnSealEnabled(), rescue: this.turnRescueOn });
+  /** Bundle-2 R22: one hands-free answer streams at a time; null with NATIVELY_ANSWER_QUEUE=0 (today's direct path). */
+  private readonly answerQueue: AnswerQueue | null = answerQueueEnabled()
+    ? createAnswerQueue({
+        now: Date.now,
+        setTimer: (fn, ms) => { const h = setTimeout(fn, ms); h.unref?.(); return h; },
+        clearTimer: (h) => clearTimeout(h as NodeJS.Timeout),
+        log: (line) => console.log(line),
+        stallMs: answerStallMs(),
+        typedHoldMaxMs: 60_000,   // above the slowest answer seen (36.6 s); see answerQueue.ts
+      })
+    : null;
   private turnTimer: NodeJS.Timeout | null = null;
   private turnDetection: DetectionInput | null = null;
   private turnDedupId: number | undefined;
@@ -1079,6 +1097,7 @@ export class AppState {
         const base = this.turnDetectionOr(d);
         const gate = this.lastVoiceOffAt === null ? d.gateMs : Date.now() - this.lastVoiceOffAt;
         console.log(`[Main] turn: gate=${gate} finals=${d.finals} live=${d.live.length} finished=${d.finished}`);
+        { const sealed = sealedLine(d, this.turn.snapshot().id); if (sealed) console.log(sealed); }
         this.liveRouter?.noteInterviewerQuestion();   // the answered question is no longer the topic (an answer commit reopens the follow-up window)
         this.dispatchDetection(turnDispatchInput(base, d, this.turn.snapshot().id));
         return;
@@ -1103,11 +1122,13 @@ export class AppState {
         const gate = this.lastVoiceOffAt === null ? turnConstantsFromEnv().gateMs : Date.now() - this.lastVoiceOffAt;
         console.log(`[Main] turn: gate=${gate} finals=${d.finals} live=${d.live.length} finished=true`);
         console.log(`[Main] dispatch: supersede source=${input.source} anchor=${anchorLog} verdict=${input.verdict} replaces=${JSON.stringify(d.replaces)} question=${JSON.stringify(d.text)}`);
-        this.chipDeduper.extend(this.turnDedupId, d.text);
-        if (input.turnId != null) this.answerOutcome.dispatched(input.turnId, this.turnDedupId);
-        this.broadcast('live-question', { question: d.text, intent: input.intent, source: input.source, replace: true });
-        void this.answerDetection(input, { replace: true })
-          .catch((err: any) => console.error('[Main] supersede-answer failed:', err?.message ?? err));
+        { const sealed = sealedLine(d, this.turn.snapshot().id); if (sealed) console.log(sealed); }
+        this.chipDeduper.extend(this.turnDedupId, d.text);   // dedup state: at supersede time, even when the answer is still queued (turnFeed.commitSupersede)
+        const deps = this.commitDeps();
+        commitSupersede(this.answerQueue, input.turnId, {
+          inPlace: answerStart(deps, input, this.turnDedupId, 'inPlace'),   // the old generation is aborted, the answer on screen replaced
+          fresh: answerStart(deps, input, this.turnDedupId, 'fresh'),       // QB3: a queued turn's merged question is an ordinary commit, never a rewrite of the previous bubble
+        });
         return;
       }
       case 'close':
@@ -1118,6 +1139,28 @@ export class AppState {
         this.turnSeenId = null;
         return;
     }
+  }
+
+  /** The side effects of an answer commit, for turnFeed.answerStart (bundle-2 R23): they run when the answer QUEUE starts the turn. */
+  private commitDeps(): CommitDeps {
+    return {
+      broadcast: (channel, payload) => this.broadcast(channel, payload),
+      turnAnswered: (turnId, at) => this.turn.answered(turnId, at),
+      noteAnswered: () => this.liveRouter?.noteAnswered(),   // opens the ear's short-follow-up window (open until the next interviewer question is dispatched, 180 s cap: GeminiLiveRouter FOLLOWUP_CAP_MS)
+      routerAnswered: (turnId) => this.routerWiring.answered(turnId),   // the arbiter's Q: before the pipeline request, so the engine's events find the turn dispatched
+      outcomeDispatched: (turnId, dedupId) => this.answerOutcome.dispatched(turnId, dedupId),
+      answerDetection: (d, opts) => this.answerDetection(d as DetectionInput, opts),
+      now: Date.now,
+      logError: (message) => console.error(message),
+    };
+  }
+
+  /**
+   * A typed or manual question (ipcHandlers) takes over: it aborts the hands-free answer in flight, and no queued turn may start until
+   * the typed answer ends (bundle-2 QI3), else the next turn would abort it at once. Returns the release; a no-op with the queue off.
+   */
+  public holdAnswerQueueForTyped(): () => void {
+    return this.answerQueue ? this.answerQueue.holdTyped() : () => {};
   }
 
   /**
@@ -1150,6 +1193,8 @@ export class AppState {
   private resetTurn(): void {
     if (this.turnTimer) { clearTimeout(this.turnTimer); this.turnTimer = null; }
     this.turn.reset();
+    // R22: queued answers die with the turn state (meeting end, Live mode off or away from auto all come through here); each un-marks its question.
+    this.answerQueue?.clear('reset');
     this.turnDetection = null;
     this.turnDedupId = undefined;
     this.routerWiring.turnIdentity(this.turnSeenId, null);
@@ -2219,6 +2264,11 @@ export class AppState {
       const dup = this.chipDeduper.answeredDuplicate({ question: d.question, source: d.source, anchor: d.anchor });
       if (dup) {
         console.log(`[Main] dispatch: drop source=${d.source} anchor=${JSON.stringify((d.anchor ?? d.question).slice(0, 80))} verdict=${d.verdict} reason=${dup.reason}${'ageMs' in dup ? ` age=${dup.ageMs}` : ''} question=${JSON.stringify(d.question)}`);
+        // Bundle-2 R11: a whisper positive worded like the question just answered may still be a declined turn's own question (RH19).
+        if (dup.reason === 'stale-mark' && staleDrop(this.turn, d, this.turnRescueOn, now, (line) => console.log(line)).tick) {
+          this.syncTurnIdentity();   // a rescue may reopen an earlier turn
+          this.turnTick();
+        }
         return;
       }
       if (d.source === 'live') this.turn.liveClaim(d.liveText ?? d.question, now);
@@ -2289,13 +2339,14 @@ export class AppState {
     // answer — mark first so a duplicate arriving during generation is dropped
     this.turnDedupId = verdict.id;
     this.chipDeduper.markAnswered(verdict.id);
-    this.broadcast('live-question', { question: d.question, intent: d.intent, source: d.source, replace: false });
-    if (d.turnId != null) this.turn.answered(d.turnId, Date.now());   // D2: the one place an answer is committed to the screen
-    this.liveRouter?.noteAnswered();   // opens the ear's short-follow-up window (open until the next interviewer question is dispatched, 180 s cap: GeminiLiveRouter FOLLOWUP_CAP_MS)
-    this.routerWiring.answered(d.turnId);   // the arbiter's Q: before the pipeline request, so the engine's events find the turn dispatched
-    if (d.turnId != null) this.answerOutcome.dispatched(d.turnId, verdict.id);
-    void this.answerDetection(d)
-      .catch((err: any) => console.error('[Main] auto-answer failed:', err?.message ?? err));
+    // Bundle-2 R22/R23: the commit (live-question broadcast, turn.answered, noteAnswered, routerWiring.answered, answerOutcome.dispatched,
+    // answerDetection) runs when the answer queue starts this turn: at once when idle, else when the answer in front of it ends.
+    // The mark above stays at submit, so a duplicate is still dropped while its turn waits; a dropped entry un-marks (clear()).
+    const dedupId = verdict.id;
+    commitAnswer(this.answerQueue, d.turnId, answerStart(this.commitDeps(), d, dedupId, 'fresh'), () => {
+      this.chipDeduper.unmarkAnswered(dedupId);
+      console.log(`[Main] answer queue: question un-marked answered turn=${d.turnId} (dropped before it started; a re-ask is answered)`);
+    });
   }
 
   /**
@@ -2719,6 +2770,7 @@ export class AppState {
     this.intelligenceManager.on('suggested_answer_token', (token: string, question: string, confidence: number, replace?: boolean, cues?: string[], turnId?: number) => {
       // `cues` rides the first prose token of a stream that opened with a cue block (cue mode).
       this.routerWiring.onToken(token, question, confidence, replace, cues, turnId)
+      if (turnId != null) this.answerQueue?.token(turnId)   // QB1: the stall bound counts from the last token
     })
 
     // Which model actually produced the verbal answer. The renderer used to
@@ -2732,6 +2784,7 @@ export class AppState {
 
     this.intelligenceManager.on('suggested_answer_end', (turnId: number | null, kind: 'completed' | 'aborted' | 'failed', generationId?: number | null) => {
       this.routerWiring.onEnd(turnId, kind)
+      if (turnId != null) this.answerQueue?.ended(turnId, kind)   // R22: the next queued turn starts when the last generation of this one ends
       // S2: a FAILED answer (error, empty, all legs failed, no stream) must not leave its question marked answered.
       const unmarkId = this.answerOutcome.ended(turnId, kind, generationId, turnId != null && !this.routerArbiter.pipelineDecided(turnId));   // keep the mark while Live may still be shown
       if (unmarkId !== undefined) {
@@ -3756,6 +3809,11 @@ async function initializeApp() {
     console.log(`[Main] ${describeFollowUpParentAtStartup()}`)
     console.log(`[Main] ${describeEarlierQuestionAtStartup()}`)
     console.log(describeTurnReviveAtStartup())
+    console.log(describeTurnSealAtStartup())
+    console.log(describeTurnRescueAtStartup())
+    console.log(describeAnswerQueueAtStartup())
+    console.log(describeAnswerCapAtStartup())
+    console.log(describeAnswerStallAtStartup())
     console.log(describeEarSilenceAtStartup())
     console.log(describeArchiveAtStartup(process.env, app.isPackaged, archiveRoot()))
   } catch (e) {

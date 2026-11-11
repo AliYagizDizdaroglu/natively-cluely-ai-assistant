@@ -5,6 +5,7 @@ import {
     sealedLine, staleDrop, answerStart, commitAnswer, commitSupersede, type CommitDeps,
 } from './turnFeed';
 import { createAnswerQueue } from './answerQueue';
+import type { TurnDecision } from './interviewerTurn';
 
 describe('flags (R-1: switches use the verbal-hedge shape, constants the trigger shape)', () => {
     it.each([
@@ -39,7 +40,7 @@ describe('flags (R-1: switches use the verbal-hedge shape, constants the trigger
 
 describe('sealedLine', () => {
     it('names the turn when the decision sealed it, else nothing', () => {
-        const d = { kind: 'dispatch', text: 'What is a pod?', live: [], finished: true, gateMs: 1200, finals: 1, fromLive: false } as const;
+        const d: TurnDecision = { kind: 'dispatch', text: 'What is a pod?', live: [], finished: true, gateMs: 1200, finals: 1, fromLive: false };
         expect(sealedLine({ ...d, sealed: true }, 7)).toBe('[Main] turn: sealed turn=7');
         expect(sealedLine(d, 7)).toBeNull();
         expect(sealedLine({ kind: 'close', reason: 'candidate' }, 7)).toBeNull();
