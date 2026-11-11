@@ -39,14 +39,14 @@ describe('verbalHedgeEnabled', () => {
 
 /**
  * How long the front (3.5-lite) gets before the back (3.1-lite) is started beside it —
- * 5000 ms is the value probed 2026-09-25 (H1-H3), fixed before any counted window.
+ * 5000 ms was the value probed 2026-09-25 (H1-H3); bundle-2 R15 moved the default to 2500 ms (see verbalHedge.ts).
  * NATIVELY_VERBAL_HEDGE_TRIGGER_MS overrides it, in firstTokenTimeoutMs's shape: a positive
  * whole number of milliseconds, or refused.
  */
 describe('verbalHedgeTriggerMs', () => {
-    it('defaults to 5000 ms', () => {
-        expect(DEFAULT_HEDGE_TRIGGER_MS).toBe(5000);
-        expect(verbalHedgeTriggerMs({})).toBe(5000);
+    it('defaults to 2500 ms (bundle-2 H1)', () => {
+        expect(DEFAULT_HEDGE_TRIGGER_MS).toBe(2500);
+        expect(verbalHedgeTriggerMs({})).toBe(2500);
     });
 
     it('NATIVELY_VERBAL_HEDGE_TRIGGER_MS overrides it', () => {
@@ -70,7 +70,7 @@ describe('verbalHedgeTriggerMs', () => {
  */
 describe('describeVerbalHedgeAtStartup', () => {
     it('unset: the on line at the default trigger — the exact text the flight harness reads', () => {
-        expect(describeVerbalHedgeAtStartup({})).toBe('[Main] verbal hedge: on trigger=5000ms');
+        expect(describeVerbalHedgeAtStartup({})).toBe('[Main] verbal hedge: on trigger=2500ms');
     });
 
     it('explicit 0: the off line, and a junk trigger is never read', () => {

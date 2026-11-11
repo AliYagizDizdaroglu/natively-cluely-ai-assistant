@@ -16,8 +16,11 @@
  */
 export const VERBAL_HEDGE_ENV = 'NATIVELY_VERBAL_HEDGE';
 export const VERBAL_HEDGE_TRIGGER_ENV = 'NATIVELY_VERBAL_HEDGE_TRIGGER_MS';
-// The value probed 2026-09-25 (H1-H3), fixed before any counted window.
-export const DEFAULT_HEDGE_TRIGGER_MS = 5000;
+// Bundle-2 R15 (2026-11-11): 5000 -> 2500. Over 232 hedges (runs N, Q1, Q2, R6, S4) the front 3.5-lite HIGH never
+// answered under 2009 ms (p50 3457, 92% over 2500); at 2500 the estimated first token is p90 6.1 s pooled / 7.2 s
+// slow regime (5000: 8.3 / 9.7). Not 0: at 0 the 3.1-lite LOW leg would win most answers (a model-mix change).
+// NATIVELY_VERBAL_HEDGE_TRIGGER_MS is the rollback (the value probed 2026-09-25 was 5000).
+export const DEFAULT_HEDGE_TRIGGER_MS = 2500;
 
 // Unset means ON; only an explicit '0' opts out.
 // With the hedge on, NATIVELY_VERBAL_PRIMARY_MODEL (the two Flash Lites only)
