@@ -31,7 +31,7 @@ describe('main.ts wiring: fault drill', () => {
 
 describe('main.ts wiring: silent-listener failover', () => {
     it('the watch exists only with the router flag, is armed on the ear\'s first connected status, and is fed captions', () => {
-        expect(src).toContain('const silence = this.routerEnabled ? createEarSilenceWatch() : null;');
+        expect(src).toContain('const silence = this.routerEnabled ? createEarSilenceWatch({ tailMs: earSilenceTailMsFromEnv() }) : null;');
         expect(src).toContain("if (s.state === 'connected') silence?.arm();");
         expect(src).toContain('silence?.caption(Date.now());');
     });
