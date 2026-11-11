@@ -331,6 +331,8 @@ export class ChipDeduper {
     const entry = this.cache.find((e) => e.id === id);
     if (entry) { entry.answered = false; entry.answeredSeq = 0; }
     this.ring = this.ring.filter((e) => e.id !== id);
+    // the failed answer is not the predecessor of the next one
+    if (id === this.lastAnsweredId) { const last = this.ring[this.ring.length - 1]; this.lastAnsweredText = last?.text; this.lastAnsweredId = last?.id; }
   }
 
   /**
