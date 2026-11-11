@@ -66,8 +66,23 @@ describe('answer queue wiring in main.ts', () => {
     });
 
     it('the startup block prints every new line', () => {
-        for (const fn of ['describeTurnSealAtStartup', 'describeTurnRescueAtStartup', 'describeAnswerQueueAtStartup', 'describeAnswerCapAtStartup', 'describeAnswerStallAtStartup', 'describeEarSilenceAtStartup']) {
+        for (const fn of ['describeTurnSealAtStartup', 'describeTurnRescueAtStartup', 'describeAnswerQueueAtStartup', 'describeAnswerCapAtStartup', 'describeAnswerStallAtStartup', 'describeAnswerStartStallAtStartup', 'describeEarSilenceAtStartup']) {
             expect(main, fn).toContain(`console.log(${fn}())`);
+        }
+    });
+
+    it('I1 the queue gets the no-first-token bound and the engine abort (any answer path)', () => {
+        expect(main).toContain('startStallMs: answerStartStallMs(),');
+        expect(main).toContain('onNoFirstToken: () => this.intelligenceManager.abortCurrentAnswer(),');
+    });
+
+    it('m4 (review) the other manual modes hold the queue like a typed question and always release it', () => {
+        for (const channel of ['generate-clarify', 'generate-code-hint', 'generate-brainstorm', 'generate-follow-up', 'generate-recap', 'generate-follow-up-questions', 'submit-manual-question']) {
+            const at = ipc.indexOf(`"${channel}"`);
+            expect(at, channel).toBeGreaterThan(-1);
+            const seg = ipc.slice(at, at + 1800);
+            expect(seg, channel).toContain('appState.holdAnswerQueueForTyped()');
+            expect(seg, channel).toContain('releaseQueue();');
         }
     });
 

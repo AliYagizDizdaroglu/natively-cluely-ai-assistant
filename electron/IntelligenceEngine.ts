@@ -104,6 +104,10 @@ export class IntelligenceEngine extends EventEmitter {
         this.generationAbort = null;
         return ++this.currentGenerationId;
     }
+    /** I1: the answer queue gave up on a generation that never emitted a token (any path): abort its requests; it ends `aborted`. */
+    abortCurrentAnswer(): void {
+        this.startGeneration();
+    }
     /** Where a turn's finished answer goes instead of the session (the router arbiter, main.ts). null = today's path. */
     private turnHistorySink: ((turnId: number, text: string, question?: string) => void) | null = null;
 

@@ -2512,6 +2512,7 @@ export function initializeIpcHandlers(appState: AppState): void {
   });
 
   safeHandle("generate-clarify", async () => {
+    const releaseQueue = appState.holdAnswerQueueForTyped();   // review m4: a manual mode aborts the hands-free answer, so it holds the queue like a typed question
     try {
       const intelligenceManager = appState.getIntelligenceManager();
       const clarification = await intelligenceManager.runClarify();
@@ -2524,10 +2525,13 @@ export function initializeIpcHandlers(appState: AppState): void {
       return { clarification };
     } catch (error: any) {
       throw error;
+    } finally {
+      releaseQueue();
     }
   });
 
   safeHandle("generate-code-hint", async (_, imagePaths?: string[], problemStatement?: string) => {
+    const releaseQueue = appState.holdAnswerQueueForTyped();   // review m4: a manual mode aborts the hands-free answer, so it holds the queue like a typed question
     try {
       // If no explicit images were passed from the frontend, fall back to the
       // screenshot queue so the AI can always "see" the user's screen.
@@ -2546,10 +2550,13 @@ export function initializeIpcHandlers(appState: AppState): void {
       return { hint };
     } catch (error: any) {
       throw error;
+    } finally {
+      releaseQueue();
     }
   });
 
   safeHandle("generate-brainstorm", async (_, imagePaths?: string[], problemStatement?: string) => {
+    const releaseQueue = appState.holdAnswerQueueForTyped();   // review m4: a manual mode aborts the hands-free answer, so it holds the queue like a typed question
     try {
       // If no explicit images were passed from the frontend, fall back to the
       // screenshot queue so the AI can always "see" the user's screen.
@@ -2568,6 +2575,8 @@ export function initializeIpcHandlers(appState: AppState): void {
       return { script };
     } catch (error: any) {
       throw error;
+    } finally {
+      releaseQueue();
     }
   });
 
@@ -2594,45 +2603,57 @@ export function initializeIpcHandlers(appState: AppState): void {
 
   // MODE 3: Follow-Up (Refinement)
   safeHandle("generate-follow-up", async (_, intent: string, userRequest?: string) => {
+    const releaseQueue = appState.holdAnswerQueueForTyped();   // review m4: a manual mode aborts the hands-free answer, so it holds the queue like a typed question
     try {
       const intelligenceManager = appState.getIntelligenceManager();
       const refined = await intelligenceManager.runFollowUp(intent, userRequest);
       return { refined, intent };
     } catch (error: any) {
       throw error;
+    } finally {
+      releaseQueue();
     }
   });
 
   // MODE 4: Recap (Summary)
   safeHandle("generate-recap", async () => {
+    const releaseQueue = appState.holdAnswerQueueForTyped();   // review m4: a manual mode aborts the hands-free answer, so it holds the queue like a typed question
     try {
       const intelligenceManager = appState.getIntelligenceManager();
       const summary = await intelligenceManager.runRecap();
       return { summary };
     } catch (error: any) {
       throw error;
+    } finally {
+      releaseQueue();
     }
   });
 
   // MODE 6: Follow-Up Questions
   safeHandle("generate-follow-up-questions", async () => {
+    const releaseQueue = appState.holdAnswerQueueForTyped();   // review m4: a manual mode aborts the hands-free answer, so it holds the queue like a typed question
     try {
       const intelligenceManager = appState.getIntelligenceManager();
       const questions = await intelligenceManager.runFollowUpQuestions();
       return { questions };
     } catch (error: any) {
       throw error;
+    } finally {
+      releaseQueue();
     }
   });
 
   // MODE 5: Manual Answer (Fallback)
   safeHandle("submit-manual-question", async (_, question: string) => {
+    const releaseQueue = appState.holdAnswerQueueForTyped();   // review m4: a manual mode aborts the hands-free answer, so it holds the queue like a typed question
     try {
       const intelligenceManager = appState.getIntelligenceManager();
       const answer = await intelligenceManager.runManualAnswer(question);
       return { answer, question };
     } catch (error: any) {
       throw error;
+    } finally {
+      releaseQueue();
     }
   });
 

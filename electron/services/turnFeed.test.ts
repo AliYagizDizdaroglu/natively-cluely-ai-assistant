@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
-    turnSealEnabled, turnRescueEnabled, answerQueueEnabled, answerCapMs, answerStallMs,
+    turnSealEnabled, turnRescueEnabled, answerQueueEnabled, answerCapMs, answerStallMs, answerStartStallMs,
+    describeAnswerStartStallAtStartup,
     describeTurnSealAtStartup, describeTurnRescueAtStartup, describeAnswerQueueAtStartup, describeAnswerCapAtStartup, describeAnswerStallAtStartup,
     sealedLine, staleDrop, answerStart, commitAnswer, commitSupersede, type CommitDeps,
 } from './turnFeed';
@@ -26,6 +27,7 @@ describe('flags (R-1: switches use the verbal-hedge shape, constants the trigger
     it.each([
         ['NATIVELY_ANSWER_CAP_MS', answerCapMs, describeAnswerCapAtStartup, '[Main] answer cap: ', 30_000],
         ['NATIVELY_ANSWER_STALL_MS', answerStallMs, describeAnswerStallAtStartup, '[Main] answer stall: ', 10_000],
+        ['NATIVELY_ANSWER_START_STALL_MS', answerStartStallMs, describeAnswerStartStallAtStartup, '[Main] answer start stall: ', 35_000],
     ] as const)('%s: unset is %s; "0" is off; a positive whole number is taken; junk throws', (name, parse, describe_, prefix, dflt) => {
         expect(parse({})).toBe(dflt);
         expect(parse({ [name]: '' })).toBe(dflt);
@@ -35,6 +37,14 @@ describe('flags (R-1: switches use the verbal-hedge shape, constants the trigger
         expect(describe_({})).toBe(`${prefix}${dflt}`);
         expect(describe_({ [name]: '0' })).toBe(`${prefix}off`);
         expect(() => describe_({ [name]: 'x' })).toThrow();
+    });
+});
+
+describe('I1 the no-first-token bound follows the cap (cap + 5 s) unless set', () => {
+    it('a changed cap moves the default; a cap of 0 falls back to 35 s; the explicit variable wins', () => {
+        expect(answerStartStallMs({ NATIVELY_ANSWER_CAP_MS: '20000' })).toBe(25_000);
+        expect(answerStartStallMs({ NATIVELY_ANSWER_CAP_MS: '0' })).toBe(35_000);
+        expect(answerStartStallMs({ NATIVELY_ANSWER_CAP_MS: '20000', NATIVELY_ANSWER_START_STALL_MS: '50000' })).toBe(50_000);
     });
 });
 

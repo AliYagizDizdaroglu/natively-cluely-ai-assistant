@@ -49,6 +49,7 @@ import { IntelligenceEngine } from './IntelligenceEngine';
 import { SessionTracker } from './SessionTracker';
 import { LLMHelper } from './LLMHelper';
 import { WhatToAnswerLLM } from './llm/WhatToAnswerLLM';
+import { createAnswerQueue } from './services/answerQueue';
 
 const QUESTION = 'How would you debug a slow query in production?';
 const BASE = { intentOverride: 'verbal' as const, bypassCooldown: true };
@@ -124,6 +125,65 @@ describe('R16b per-generation AbortController', () => {
         expect(ev.tok).toHaveLength(1);
         expect(ev.fin).toHaveLength(0);
         expect(ev.end.map((e) => [e[0], e[1]])).toEqual([[1, 'aborted']]);
+    });
+});
+
+describe('I1 the queue\'s no-first-token bound over a path the engine\'s cap does not cover (a coding / Gemma / Ollama stand-in that never yields)', () => {
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it('NF1 abortCurrentAnswer() fires the stalled generation\'s signal and it ends aborted (no final, no error)', async () => {
+        const seen: AbortSignal[] = [];
+        vi.spyOn(WhatToAnswerLLM.prototype, 'generateStream').mockImplementation(async function* (...args: any[]) {
+            const signal = args[9] as AbortSignal;
+            seen.push(signal);
+            await new Promise<void>((r) => signal.addEventListener('abort', () => r(), { once: true }));
+        });
+        const engine = new IntelligenceEngine({} as any, new SessionTracker());
+        const ev = record(engine);
+        const run = engine.runWhatShouldISay(QUESTION, 1.0, undefined, { ...BASE, turnId: 1 });
+        await vi.waitFor(() => expect(seen).toHaveLength(1));
+        engine.abortCurrentAnswer();
+        await run;
+        expect(seen[0].aborted).toBe(true);
+        expect(ev.fin).toHaveLength(0);
+        expect(ev.end.map((e) => [e[0], e[1]])).toEqual([[1, 'aborted']]);
+    });
+
+    it('NF2 with the queue wired to the engine, turn 1 never yields: at startStallMs it is aborted and turn 2 is answered', async () => {
+        let call = 0;
+        vi.spyOn(WhatToAnswerLLM.prototype, 'generateStream').mockImplementation(async function* (...args: any[]) {
+            const signal = args[9] as AbortSignal;
+            if (++call === 1) { await new Promise<void>((r) => signal.addEventListener('abort', () => r(), { once: true })); return; }
+            yield 'Second answer text here.';
+        });
+        const engine = new IntelligenceEngine({} as any, new SessionTracker());
+        const ev = record(engine);
+        const timers: { at: number; fn: () => void; live: boolean }[] = [];
+        let now = 0;
+        const logs: string[] = [];
+        const q = createAnswerQueue({
+            now: () => now,
+            setTimer: (fn, ms) => { const h = { at: now + ms, fn, live: true }; timers.push(h); return h; },
+            clearTimer: (h) => { (h as { live: boolean }).live = false; },
+            log: (l) => logs.push(l),
+            stallMs: 10_000, startStallMs: 35_000,
+            onNoFirstToken: () => engine.abortCurrentAnswer(),
+        });
+        engine.on('suggested_answer_token', (_t: string, _q: string, _c: number, _r: unknown, _cues: unknown, turnId?: number) => { if (turnId != null) q.token(turnId); });
+        engine.on('suggested_answer_end', (turnId: number | null, kind: 'completed' | 'aborted' | 'failed') => { if (turnId != null) q.ended(turnId, kind); });
+        const runs: Promise<unknown>[] = [];
+        q.submit(1, () => { runs.push(engine.runWhatShouldISay(QUESTION, 1.0, undefined, { ...BASE, turnId: 1 })); });
+        q.submit(2, () => { runs.push(engine.runWhatShouldISay('And how would you fix it?', 1.0, undefined, { ...BASE, turnId: 2 })); });
+        await vi.waitFor(() => expect(call).toBe(1));
+        expect(runs).toHaveLength(1);                       // turn 2 waits behind the hung answer
+        now = 35_000;
+        for (const t of timers.filter((x) => x.live && x.at <= now)) { t.live = false; t.fn(); }
+        await Promise.all(runs);
+        expect(logs).toContain('[Main] answer queue: release reason=no-first-token turn=1 idleMs=35000');
+        expect(ev.end.map((e) => [e[0], e[1]]).sort()).toEqual([[1, 'aborted'], [2, 'completed']]);
+        expect(ev.fin).toHaveLength(1);
+        expect(ev.fin[0][4]).toBe(2);
+        expect(q.snapshot()).toMatchObject({ inFlight: null });
     });
 });
 
