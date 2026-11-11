@@ -249,3 +249,50 @@ describe('B1 seal', () => {
         expect(out).toHaveLength(1);
     });
 });
+
+/**
+ * The four interviewerTurn.test.ts cases the seal flips (they keep passing unchanged under the factory default; these are their copies
+ * with the seal outcome: the next complete question is its own turn, not a supersede of the answered one).
+ */
+describe('S1 copies of the four flipped cases', () => {
+    const MESH = 'When would you reach for a service mesh in an ML serving stack?';
+    const headAt = (m: Machine) => { m.speech(true, T); m.final(MESH, T + 3000); m.detected('whisper', T + 3400); m.speech(false, T + 3200); expect(m.tick(T + 4400).kind).toBe('dispatch'); };
+    const kinds = (m: Machine, from: number, until: number) => drain(m, from, until).map((o) => o.d.kind);
+
+    it('speech resuming 0.6 s after the dispatch with a second complete question: a fresh turn dispatches it, no supersede (was :336-345)', () => {
+        const m = sealed(); headAt(m);
+        m.speech(true, T + 5000); m.final('And when would you not?', T + 7000); m.detected('whisper', T + 7100); m.speech(false, T + 6500);
+        const out = drain(m, T + 7000, T + 11000);
+        expect(out.map((o) => o.d.kind)).toEqual(['dispatch']);
+        expect((out[0].d as any).text).toBe('And when would you not?');
+    });
+
+    it('a VAD stuck on after the dispatch: the fresh turn goes out 8 s after its own last final, not as a supersede (was :347-361)', () => {
+        const m = sealed();
+        m.speech(true, T); m.final('What is a pod?', T + 500); m.detected('whisper', T + 600); m.speech(false, T + 700);
+        expect(m.tick(T + 1900).kind).toBe('dispatch');
+        m.speech(true, T + 2500); m.final('and how does it differ from a deployment?', T + 4000);   // the VAD stays on
+        m.detected('whisper', T + 4200);
+        expect(m.tick(T + 11999).kind).not.toBe('supersede');
+        const out = drain(m, T + 4200, T + 13000);
+        expect(out.map((o) => o.d.kind)).toEqual(['dispatch']);
+        expect((out[0].d as any).text).toBe('and how does it differ from a deployment?');
+    });
+
+    it('a short real continuation whose words land within the grace of its stop: its own turn (was :411-417)', () => {
+        const m = sealed(); headAt(m);
+        m.speech(true, T + 6000); m.speech(false, T + 7500); m.final('And when would you not?', T + 8300);
+        expect(m.tick(T + 9700).kind).not.toBe('supersede');
+        expect(m.snapshot()).toMatchObject({ finals: 1, dispatched: false });
+    });
+
+    it('a continuation final 9 s after the previous final, voice resumed inside the window: a fresh turn, not a joined one (was :428-443)', () => {
+        const m = sealed();
+        m.speech(true, T); m.final('Can you reconcile the metrics on your CV?', T + 500); m.detected('whisper', T + 600); m.speech(false, T + 700);
+        expect(m.tick(T + 1900).kind).toBe('dispatch');
+        m.speech(true, T + 3000); m.speech(false, T + 6000); m.speech(true, T + 6400); m.speech(false, T + 9500);
+        m.final('Your CV reports a nine percent churn rate and sixty percent precision; are those consistent?', T + 10000);
+        expect(m.snapshot()).toMatchObject({ finals: 1, dispatched: false });
+        void kinds;
+    });
+});

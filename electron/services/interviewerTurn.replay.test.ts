@@ -27,16 +27,20 @@ function windowOf(f: Fixture, k: number): [number, number] {
 /** Feeds the run's events through the tracker, models the app's dispatch tail with the real
  * ChipDeduper (R12) driven by the same clock as tick(), and returns every app-visible decision
  * plus how many dispatches the deduper dropped as duplicates. */
-function replay(f: Fixture): { decisions: { at: number; d: TurnDecision }[]; drops: number } {
+function replay(f: Fixture, flagsOn = false): { decisions: { at: number; d: TurnDecision }[]; drops: number } {
     const c = DEFAULT_TURN_CONSTANTS;
-    const turn = createInterviewerTurn(c);
+    // flagsOn (bundle-2): the sealed machine, fed as main feeds it, i.e. a detection that is a re-emission of the answer just given is dropped
+    // by the deduper's answeredDuplicate (F3 stale-mark / S3 late-echo) before it reaches the machine. Off: the factory default, as always.
+    const turn = createInterviewerTurn(c, undefined, flagsOn ? { seal: true, rescue: true } : {});
     const events: Ev[] = [];
     for (const it of f.items) for (const [on, off] of it.voice) { events.push({ at: on, order: 0, type: 'speech', on: true }); events.push({ at: off, order: 0, type: 'speech', on: false }); }
     for (const x of f.finals) events.push({ at: x.at, order: 1, type: 'final', text: x.text });
     // R12: every detector fire is fed at its recorded timestamp, unmodified, regardless of its
     // action — the dispatch tail below (the real ChipDeduper) is what decides whether the app
     // would actually have answered it.
-    for (const x of f.detections) events.push({ at: x.at, order: 2, type: 'detected', source: x.source, text: x.text });
+    // flagsOn: a detection the recorded app DROPPED never reached the machine there (the fixtures predate the F3/S3 filters, so the deduper
+    // below cannot reproduce every drop). Under the seal a Live re-announcement of an earlier question would otherwise open a fresh turn.
+    for (const x of f.detections) if (!(flagsOn && x.action === 'drop')) events.push({ at: x.at, order: 2, type: 'detected', source: x.source, text: x.text });
     events.sort((a, b) => a.at - b.at || a.order - b.order);
     const out: { at: number; d: TurnDecision }[] = [];
     let clock = events[0]?.at ?? 0;
@@ -87,6 +91,7 @@ function replay(f: Fixture): { decisions: { at: number; d: TurnDecision }[]; dro
         else if (e.type === 'final') turn.final(e.text, e.at);
         else {
             // C2/R13: fed regardless of action, in the order main.ts uses — a Live claim first, then the detection.
+            if (flagsOn && dedup.answeredDuplicate({ question: e.text, source: e.source })) { settle(); continue; }
             if (e.source === 'live') turn.liveClaim(e.text, e.at);
             turn.detected(e.source, e.at);
         }
@@ -112,11 +117,11 @@ function score(f: Fixture, out: { at: number; d: TurnDecision }[]) {
     return rows;
 }
 
-for (const name of ['2026-09-09T15-00-55-s50a', '2026-09-08T08-44-56-after9']) {
+for (const [name, flagsOn] of [['2026-09-09T15-00-55-s50a', false], ['2026-09-08T08-44-56-after9', false], ['2026-09-09T15-00-55-s50a', true], ['2026-09-08T08-44-56-after9', true]] as const) {
     const file = path.join(FIXTURES, `${name}-turns.json`);
-    describe(`replay of ${name}`, () => {
+    describe(`replay of ${name}${flagsOn ? ' (bundle-2 flags on: seal + rescue)' : ''}`, () => {
         const f: Fixture = JSON.parse(fs.readFileSync(file, 'utf8'));
-        const { decisions, drops } = replay(f);
+        const { decisions, drops } = replay(f, flagsOn);
         const rows = score(f, decisions);
         // C5: what the deduper did, alongside the scored numbers — answered/doubles/early/long-whole/median/drops/supersedes.
         const onceCount = rows.filter((r) => r.dispatches === 1).length;

@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseRunLog, replayLogEvents, type LogEvents } from './interviewerTurn.logReplay';
+import { replayRun, itemAt, type RosterItem } from './interviewerTurn.bundle2Replay';
 
 // Spec: R2-RECHECK-2026-10-27.md section 5, RP1-RP3. RP1/RP1b replay the two recorded losses from committed
 // fixtures (the item's window of the run's natively_debug.log, extracted by interviewerTurn.logReplay's parser);
@@ -71,6 +72,22 @@ describe.skipIf(runs.length === 0)('RP3: every whole-turn run since 2026-10-12, 
         expect(newDoubles).toEqual([]);            // no item gains a second answer
         expect(reviveTwice).toEqual([]);           // every `revived` is on its own item
         expect(unexplained).toEqual([]);           // an item whose decline is not followed by a positive decides identically in both arms
+    });
+
+    // bundle-2 R10: the rescue (a dropped stale-mark whisper positive reviving a declined turn) fires only on RH19, across every run since 2026-10-12,
+    // with revive on and with revive off.
+    it('bundle-2 rescue: `revived source=whisper-stale` appears only on RH19 items, revive on and revive off', () => {
+        const hits: string[] = [];
+        for (const run of runs) {
+            const ev = parseRunLog(fs.readFileSync(path.join(RUNS, run, 'natively_debug.log'), 'utf8'));
+            const items = (JSON.parse(fs.readFileSync(path.join(RUNS, run, 'interview60.timeline.json'), 'utf8')).items) as RosterItem[];
+            for (const revive of [true, false]) {
+                const r = replayRun(ev, items, { revive, seal: true, rescue: true, vadStandIn: 'logged' });
+                for (const at of r.rescues) hits.push(`${run.slice(0, 10)} revive=${revive}: ${itemAt(items, at) ?? 'gap'}`);
+            }
+        }
+        console.log('RP3 rescue hits: ' + (hits.join(' | ') || 'none'));
+        expect(hits.filter((h) => !/: RH19$/.test(h))).toEqual([]);
     });
 
     it('the flag-on arm does revive the two recorded losses (red by absence on a machine without the flag)', () => {
