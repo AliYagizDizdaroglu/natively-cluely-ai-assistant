@@ -120,6 +120,8 @@ export interface ChipDeduperOptions {
   cacheSize?: number;
   /** Clock for the windows; tests and the golden replay inject the fixture's epoch. */
   now?: () => number;
+  /** The late-echo paraphrase rule for Live claims (default true; NATIVELY_LATE_ECHO_PARAPHRASE=0 turns it off). */
+  paraphraseEcho?: boolean;
 }
 
 /**
@@ -133,7 +135,17 @@ const TAIL_MIN_CONTENT_WORDS = 4;
 interface RingEntry extends CacheEntry {
   /** now() when markAnswered ran; the age of a late echo is counted from here. */
   answeredAt: number;
+  /** The text of the question answered immediately before this one (any age; it may have left the ring). */
+  prevText?: string;
 }
+
+/** Topic words for the paraphrase rule: lower-case, "n't" -> " not", [a-z0-9]+ longer than 3 letters, minus the frame words and "than". */
+const topicWords = (s: string): Set<string> => new Set((s.toLowerCase().replace(/n't\b/g, ' not').match(/[a-z0-9]+/g) ?? ([] as string[])).filter((w) => w.length > 3 && w !== 'than' && !FRAME_WORDS.has(w)));
+/** "PR AUC" must cover whisper's "PRAUC". */
+const squash = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]+/g, '');
+/** Prefix match both ways, so "indexes" ~ "index". */
+const wordsMatch = (a: string, b: string): boolean => a.startsWith(b) || b.startsWith(a);
+const anyMatch = (w: string, set: Set<string>): boolean => [...set].some((x) => wordsMatch(w, x));
 
 /** Question-frame words longer than 3 letters: contentWords keeps them, but they say nothing about the topic. */
 export const FRAME_WORDS = new Set(['would', 'could', 'should', 'what', 'when', 'where', 'which', 'why', 'whose', 'your', 'this', 'that', 'have', 'does', 'about', 'design', 'describe', 'explain', 'walk', 'through', 'tell', 'give', 'between', 'difference', 'like']);
@@ -162,6 +174,10 @@ export class ChipDeduper {
   private readonly threshold: number;
   private readonly cacheSize: number;
   private readonly now: () => number;
+  private readonly paraphraseEchoOn: boolean;
+  /** Text (and id) of the most recently answered entry: the next entry's prevText, since that entry may already have left the ring. */
+  private lastAnsweredText: string | undefined;
+  private lastAnsweredId: number | undefined;
 
   constructor(opts: ChipDeduperOptions = {}) {
     this.windowMs = opts.windowMs ?? 20_000;
@@ -169,6 +185,7 @@ export class ChipDeduper {
     this.threshold = opts.threshold ?? 0.7;
     this.cacheSize = opts.cacheSize ?? 10;
     this.now = opts.now ?? Date.now;
+    this.paraphraseEchoOn = opts.paraphraseEcho ?? true;
   }
 
   /**
@@ -221,7 +238,7 @@ export class ChipDeduper {
    * (S3: a Live claim matching one of the answered ring, with the age since that answer).
    * Only the Live claim is dropped for a late echo; the same text from STT still dispatches.
    */
-  answeredDuplicate(candidate: DedupCandidate): { reason: 'stale-mark' } | { reason: 'late-echo'; ageMs: number } | null {
+  answeredDuplicate(candidate: DedupCandidate): { reason: 'stale-mark' } | { reason: 'late-echo' | 'late-echo-paraphrase'; ageMs: number } | null {
     const text = (candidate.question ?? '').trim();
     if (!text) return null;
     const now = this.now();
@@ -233,7 +250,44 @@ export class ChipDeduper {
     const norm = normalizeForContainment(text);
     if (norm.length >= 3 && answered.some((e) => normalizeForContainment(e.text) === norm)) return { reason: 'stale-mark' };
     const echo = candidate.source === 'live' ? this.lateEcho(text) : undefined;
-    return echo ? { reason: 'late-echo', ageMs: now - echo.answeredAt } : null;
+    if (echo) return { reason: 'late-echo', ageMs: now - echo.answeredAt };
+    const para = candidate.source === 'live' && this.paraphraseEchoOn ? this.paraphraseEcho(text) : undefined;
+    return para ? { reason: 'late-echo-paraphrase', ageMs: now - para.answeredAt } : null;
+  }
+
+  /**
+   * A Live claim that paraphrases one of the last ANSWERED_RING_SIZE answers: the answered question's whole topic, nothing else
+   * outside brackets, and any bracketed context belonging to that question. Provenance: EF06 (smoke 2026-11-11T10, "What is the
+   * downside (of database indexes)?" +46 s after "What's the downside?") and h40c R18 ("When is PR AUC better than ROC AUC?" +28 s
+   * after "When is PRAUC better?"); replay over 2,499 Live claims: exactly those 2 added, 0 of 12 Live-only saves lost.
+   *   Tc = topic(claim without "(...)" / "[...]" spans)   Tf = topic(claim with only the brackets removed)   Ta = topic(answered)
+   *   drop iff Tc is non-empty, Tc subset of Ta, every Ta word is in Tf (or a substring of squash(claim)), and every bracket-only
+   *   word B is in Ta or in the question answered just before it (prefix match) and in no question answered after it.
+   * The B guard keeps "Have you used it [Kafka] in production?" (a generic follow-up re-used for a new parent) answerable; one
+   * shared generic word ("data", "model") is not enough: EVERY bracket word must belong to the old question. Errs toward a double.
+   */
+  private paraphraseEcho(text: string): RingEntry | undefined {
+    const tc = topicWords(text.replace(/\([^)]*\)|\[[^\]]*\]/g, ' '));
+    if (tc.size === 0) return undefined;
+    const tf = topicWords(text.replace(/[()[\]]/g, ' '));
+    const b = [...tf].filter((w) => !tc.has(w));
+    const sq = squash(text);
+    const norm = normalizeForContainment(text);
+    for (let k = 0; k < this.ring.length; k++) {
+      const a = this.ring[k];
+      // An EXACT repeat of an older answer is a deliberate re-ask (ChipDeduper.staleMarkLive.test.ts: "an OLDER answered question still marks"); lateEcho owns the 4+ word case.
+      if (normalizeForContainment(a.text) === norm) continue;
+      const ta = topicWords(a.text);
+      if (![...tc].every((w) => ta.has(w))) continue;
+      if (ta.size === 0 || ![...ta].every((w) => tf.has(w) || sq.includes(w))) continue;
+      if (b.length > 0) {
+        const own = new Set([...ta, ...topicWords(a.prevText ?? '')]);
+        if (!b.every((w) => anyMatch(w, own))) continue;
+        if (this.ring.slice(k + 1).some((l) => { const tl = topicWords(l.text); return b.some((w) => anyMatch(w, tl)); })) continue;
+      }
+      return a;
+    }
+    return undefined;
   }
 
   /**
@@ -252,6 +306,7 @@ export class ChipDeduper {
   reset(): void {
     this.cache = [];
     this.ring = [];
+    this.lastAnsweredText = undefined; this.lastAnsweredId = undefined;
   }
 
   /** Record that the cache entry identified by admit()'s returned id has been answered. */
@@ -261,7 +316,8 @@ export class ChipDeduper {
     if (entry) {
       entry.answered = true; entry.answeredSeq = ++this.answerSeq;
       this.ring = this.ring.filter((e) => e.id !== entry.id);
-      this.ring.push({ ...entry, answeredAt: this.now() });
+      this.ring.push({ ...entry, answeredAt: this.now(), prevText: this.lastAnsweredText });
+      this.lastAnsweredText = entry.text; this.lastAnsweredId = entry.id;
       if (this.ring.length > ANSWERED_RING_SIZE) this.ring.shift();
     }
   }
@@ -288,6 +344,7 @@ export class ChipDeduper {
     if (entry) entry.text = question.trim();
     const ringed = this.ring.find((e) => e.id === id);
     if (ringed) ringed.text = question.trim();
+    if (id === this.lastAnsweredId) this.lastAnsweredText = question.trim();
   }
 
   private findSimilar(text: string, anchor: string | undefined, source: ChipSource, now: number, entries: CacheEntry[] = this.cache): CacheEntry | null {

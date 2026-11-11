@@ -273,7 +273,7 @@ import { createInterviewerTurn, turnConstantsFromEnv, turnReviveEnabled, describ
 import { pickTurnDetection, turnDispatchInput, isLateFinalChip } from './services/turnDispatch'
 import { createAnswerQueue, type AnswerQueue } from './services/answerQueue'
 import {
-  turnSealEnabled, turnRescueEnabled, answerQueueEnabled, answerStallMs, answerStartStallMs,
+  turnSealEnabled, turnRescueEnabled, lateEchoParaphraseEnabled, describeLateEchoParaphraseAtStartup, answerQueueEnabled, answerStallMs, answerStartStallMs,
   describeTurnSealAtStartup, describeTurnRescueAtStartup, describeAnswerQueueAtStartup, describeAnswerCapAtStartup, describeAnswerStallAtStartup, describeAnswerStartStallAtStartup,
   sealedLine, staleDrop, answerStart, commitAnswer, commitSupersede, type CommitDeps,
 } from './services/turnFeed'
@@ -991,7 +991,7 @@ export class AppState {
   private routerArbiter!: RouterArbiter;                          // built in setupIntelligenceEvents (constructor time)
   private routerWiring!: ReturnType<typeof createRouterWiring>;
   /** Shared across whisper→Groq and Live so one question yields one chip. */
-  private readonly chipDeduper = new ChipDeduper();
+  private readonly chipDeduper = new ChipDeduper({ paraphraseEcho: lateEchoParaphraseEnabled() });
   private readonly answerOutcome = new AnswerOutcomeTracker();   // S2: hands a FAILED answer's question back to the deduper
   /**
    * Holds a Live detection whose verdict is 'unverifiable' (no interviewer STT
@@ -3813,6 +3813,7 @@ async function initializeApp() {
     console.log(describeTurnReviveAtStartup())
     console.log(describeTurnSealAtStartup())
     console.log(describeTurnRescueAtStartup())
+    console.log(describeLateEchoParaphraseAtStartup())
     console.log(describeAnswerQueueAtStartup())
     console.log(describeAnswerCapAtStartup())
     console.log(describeAnswerStallAtStartup())

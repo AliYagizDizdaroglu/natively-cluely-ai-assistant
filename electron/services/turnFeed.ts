@@ -9,7 +9,7 @@ import type { AnswerQueue } from './answerQueue';
 type Env = Record<string, string | undefined>;
 
 /** The verbalHedgeEnabled shape: unset, '' or '1' = on; '0' = off; anything else throws (a typo must not fly silently, on or off). */
-function switchOn(name: string, env: Env): boolean {
+export function switchOn(name: string, env: Env): boolean {
     const raw = env[name]?.trim();
     if (!raw || raw === '1') return true;
     if (raw === '0') return false;
@@ -26,6 +26,7 @@ function constantMs(name: string, dflt: number, env: Env): number {
 
 export const TURN_SEAL_ENV = 'NATIVELY_TURN_SEAL';
 export const TURN_RESCUE_ENV = 'NATIVELY_TURN_RESCUE';
+export const LATE_ECHO_PARAPHRASE_ENV = 'NATIVELY_LATE_ECHO_PARAPHRASE';
 export const ANSWER_QUEUE_ENV = 'NATIVELY_ANSWER_QUEUE';
 export const ANSWER_CAP_ENV = 'NATIVELY_ANSWER_CAP_MS';
 export const ANSWER_STALL_ENV = 'NATIVELY_ANSWER_STALL_MS';
@@ -44,6 +45,7 @@ export const DEFAULT_ANSWER_START_STALL_MS = DEFAULT_ANSWER_CAP_MS + 5_000;
 
 export const turnSealEnabled = (env: Env = process.env): boolean => switchOn(TURN_SEAL_ENV, env);
 export const turnRescueEnabled = (env: Env = process.env): boolean => switchOn(TURN_RESCUE_ENV, env);
+export const lateEchoParaphraseEnabled = (env: Env = process.env): boolean => switchOn(LATE_ECHO_PARAPHRASE_ENV, env);
 export const answerQueueEnabled = (env: Env = process.env): boolean => switchOn(ANSWER_QUEUE_ENV, env);
 export const answerCapMs = (env: Env = process.env): number => constantMs(ANSWER_CAP_ENV, DEFAULT_ANSWER_CAP_MS, env);
 export const answerStallMs = (env: Env = process.env): number => constantMs(ANSWER_STALL_ENV, DEFAULT_ANSWER_STALL_MS, env);
@@ -55,6 +57,7 @@ export const answerStartStallMs = (env: Env = process.env): number => {
 // Startup lines (throw, do not log, on a bad value so main can refuse to start).
 export const describeTurnSealAtStartup = (env: Env = process.env): string => `[Main] turn seal: ${turnSealEnabled(env) ? 'on' : 'off'}`;
 export const describeTurnRescueAtStartup = (env: Env = process.env): string => `[Main] turn rescue: ${turnRescueEnabled(env) ? 'on' : 'off'}`;
+export const describeLateEchoParaphraseAtStartup = (env: Env = process.env): string => `[Main] late-echo paraphrase: ${lateEchoParaphraseEnabled(env) ? 'on' : 'off'}`;
 export const describeAnswerQueueAtStartup = (env: Env = process.env): string => `[Main] answer queue: ${answerQueueEnabled(env) ? 'on' : 'off'}`;
 export const describeAnswerCapAtStartup = (env: Env = process.env): string => { const ms = answerCapMs(env); return `[Main] answer cap: ${ms > 0 ? ms : 'off'}`; };
 export const describeAnswerStartStallAtStartup = (env: Env = process.env): string => { const ms = answerStartStallMs(env); return `[Main] answer start stall: ${ms > 0 ? ms : 'off'}`; };
