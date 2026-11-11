@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { ChipDeduper } from './ChipDeduper';
+import { createInterviewerTurn, readsFinished, DEFAULT_TURN_CONSTANTS } from './interviewerTurn';
 
 // late-echo-paraphrase (SPEC-live-echo-double rev 1 + recheck + controller amendment A1-A4)
 describe('late-echo-paraphrase', () => {
@@ -112,5 +113,37 @@ describe('late-echo-paraphrase', () => {
   it('T9 admit() is unchanged by the rule (Suggest mode never calls it)', () => {
     const run = (paraphraseEcho: boolean) => { const { d, at } = build(['What is a database index for?', "What's the downside?"], { paraphraseEcho }); at(40_000); return d.admit({ question: T1_CLAIM, source: 'live' }); };
     expect(run(true)).toEqual(run(false));
+  });
+
+  it('T8 revive: a kept new-topic claim revives a declined turn; a dropped echo never reaches turn.detected', () => {
+    const declined = (stmt: string) => {
+      const turn = createInterviewerTurn(DEFAULT_TURN_CONSTANTS, readsFinished, { revive: true });
+      turn.final(stmt, 0); turn.speech(false, 300);
+      const c = turn.tick(1500); expect(c).toMatchObject({ kind: 'classify', finals: 1 });
+      turn.detected('whisper', 2000, 'not-a-question', (c as any).turn, 1, 0);
+      return turn;
+    };
+    // main.ts:2266-2278: a dup returns before liveClaim/detected
+    const feed = (d: ChipDeduper, turn: ReturnType<typeof declined>, claim: string) => {
+      if (d.answeredDuplicate({ question: claim, source: 'live' })) return 'dropped';
+      turn.liveClaim(claim, 3000);
+      return turn.detected('live', 3000, undefined, undefined, undefined, undefined, claim);
+    };
+    const n1 = build(['What is a database index for?', "What's the downside?", 'When would you use a message queue?']); n1.at(80_000);
+    expect(feed(n1.d, declined('The downside of a message queue is one more hop.'), 'What is the downside (of a message queue)?')).toMatchObject({ outcome: 'revived' });
+    const t1 = build(T1_RING, {}, T1_AT); t1.at(46_000);
+    expect(feed(t1.d, declined('Database indexes have a downside on writes.'), T1_CLAIM)).toBe('dropped');
+    const t1off = build(T1_RING, { paraphraseEcho: false }, T1_AT); t1off.at(46_000);   // calibration: without the rule the same claim revives
+    expect(feed(t1off.d, declined('Database indexes have a downside on writes.'), T1_CLAIM)).toMatchObject({ outcome: 'revived' });
+  });
+
+  it('a failed answer is not the next entry\'s predecessor (unmark resets prevText)', () => {
+    let clock = 1_000_000;
+    const d = new ChipDeduper({ now: () => clock });
+    const ans = (q: string) => { const v = d.admit({ question: q, source: 'whisper' }); d.markAnswered(v.id); return v.id; };
+    ans('What is a database index for?'); clock += 25_000;
+    const failed = ans('What is a message queue?'); d.unmarkAnswered(failed); clock += 25_000;
+    ans("What's the downside?"); clock += 80_000;
+    expect(live(d, 'What is the downside (of a message queue)?')).toBeNull();
   });
 });
