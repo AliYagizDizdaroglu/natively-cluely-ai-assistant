@@ -20,6 +20,7 @@ import { capturePrompt } from "./llm/promptCapture"
 import { geminiThinkingLevelFromEnv, firstTokenTimeoutMs, screenshotFirstTokenTimeoutMs, dropdownThinking, thinkingLevelForModel, type GeminiThinkingLevel } from "./llm/geminiThinking"
 import { verbalPrimaryModel } from "./llm/verbalPrimaryModel"
 import { verbalHedgeEnabled, verbalHedgeTriggerMs } from "./llm/verbalHedge"
+import { abortRace, throwIfTimeout } from "./llm/AnswerTimeoutError"
 import { haikuShadowEnabled, runHaikuShadow, noteHaikuShadowSkipped, shadowKey } from "./llm/haikuShadow"
 import { deepVariableReplacer, getByPath, injectImageIntoMessages } from './utils/curlUtils';
 import curl2Json from "@bany/curl-to-json";
@@ -2744,7 +2745,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
           // The technical verbal route: same stall race as the behavioral route, so a
           // Google-side first-token stall (s50h: 44 s and 60 s) is answered by the other
           // Flash Lite instead of waited out.
-          yield* this.streamGeminiWithStallFallback(userContent, verbalModel, imagePaths, verbalSystem);
+          yield* this.streamGeminiWithStallFallback(userContent, verbalModel, imagePaths, verbalSystem, false, abortSignal);   // bundle-2: the answer's cap / supersede signal
           return;
         }
         const geminiMsg = styleSuffix ? `${finalSystemPrompt}${styleSuffix}\n\n${userContent}` : fullMsg;
@@ -3442,6 +3443,9 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     // 3.5-lite whatever the primary: a redirect away from a failed 3.5-lite asked 3.5-lite again
     // while its log named 3.1-lite (2026-09-30). A selection keeps the hedge's own order.
     primaryFirst = false,
+    // Bundle-2 R16/R16b: the generation's own abort signal. It fires when a newer generation starts, and with an AnswerTimeoutError
+    // when no token arrived within the first-token cap. Bounds the hedge, the stall race and the redirect round alike.
+    answerSignal?: AbortSignal,
   ): AsyncGenerator<string, void, unknown> {
     if (!this.client) {
       throw new Error("Gemini client not initialized — cannot route verbal answer to Flash");
@@ -3461,6 +3465,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       imagePaths,
       systemWithLanguage,
       primaryFirst,
+      answerSignal,
     );
   }
 
@@ -3483,6 +3488,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     imagePaths: string[] | undefined,
     systemInstruction: string,
     primaryFirst = false,
+    answerSignal?: AbortSignal,
   ): AsyncGenerator<string, void, unknown> {
     // The verbal hedge (NATIVELY_VERBAL_HEDGE=1): 3.5-lite HIGH first, 3.1-lite LOW raced in when it
     // is silent, the first token wins — see streamGeminiWithHedge. Only the two Flash Lites hedge;
@@ -3490,7 +3496,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     // NATIVELY_VERBAL_HEDGE=0 restores the stall race below for the two Flash Lites too.
     // primaryFirst (the verbal redirect) puts the primary in front instead of 3.5-lite.
     if (verbalHedgeEnabled() && (primaryModel === GEMINI_FLASH_MODEL || primaryModel === GEMINI_FLASH_FALLBACK_MODEL)) {
-      yield* this.streamGeminiWithHedge(userMessage, imagePaths, systemInstruction, primaryFirst ? primaryModel : GEMINI_FLASH_FALLBACK_MODEL);
+      yield* this.streamGeminiWithHedge(userMessage, imagePaths, systemInstruction, primaryFirst ? primaryModel : GEMINI_FLASH_FALLBACK_MODEL, answerSignal);
       return;
     }
 
@@ -3510,11 +3516,21 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       timeoutHandle = setTimeout(() => resolve('timeout'), timeoutMs);
     });
 
+    const ab = abortRace(answerSignal);
     const firstResult = await Promise.race([
       primaryStream.next().then(r => ({ kind: 'token' as const, result: r })),
       timeoutPromise.then(() => ({ kind: 'timeout' as const })),
+      ab.promise.then(() => ({ kind: 'abort' as const })),
     ]);
     clearTimeout(timeoutHandle);
+    ab.dispose();
+
+    if (firstResult.kind === 'abort') {
+      // The generation's signal fired (the first-token cap, or a newer generation): stop the request at once.
+      stall.abort();
+      throwIfTimeout(answerSignal);
+      return;
+    }
 
     if (firstResult.kind === 'timeout') {
       console.warn(`[LLMHelper] ${primaryModel} stalled after ${timeoutMs}ms — falling back to ${FALLBACK_MODEL}`);
@@ -3526,11 +3542,13 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       // label and a silent downgrade is indistinguishable from a normal answer.
       // Label must contain no "_" — the consumer regex is /__model_source:([^_]+)__/.
       yield `__model_source:${FALLBACK_MODEL} (fallback)__`;
-      yield* this.streamWithGeminiModel(userMessage, FALLBACK_MODEL, imagePaths, systemInstruction);
+      yield* this.streamWithGeminiModel(userMessage, FALLBACK_MODEL, imagePaths, systemInstruction, answerSignal);
       return;
     }
 
-    // Primary responded — emit first token then stream the rest
+    // Primary responded. A newer generation (R16b) stops its request at once, not at the next token.
+    answerSignal?.addEventListener('abort', () => stall.abort(), { once: true });
+    // Emit first token then stream the rest
     if (!firstResult.result.done && firstResult.result.value) {
       // This token is yielded here, outside `yield* primaryStream`, so a consumer that stops
       // on it (a superseding generation's .return(), an exit after the first words) never
@@ -3570,6 +3588,8 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     imagePaths: string[] | undefined,
     systemInstruction: string,
     frontModel: string,
+    // Bundle-2 R16/R16b: the generation's abort signal (see streamVerbalWithGeminiFlash).
+    answerSignal?: AbortSignal,
   ): AsyncGenerator<string, void, unknown> {
     const FRONT = frontModel, BACK = frontModel === GEMINI_FLASH_FALLBACK_MODEL ? GEMINI_FLASH_MODEL : GEMINI_FLASH_FALLBACK_MODEL;
     const triggerMs = verbalHedgeTriggerMs();
@@ -3614,14 +3634,38 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       }
       yield* leg.gen;
     };
+    // R16b: a newer generation stops the winner's request at once (the cap is already disarmed by the first token).
+    const deliverUntilAbort = async function* (leg: Leg, firstToken: string): AsyncGenerator<string, void, unknown> {
+      const stopLeg = () => leg.stop.abort();
+      answerSignal?.addEventListener('abort', stopLeg, { once: true });
+      try {
+        yield* deliver(leg, firstToken);
+      } finally {
+        answerSignal?.removeEventListener('abort', stopLeg);
+      }
+    };
+    // R16/R16b: the generation's signal bounds every wait below. It is raced with each wait and the legs are stopped only AFTER the
+    // race has returned 'abort', so the legs' own abort rejections can never settle the no-winner branch first (that would throw a leg
+    // error and start the redirect round instead of ending the answer).
+    const ab = abortRace(answerSignal);
+    const endOnAbort = (...legs: Array<Leg | null>): void => {
+      for (const l of legs) l?.stop.abort();
+      throwIfTimeout(answerSignal);   // the cap: AnswerTimeoutError. A newer generation superseded this one: its consumer is gone, return quietly
+    };
     const front = start(FRONT);
     let timer!: NodeJS.Timeout;
     const trigger = new Promise<'trigger'>((resolve) => { timer = setTimeout(() => resolve('trigger'), triggerMs); });
-    const frontFirst = await Promise.race([front.first, trigger]);
-    clearTimeout(timer);
+    let frontFirst: 'trigger' | 'abort' | First;
+    try {
+      frontFirst = await Promise.race([front.first, trigger, ab.promise]);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (frontFirst === 'abort') { ab.dispose(); endOnAbort(front, null); return; }
     if (frontFirst !== 'trigger' && frontFirst.kind === 'token') {
+      ab.dispose();
       console.log(`[LLMHelper] verbal hedge: won by ${FRONT} at ${since()}ms; other=not-started`);
-      yield* deliver(front, frontFirst.value);
+      yield* deliverUntilAbort(front, frontFirst.value);
       return;
     }
     const reason = frontFirst === 'trigger' ? 'trigger' : frontFirst.kind === 'error' ? 'front-error' : 'front-empty';
@@ -3629,10 +3673,16 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     console.log(`[LLMHelper] verbal hedge: back started at ${since()}ms reason=${reason}`);
     const back = start(BACK);
     const legs: Leg[] = reason === 'trigger' ? [front, back] : [back];
-    const winner = await new Promise<{ leg: Leg; value: string } | null>((resolve) => {
-      let alive = legs.length;
-      for (const leg of legs) leg.first.then((r) => { if (r.kind === 'token') resolve({ leg, value: r.value }); else if (--alive === 0) resolve(null); });
-    });
+    const winnerOrAbort = await Promise.race([
+      new Promise<{ leg: Leg; value: string } | null>((resolve) => {
+        let alive = legs.length;
+        for (const leg of legs) leg.first.then((r) => { if (r.kind === 'token') resolve({ leg, value: r.value }); else if (--alive === 0) resolve(null); });
+      }),
+      ab.promise,
+    ]);
+    ab.dispose();
+    if (winnerOrAbort === 'abort') { endOnAbort(front, back); return; }
+    const winner = winnerOrAbort;
     if (!winner) {
       const f = front.settled!, b = back.settled!;
       console.warn(`[LLMHelper] verbal hedge: no answer - front ${f.kind}, back ${b.kind}`);
@@ -3648,7 +3698,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     const other = loser.settled?.kind === 'error' ? 'failed' : loser.settled?.kind === 'empty' ? 'empty' : 'aborted';
     if (loser.settled?.kind !== 'error' && loser.settled?.kind !== 'empty') loser.stop.abort();   // its pending next() rejects into `first` (already caught): no unhandled rejection
     console.log(`[LLMHelper] verbal hedge: won by ${winner.leg.model} at ${since()}ms; other=${other}`);
-    yield* deliver(winner.leg, winner.value);
+    yield* deliverUntilAbort(winner.leg, winner.value);
   }
 
   /**
