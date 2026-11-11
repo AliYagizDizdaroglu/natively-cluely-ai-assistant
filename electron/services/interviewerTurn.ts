@@ -24,6 +24,7 @@ export interface TurnConstants {
 
 import { overlap, sameAnchor } from './questionReconcile';
 import { FRAME_WORDS } from './ChipDeduper';
+import { switchOn } from './turnFeed';
 
 export const DEFAULT_TURN_CONSTANTS: TurnConstants = { gateMs: 1200, settleMs: 400, unfinishedHoldMs: 2500, continuationMs: 8000, maxHoldMs: 8000, wordlessGraceMs: 3000 };
 
@@ -43,15 +44,13 @@ export function turnConstantsFromEnv(env: Record<string, string | undefined> = p
 }
 
 /**
- * NATIVELY_TURN_REVIVE: unset/empty/'0' off, '1' on, anything else throws — a typo must not fly
- * silently, on or off (the verbal-hedge flag's shape). Off is today's machine exactly.
+ * NATIVELY_TURN_REVIVE: unset/empty/'1' ON (default since 2026-11-12), '0' off (the rollback), anything else
+ * throws — a typo must not fly silently, on or off (bundle-2's switchOn, the verbal-hedge flag's shape).
+ * Off is the pre-revive machine exactly.
  */
 export const TURN_REVIVE_ENV = 'NATIVELY_TURN_REVIVE';
 export function turnReviveEnabled(env: Record<string, string | undefined> = process.env): boolean {
-    const raw = env[TURN_REVIVE_ENV]?.trim();
-    if (!raw || raw === '0') return false;
-    if (raw === '1') return true;
-    throw new Error(`${TURN_REVIVE_ENV}="${raw}" is not "1" for on, or "0" (or unset) for off; a typo must not fly silently on or off`);
+    return switchOn(TURN_REVIVE_ENV, env);
 }
 
 /** The startup line; throws (does not log) on a bad value so the caller can refuse to start. */
