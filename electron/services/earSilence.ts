@@ -19,6 +19,30 @@
 export const EAR_SILENCE_K = 5;
 export const EAR_SILENCE_GRACE_MS = 10_000;
 export const EAR_SILENCE_LEAD_MS = 2_000;
+/**
+ * bundle-2 R13 (D2): a caption credits an utterance only if it also lies in the utterance's LAST tailMs.
+ * Without it the window [start - lead, end + grace] reaches back from a long utterance's START, so an utterance that
+ * began 12.8 s before the ear was muted was credited with a caption from 14.1 s before the mute (run N, 2026-11-11:
+ * failover judged after 6 utterances, bar <= 5). Tail 10 s and 15 s give identical healthy histograms (0:20, 1:14, 2:2, 3:4
+ * over 42 runs). 0 = today's window. The createEarSilenceWatch factory default is OFF (no tailMs); main passes the env value.
+ */
+export const EAR_SILENCE_TAIL_MS = 10_000;
+export const EAR_SILENCE_TAIL_ENV = 'NATIVELY_EAR_SILENCE_TAIL_MS';
+
+/** Unset/empty: 10000; '0': off; a positive whole number: that; anything else throws (a typo must not fly silently). */
+export function earSilenceTailMsFromEnv(env: Record<string, string | undefined> = process.env): number {
+  const raw = env[EAR_SILENCE_TAIL_ENV]?.trim();
+  if (!raw) return EAR_SILENCE_TAIL_MS;
+  if (!/^\d+$/.test(raw)) throw new Error(`${EAR_SILENCE_TAIL_ENV}="${raw}" is not a whole number of milliseconds (0 for off); unset it for the default`);
+  return Number(raw);
+}
+
+/** The startup line; throws (does not log) on a bad value so the caller can refuse to start. */
+export function describeEarSilenceAtStartup(env: Record<string, string | undefined> = process.env): string {
+  const tail = earSilenceTailMsFromEnv(env);
+  return `[Router] ear silence k=${EAR_SILENCE_K} tail=${tail > 0 ? tail : 'off'}`;
+}
+
 /** A speech-started with no utterance-end is dropped when the next start comes more than this later. */
 const DANGLING_START_MS = 60_000;
 /** Captions older than this can no longer fall in any live window (60 s dangling start + grace + lead). */
@@ -37,9 +61,9 @@ export interface EarSilenceWatch {
 }
 
 export function createEarSilenceWatch(
-  opts: { k?: number; graceMs?: number; leadMs?: number } = {},
+  opts: { k?: number; graceMs?: number; leadMs?: number; tailMs?: number } = {},
 ): EarSilenceWatch {
-  const k = opts.k ?? EAR_SILENCE_K, graceMs = opts.graceMs ?? EAR_SILENCE_GRACE_MS, leadMs = opts.leadMs ?? EAR_SILENCE_LEAD_MS;
+  const k = opts.k ?? EAR_SILENCE_K, graceMs = opts.graceMs ?? EAR_SILENCE_GRACE_MS, leadMs = opts.leadMs ?? EAR_SILENCE_LEAD_MS, tailMs = opts.tailMs ?? 0;
   let armed = false;
   let openStart: number | null = null;
   let pending: Array<{ s: number; u: number }> = [];
@@ -66,7 +90,7 @@ export function createEarSilenceWatch(
       const due = pending.filter((p) => p.u + graceMs <= now).sort((a, b) => a.u - b.u);
       pending = pending.filter((p) => p.u + graceMs > now);
       for (const p of due) {
-        const captioned = captions.some((c) => c >= p.s - leadMs && c <= p.u + graceMs);
+        const captioned = captions.some((c) => c >= (tailMs > 0 ? Math.max(p.s - leadMs, p.u - tailMs) : p.s - leadMs) && c <= p.u + graceMs);
         misses = captioned ? 0 : misses + 1;
         if (misses >= k && !fired) { fired = true; verdict = 'silent'; }
       }

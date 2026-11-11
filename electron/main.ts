@@ -166,7 +166,7 @@ import { RouterArbiter, type Outbound } from "./services/routerArbiter"
 import { createRouterWiring } from "./services/routerWiring"
 import { routerDiag } from "./services/routerDiag"
 import { shouldFailOver, shouldRestartEar, EAR_FAILOVER_MODEL } from "./services/earFailover"
-import { createEarSilenceWatch, EAR_SILENCE_GRACE_MS, type EarSilenceWatch } from "./services/earSilence"
+import { createEarSilenceWatch, EAR_SILENCE_GRACE_MS, earSilenceTailMsFromEnv, describeEarSilenceAtStartup, type EarSilenceWatch } from "./services/earSilence"
 import { parseDrill, muteChunk } from "./services/faultDrill"
 import { ChipDeduper } from "./services/ChipDeduper"
 import { AnswerOutcomeTracker } from "./services/answerOutcome"
@@ -2341,7 +2341,7 @@ export class AppState {
       routerDiag(`[Router] ear failover disabled reason=NATIVELY_LIVE_MODEL model=${router.getModel()}`);
     }
     // Silent-listener watch (bundle-1 SPEC 5): a fresh one per ear instance, counting from this ear's first `connected` status.
-    const silence = this.routerEnabled ? createEarSilenceWatch() : null;
+    const silence = this.routerEnabled ? createEarSilenceWatch({ tailMs: earSilenceTailMsFromEnv() }) : null;
     this.earSilence = silence;
     router.on('status', (s: { state: string; reason?: string }) => {
       console.log(`[Main] Live Mode status: ${s.state}${s.reason ? ` (${s.reason})` : ''}`);
@@ -3756,6 +3756,7 @@ async function initializeApp() {
     console.log(`[Main] ${describeFollowUpParentAtStartup()}`)
     console.log(`[Main] ${describeEarlierQuestionAtStartup()}`)
     console.log(describeTurnReviveAtStartup())
+    console.log(describeEarSilenceAtStartup())
     console.log(describeArchiveAtStartup(process.env, app.isPackaged, archiveRoot()))
   } catch (e) {
     console.error(`[Main] ${(e as Error).message} — refusing to start`)
