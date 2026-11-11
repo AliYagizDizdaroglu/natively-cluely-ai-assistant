@@ -7,6 +7,7 @@ import { lastInterviewerTurn } from "./lastInterviewerTurn";
 import { stripUnknownMarkers } from "./unknownMarkerFilter";
 import { tapFirstToken } from "./streamTaps";
 import { verbalPrimaryModel } from "./verbalPrimaryModel";
+import { AnswerTimeoutError, throwIfTimeout } from "./AnswerTimeoutError";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -69,6 +70,9 @@ export class WhatToAnswerLLM {
         primary: AsyncGenerator<string>,
         pickFallback: () => string,
         makeFallback: (model: string) => AsyncGenerator<string>,
+        // Bundle-2 R16: an abort of the answer is never a model failure. The cap's AnswerTimeoutError is rethrown (the redirect would
+        // only start a second wait); a newer generation superseding this one ends it quietly.
+        answerSignal?: AbortSignal,
     ): AsyncGenerator<string> {
         let started = false;
         try {
@@ -77,6 +81,8 @@ export class WhatToAnswerLLM {
                 yield chunk;
             }
         } catch (err) {
+            if (err instanceof AnswerTimeoutError) throw err;
+            if (answerSignal?.aborted) { throwIfTimeout(answerSignal); return; }
             if (started) throw err;
             const msg = (err as Error)?.message ?? String(err);
             const model = pickFallback();
@@ -208,6 +214,9 @@ export class WhatToAnswerLLM {
         // the coding path ignores it. Its own argument, so cleanedTranscript (the classifier's input
         // and the knowledge lookup's last line) and temporalContext stay byte-identical.
         earlierQuestionBlock?: string,
+        // Bundle-2 R16/R16b: the answer's own abort signal — the first-token cap (reason: AnswerTimeoutError) or a newer generation.
+        // Verbal paths only: it bounds the hedge, the stall race and the redirect round, and is never a reason to redirect.
+        answerSignal?: AbortSignal,
     ): AsyncGenerator<string> {
         // The model the verbal error fallback went to, for the last-resort message below —
         // unset when none ran: a failure after the first words, the coding path, a refused override.
@@ -344,7 +353,8 @@ ANSWER SHAPE: ${intentResult.answerShape}
                         verbalPrompt,
                         undefined,
                         undefined,
-                        knowledgeQuestion
+                        knowledgeQuestion,
+                        answerSignal
                     );
                 } else {
                     // BEHAVIORAL (or forced-fast) → Gemini Flash Lite for speed.
@@ -353,7 +363,10 @@ ANSWER SHAPE: ${intentResult.answerShape}
                         rawStream = this.llmHelper.streamVerbalWithGeminiFlash(
                             fullMessage,
                             verbalPrompt,
-                            undefined
+                            undefined,
+                            undefined,
+                            false,
+                            answerSignal
                         );
                         diagLog(`fast verbal path: routed to Gemini Flash Lite`);
                     } catch (e) {
@@ -447,8 +460,10 @@ ANSWER SHAPE: ${intentResult.answerShape}
                                     undefined,
                                     model,
                                     true,
+                                    answerSignal,
                                 ),
                             ),
+                            answerSignal,
                         ),
                         {
                             ...SPOKEN_WORD_GUARD,
@@ -473,6 +488,16 @@ ANSWER SHAPE: ${intentResult.answerShape}
             // indistinguishable from a genuine request to repeat, so an outage
             // looked like the app politely stalling — on EVERY question, with the
             // real cause only in a console nobody has open mid-interview.
+            if (error instanceof AnswerTimeoutError) {
+                // Bundle-2 R16: no token within the first-token cap. The sentinel makes the engine end the turn `failed`
+                // (main un-marks the question, so a re-ask is answered); no fallback model is named, none was tried.
+                console.warn(`[WhatToAnswerLLM] ${error.message}: ending the answer`);
+                diagLog(`first-token cap: ${error.message}`);
+                yield `${NO_ANSWER_SENTINEL}${error.message} — ask again]`;
+                return;
+            }
+            // A newer generation superseded this one mid-wait: the consumer is gone, there is nothing to say.
+            if (answerSignal?.aborted) return;
             const msg = (error as Error)?.message ?? String(error);
             console.error("[WhatToAnswerLLM] Stream failed:", error);
             diagLog(`generateStream FAILED (fallback exhausted or unavailable): ${msg}`);

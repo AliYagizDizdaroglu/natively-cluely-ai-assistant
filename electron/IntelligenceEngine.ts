@@ -18,6 +18,8 @@ import { withParentExchange } from './llm/followUpParent';
 import { earlierQuestionEnabled, buildEarlierQuestion, interviewerLinesBefore } from './llm/earlierQuestion';
 import { CUE_MAX_LINES, CUE_MAX_WORDS } from './llm/prompts';
 import { trimCues } from './llm/verbalStreamFilter';
+import { AnswerTimeoutError } from './llm/AnswerTimeoutError';
+import { answerCapMs } from './services/turnFeed';
 
 // Mode types
 export type IntelligenceMode = 'idle' | 'assist' | 'what_to_say' | 'follow_up' | 'recap' | 'clarify' | 'manual' | 'follow_up_questions' | 'code_hint' | 'brainstorm';
@@ -90,6 +92,18 @@ export class IntelligenceEngine extends EventEmitter {
     // Concurrency tracking
     private assistCancellationToken: AbortController | null = null;
     private currentGenerationId: number = 0;
+    /**
+     * Bundle-2 R16b: the current generation's own abort controller. Starting any new generation aborts the previous one's at once, which
+     * stops its requests and hedge legs (the token check below only noticed at the old stream's NEXT token). A silent first-token wait
+     * would otherwise run on. Its signal is also what the first-token cap fires (R16).
+     */
+    private generationAbort: AbortController | null = null;
+
+    private startGeneration(): number {
+        this.generationAbort?.abort();
+        this.generationAbort = null;
+        return ++this.currentGenerationId;
+    }
     /** Where a turn's finished answer goes instead of the session (the router arbiter, main.ts). null = today's path. */
     private turnHistorySink: ((turnId: number, text: string, question?: string) => void) | null = null;
 
@@ -280,6 +294,7 @@ export class IntelligenceEngine extends EventEmitter {
         // (The body is wrapped, not re-indented, to keep the diff to the lines that changed.)
         let endKind: 'completed' | 'aborted' | 'failed' = 'failed';
         let endGeneration: number | null = null;
+        let capTimer: ReturnType<typeof setTimeout> | null = null;   // R16: this call's first-token cap, cleared in the finally below
         try {
         const now = Date.now();
 
@@ -454,8 +469,16 @@ export class IntelligenceEngine extends EventEmitter {
 
             console.log(`[IntelligenceEngine] Temporal RAG: ${temporalContext.previousResponses.length} responses, tone: ${temporalContext.toneSignals[0]?.type || 'neutral'}, intent: ${intentResult.intent}${imagePaths?.length ? `, with ${imagePaths.length} image(s)` : ''}`);
 
-            const generationId = ++this.currentGenerationId;
+            const generationId = this.startGeneration();
             endGeneration = generationId;
+            // R16: the first-token cap. Armed here, disarmed by the first emitted suggested_answer_token (a streaming answer is never cut),
+            // cleared in the outer finally. Firing aborts the generation's controller with an AnswerTimeoutError, which the verbal paths
+            // turn into the "no answer in time" failure text. NATIVELY_ANSWER_CAP_MS=0 arms nothing.
+            const answerAbort = new AbortController();
+            this.generationAbort = answerAbort;
+            const capMs = answerCapMs();
+            if (capMs > 0) capTimer = setTimeout(() => { capTimer = null; answerAbort.abort(new AnswerTimeoutError(capMs)); }, capMs);
+            const disarmCap = () => { if (capTimer) { clearTimeout(capTimer); capTimer = null; } };
             let fullAnswer = "";
             // RC-03 fix: hold a reference to the generator so we can call .return()
             // to properly terminate the network request when a new generation starts.
@@ -475,7 +498,7 @@ export class IntelligenceEngine extends EventEmitter {
                 console.log(`[Answer] cues: ${JSON.stringify(t.cues)}`);
                 if (t.cues.length) pendingCues = t.cues;
             };
-            const stream = this.whatToAnswerLLM.generateStream(preparedTranscript, temporalContext, intentResult, imagePaths, options.forceFastModel, undefined, options.liveTexts, onCues, earlierQuestionBlock);
+            const stream = this.whatToAnswerLLM.generateStream(preparedTranscript, temporalContext, intentResult, imagePaths, options.forceFastModel, undefined, options.liveTexts, onCues, earlierQuestionBlock, answerAbort.signal);
             let streamAborted = false;
             // R30 (final review I2): every token used to carry `replaceAnswer` as-is, which
             // left the renderer unable to tell "this streaming message IS the head being
@@ -503,6 +526,7 @@ export class IntelligenceEngine extends EventEmitter {
                     firstReplaceToken = false;
                     const cues = pendingCues ?? undefined;
                     pendingCues = null;
+                    disarmCap();   // a visible token is out: the cap never cuts a streaming answer
                     this.emit('suggested_answer_token', stripped, question || 'inferred', confidence, replace, cues, options.turnId ?? undefined);
                     fullAnswer += stripped;
                     continue;
@@ -511,9 +535,12 @@ export class IntelligenceEngine extends EventEmitter {
                 firstReplaceToken = false;
                 const cues = pendingCues ?? undefined;
                 pendingCues = null;
+                disarmCap();   // a visible token is out: the cap never cuts a streaming answer
                 this.emit('suggested_answer_token', token, question || 'inferred', confidence, replace, cues, options.turnId ?? undefined);
                 fullAnswer += token;
             }
+            // R16b: a newer generation ended the stream with no further token (its signal stopped the request); nothing is left to say.
+            if (!streamAborted && this.currentGenerationId !== generationId) streamAborted = true;
 
             if (streamAborted) {
                 // Aborted mid-stream — don't update session or emit final event
@@ -553,11 +580,18 @@ export class IntelligenceEngine extends EventEmitter {
             return fullAnswer;
 
         } catch (error) {
+            // R16b: a stream whose request was aborted by a newer generation rejects; that is an abort, not an error.
+            if (endGeneration !== null && this.currentGenerationId !== endGeneration) {
+                endKind = 'aborted';
+                this.setMode('idle');
+                return null;
+            }
             this.emit('error', error as Error, 'what_to_say');
             this.setMode('idle');
             return "Could you repeat that? I want to make sure I address your question properly.";
         }
         } finally {
+            if (capTimer) { clearTimeout(capTimer); capTimer = null; }
             if (options.turnId != null) {
                 console.log(`[IntelligenceEngine] answer end turn=${options.turnId} kind=${endKind}`);
                 this.emit('suggested_answer_end', options.turnId, endKind, endGeneration);
@@ -589,7 +623,7 @@ export class IntelligenceEngine extends EventEmitter {
             const context = this.session.getFormattedContext(60);
             const refinementRequest = userRequest || intent;
 
-            const generationId = ++this.currentGenerationId;
+            const generationId = this.startGeneration();
             let fullRefined = "";
             const stream = this.followUpLLM.generateStream(
                 lastMsg,
@@ -665,7 +699,7 @@ export class IntelligenceEngine extends EventEmitter {
                 return null;
             }
 
-            const generationId = ++this.currentGenerationId;
+            const generationId = this.startGeneration();
             let fullSummary = "";
             const stream = this.recapLLM.generateStream(context);
             let streamAborted = false;
@@ -723,7 +757,7 @@ export class IntelligenceEngine extends EventEmitter {
             // If no transcript yet, use a generic prompt — the LLM will ask a scoping question
             const context = rawContext || '[No transcript available yet. The candidate just joined the interview. Generate an opening clarifying question to understand the scope and constraints of the upcoming problem.]';
 
-            const generationId = ++this.currentGenerationId;
+            const generationId = this.startGeneration();
             let fullClarification = "";
             const stream = this.clarifyLLM.generateStream(context);
             let streamAborted = false;
@@ -790,7 +824,7 @@ export class IntelligenceEngine extends EventEmitter {
                 return null;
             }
 
-            const generationId = ++this.currentGenerationId;
+            const generationId = this.startGeneration();
             let fullQuestions = "";
             const stream = this.followUpQuestionsLLM.generateStream(context);
 
@@ -899,7 +933,7 @@ export class IntelligenceEngine extends EventEmitter {
 
             console.log(`[IntelligenceEngine] Code hint — question source: ${questionContext ? (questionSource ?? 'passed') : 'none'}, transcript lines: ${transcriptContext ? transcriptContext.split('\n').length : 0}, images: ${imagePaths?.length ?? 0}`);
 
-            const generationId = ++this.currentGenerationId;
+            const generationId = this.startGeneration();
             let fullHint = "";
             const stream = this.codeHintLLM.generateStream(
                 imagePaths,
@@ -974,7 +1008,7 @@ export class IntelligenceEngine extends EventEmitter {
             if (resolvedProblem) {
                 context = `<problem_statement>\n${resolvedProblem}\n</problem_statement>\n\n${context}`;
             }
-            const generationId = ++this.currentGenerationId;
+            const generationId = this.startGeneration();
             let fullResult = "";
             const stream = this.brainstormLLM.generateStream(context, imagePaths);
             let streamAborted = false;
@@ -1038,7 +1072,7 @@ export class IntelligenceEngine extends EventEmitter {
      */
     reset(): void {
         this.activeMode = 'idle';
-        this.currentGenerationId++; // Increment to break all active LLM streams
+        this.startGeneration(); // Increment to break all active LLM streams (and abort their requests)
         if (this.assistCancellationToken) {
             this.assistCancellationToken.abort();
             this.assistCancellationToken = null;
