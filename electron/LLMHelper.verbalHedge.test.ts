@@ -100,7 +100,7 @@ const asked = () => generateContentStream.mock.calls.map((c) => c[0].model);
 
 /**
  * The verbal hedge, the shipped default since flight h40c (2026-09-29): gemini-3.5-flash-lite
- * starts first; with no first token by the trigger (default 5000 ms), or a pre-token failure,
+ * starts first; with no first token by the trigger (default 2500 ms), or a pre-token failure,
  * gemini-3.1-flash-lite starts beside it and the first token wins — the other request is aborted
  * through its own signal (never AbortSignal.any: it leaks under Electron 33). Most cases below set
  * NATIVELY_VERBAL_HEDGE=1 in beforeEach; the default-on pin unsets it, and the opt-out pin sets
@@ -174,7 +174,7 @@ describe('the verbal hedge races gemini-3.5-flash-lite against gemini-3.1-flash-
         try {
             const helper = new LLMHelper('fake-gemini-key');
             const out = drain(technical(helper));
-            await vi.advanceTimersByTimeAsync(4999);
+            await vi.advanceTimersByTimeAsync(2499);
             expect(generateContentStream).toHaveBeenCalledTimes(1);
             await vi.advanceTimersByTimeAsync(1);
             expect(generateContentStream).toHaveBeenCalledTimes(2);
@@ -184,8 +184,29 @@ describe('the verbal hedge races gemini-3.5-flash-lite against gemini-3.1-flash-
             expect(chunks.join('')).toContain('The back answered.');
             expect(signals[0]?.aborted).toBe(true);
             const lines = log.mock.calls.map((c) => c.join(' '));
-            expect(lines.find((l) => l.includes('back started'))).toMatch(/back started at 5000ms reason=trigger/);
+            expect(lines.find((l) => l.includes('back started'))).toMatch(/back started at 2500ms reason=trigger/);
             expect(lines.find((l) => l.includes('won by'))).toMatch(/won by gemini-3\.1-flash-lite at \d+ms; other=aborted/);
+        } finally {
+            log.mockRestore();
+        }
+    });
+
+    it('H2 (bundle-2): a silent front and a back whose first token comes 1000 ms after it starts: the back wins at ~3500 ms, back started at ~2500 ms', async () => {
+        plan.push('silent', { after: 1000, chunks: ['The back answered.'] });
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+        try {
+            const helper = new LLMHelper('fake-gemini-key');
+            const out = drain(technical(helper));
+            await vi.advanceTimersByTimeAsync(2499);
+            expect(generateContentStream).toHaveBeenCalledTimes(1);
+            await vi.advanceTimersByTimeAsync(1);
+            expect(generateContentStream).toHaveBeenCalledTimes(2);
+            await vi.advanceTimersByTimeAsync(1000);
+            const chunks = await out;
+            expect(chunks[0]).toBe('__model_source:gemini-3.1-flash-lite (hedge)__');
+            const lines = log.mock.calls.map((c) => c.join(' '));
+            expect(lines.find((l) => l.includes('back started'))).toMatch(/back started at 2500ms reason=trigger/);
+            expect(lines.find((l) => l.includes('won by'))).toMatch(/won by gemini-3\.1-flash-lite at 3500ms/);
         } finally {
             log.mockRestore();
         }

@@ -228,7 +228,7 @@ describe('verbalHedgeFromLog (h40c review, fix round 1, Minor 1): the regex M6 e
 
     it('reads off and on-trigger from the real describeVerbalHedgeAtStartup output', () => {
         expect(verbalHedgeFromLog(at(describeVerbalHedgeAtStartup({ NATIVELY_VERBAL_HEDGE: '0' } as any)))).toBe('off');
-        expect(verbalHedgeFromLog(at(describeVerbalHedgeAtStartup({ NATIVELY_VERBAL_HEDGE: '1' } as any)))).toBe('on trigger=5000ms');
+        expect(verbalHedgeFromLog(at(describeVerbalHedgeAtStartup({ NATIVELY_VERBAL_HEDGE: '1' } as any)))).toBe('on trigger=2500ms');
     });
 
     it('is null when the log holds no hedge line at all (every run before da28f25)', () => {
