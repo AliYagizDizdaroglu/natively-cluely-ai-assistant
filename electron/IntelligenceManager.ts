@@ -275,6 +275,10 @@ export class IntelligenceManager extends EventEmitter {
         this.session.addAssistantMessage(text, questionContext);
     }
 
+    abortCurrentAnswer(): void {
+        this.engine.abortCurrentAnswer();
+    }
+
     setTurnHistorySink(sink: ((turnId: number, text: string, question?: string) => void) | null): void {
         this.engine.setTurnHistorySink(sink);
     }

@@ -12,6 +12,9 @@
  * - QB1: once an answer has emitted a token, `stallMs` without another releases the queue (the stalled stream is aborted by the next
  *   generation's own start; its late end is ignored). stallMs is a placeholder: the run logs carry no per-token times, so no inter-token
  *   gap could be derived (the answer-duration p90 is 9.9 s, the slowest answer 36.6 s, SPEC-bundle-2 section 1.5).
+ * - I1 (review): an answer that STARTS and emits no token for `startStallMs` (cap + 5 s) is aborted (`onNoFirstToken`) and releases the queue,
+ *   on EVERY path. The engine's 30 s first-token cap only covers the verbal Gemini paths; coding, Gemma, Ollama and the other providers
+ *   have no bound of their own, and under the queue a hung first token would hold every later question.
  * - QI3: a typed/manual question holds the queue (it aborts the hands-free answer and takes over, R24): no queued turn starts until the
  *   typed answer ends. The hold expires after typedHoldMaxMs (60 s: above the slowest answer seen, 36.6 s) so a hung typed answer cannot
  *   hold the queue forever.
@@ -25,6 +28,10 @@ export interface AnswerQueueDeps {
     log(line: string): void;
     /** QB1: ms without a token, after the first, that releases the queue. 0 = no stall bound. */
     stallMs: number;
+    /** I1: ms from an answer's start without its first token before it is aborted and the queue released. 0/absent = no bound. */
+    startStallMs?: number;
+    /** I1: abort the answer of this turn (main: IntelligenceEngine.abortCurrentAnswer). Runs before the release. */
+    onNoFirstToken?: (turnId: number) => void;
     /** QI3: a typed hold expires after this long. Absent/0 = never. */
     typedHoldMaxMs?: number;
 }
@@ -50,7 +57,7 @@ export interface AnswerQueue {
 }
 
 interface Entry { turnId: number; start: () => void; onDrop?: () => void; queuedAt: number }
-interface InFlight { turnId: number; outstanding: number; stallTimer: unknown | null; lastTokenAt: number | null }
+interface InFlight { turnId: number; outstanding: number; stallTimer: unknown | null; lastTokenAt: number | null; startedAt: number }
 
 export function createAnswerQueue(deps: AnswerQueueDeps): AnswerQueue {
     let inFlight: InFlight | null = null;
@@ -58,14 +65,26 @@ export function createAnswerQueue(deps: AnswerQueueDeps): AnswerQueue {
     let typedHolds = 0;
     const typedTimers = new Map<number, unknown>();
     let nextHoldId = 1;
+    /** m1: ends still owed by generations of a turn that was released (stall / no-first-token) while they were running; consumed first. */
+    const orphanEnds = new Map<number, number>();
 
     const disarmStall = (f: InFlight): void => {
         if (f.stallTimer !== null) { deps.clearTimer(f.stallTimer); f.stallTimer = null; }
     };
 
     const begin = (e: Entry, waited: boolean): void => {
-        const f: InFlight = { turnId: e.turnId, outstanding: 1, stallTimer: null, lastTokenAt: null };
+        const f: InFlight = { turnId: e.turnId, outstanding: 1, stallTimer: null, lastTokenAt: null, startedAt: deps.now() };
         inFlight = f;
+        const startMs = deps.startStallMs ?? 0;
+        if (startMs > 0) {
+            f.stallTimer = deps.setTimer(() => {
+                if (inFlight !== f || f.lastTokenAt !== null) return;
+                f.stallTimer = null;
+                deps.log(`[Main] answer queue: release reason=no-first-token turn=${f.turnId} idleMs=${deps.now() - f.startedAt}`);
+                try { deps.onNoFirstToken?.(f.turnId); } catch (err) { deps.log(`[Main] answer queue: abort failed turn=${f.turnId}: ${(err as Error)?.message ?? String(err)}`); }
+                release(true);
+            }, startMs);
+        }
         if (waited) deps.log(`[Main] answer queue: start turn=${e.turnId} waitedMs=${deps.now() - e.queuedAt}`);
         try {
             e.start();
@@ -81,8 +100,11 @@ export function createAnswerQueue(deps: AnswerQueueDeps): AnswerQueue {
         if (e) begin(e, true);
     };
 
-    const release = (): void => {
-        if (inFlight) disarmStall(inFlight);
+    const release = (orphaned = false): void => {
+        if (inFlight) {
+            disarmStall(inFlight);
+            if (orphaned) orphanEnds.set(inFlight.turnId, (orphanEnds.get(inFlight.turnId) ?? 0) + inFlight.outstanding);
+        }
         inFlight = null;
         next();
     };
@@ -107,24 +129,32 @@ export function createAnswerQueue(deps: AnswerQueueDeps): AnswerQueue {
                 deps.log(`[Main] answer queue: merged turn=${turnId}`);
                 return 'merged';
             }
-            this.submit(turnId, starts.inPlace);
+            // m1: in place only when it starts right now; behind another answer or a typed hold it must not rewrite that bubble
+            const startsNow = !inFlight && typedHolds === 0 && queue.length === 0;
+            this.submit(turnId, startsNow ? starts.inPlace : starts.fresh);
             return 'submitted';
         },
 
         token(turnId) {
             const f = inFlight;
-            if (!f || f.turnId !== turnId || deps.stallMs <= 0) return;
+            if (!f || f.turnId !== turnId) return;
             f.lastTokenAt = deps.now();
-            disarmStall(f);
+            disarmStall(f);   // the first token also ends the no-first-token clock
+            if (deps.stallMs <= 0) return;
             f.stallTimer = deps.setTimer(() => {
                 if (inFlight !== f) return;
                 f.stallTimer = null;
                 deps.log(`[Main] answer queue: release reason=stall turn=${f.turnId} idleMs=${deps.now() - (f.lastTokenAt ?? deps.now())}`);
-                release();
+                release(true);
             }, deps.stallMs);
         },
 
         ended(turnId, _kind) {
+            const owed = orphanEnds.get(turnId) ?? 0;
+            if (owed > 0) {   // m1: a released generation's late end, even when the turn is in flight again
+                if (owed === 1) orphanEnds.delete(turnId); else orphanEnds.set(turnId, owed - 1);
+                return;
+            }
             const f = inFlight;
             if (!f || f.turnId !== turnId) return;   // Q6: not in flight (queued, stall-released, cleared or unknown): nothing changes
             f.outstanding--;
@@ -155,6 +185,7 @@ export function createAnswerQueue(deps: AnswerQueueDeps): AnswerQueue {
             queue = [];
             if (inFlight) disarmStall(inFlight);
             inFlight = null;
+            orphanEnds.clear();
             for (const e of dropped) {
                 deps.log(`[Main] answer queue: dropped turn=${e.turnId} reason=${reason}`);
                 try { e.onDrop?.(); } catch { /* the drop is best-effort bookkeeping */ }

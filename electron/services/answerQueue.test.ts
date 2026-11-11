@@ -2,17 +2,20 @@ import { describe, it, expect } from 'vitest';
 import { createAnswerQueue, type AnswerEnd } from './answerQueue';
 
 /** bundle-2 R22-R24 + Amendment A (QB1 stall, QB2 outstanding count, QB3 fresh queued supersede, QI3 typed hold). Pure: a fake clock and fake timers. */
-function rig(opts: { stallMs?: number; typedHoldMaxMs?: number } = {}) {
+function rig(opts: { stallMs?: number; typedHoldMaxMs?: number; startStallMs?: number } = {}) {
     let t = 0;
     const timers: { at: number; fn: () => void; id: number; live: boolean }[] = [];
     let nextId = 1;
     const logs: string[] = [];
+    const aborted: number[] = [];
     const q = createAnswerQueue({
         now: () => t,
         setTimer: (fn, ms) => { const h = { at: t + ms, fn, id: nextId++, live: true }; timers.push(h); return h; },
         clearTimer: (h) => { (h as { live: boolean }).live = false; },
         log: (l) => logs.push(l),
         stallMs: opts.stallMs ?? 10_000,
+        startStallMs: opts.startStallMs ?? 35_000,
+        onNoFirstToken: (turnId) => { aborted.push(turnId); },
         typedHoldMaxMs: opts.typedHoldMaxMs ?? 60_000,
     });
     /** Advance the fake clock to `to`, firing due timers in order. */
@@ -26,7 +29,7 @@ function rig(opts: { stallMs?: number; typedHoldMaxMs?: number } = {}) {
     };
     const ran: string[] = [];
     const starter = (name: string) => () => { ran.push(name); };
-    return { q, logs, ran, starter, advance, now: () => t, set: (v: number) => { t = v; } };
+    return { q, logs, ran, aborted, starter, advance, now: () => t, set: (v: number) => { t = v; } };
 }
 
 describe('Q1 order: a sealed turn waits for the in-flight answer and never aborts it', () => {
@@ -252,12 +255,94 @@ describe('Q7 stream stall (QB1): after the first token, 10 s without a token rel
         expect(r.ran).toEqual(['t1', 't2']);
     });
 
-    it('no token yet: no stall clock (the engine\'s 30 s first-token cap owns that case)', () => {
+    it('Q7c (review I1) no token ever: at startStallMs - 1 turn 2 waits; at startStallMs the answer is aborted and turn 2 starts', () => {
         const r = rig();
         r.q.submit(1, r.starter('t1'));
         r.q.submit(2, r.starter('t2'));
-        r.advance(120_000);
+        r.advance(34_999);
         expect(r.ran).toEqual(['t1']);
+        expect(r.aborted).toEqual([]);
+        r.advance(35_000);
+        expect(r.ran).toEqual(['t1', 't2']);
+        expect(r.aborted).toEqual([1]);
+        expect(r.logs).toContain('[Main] answer queue: release reason=no-first-token turn=1 idleMs=35000');
+        r.q.ended(1, 'aborted');   // the aborted answer's own end arrives after the release: ignored
+        expect(r.q.snapshot()).toMatchObject({ inFlight: 2 });
+    });
+
+    it('Q7c calibration: a first token at 1 s disarms the no-first-token clock, and steady tokens are never released early', () => {
+        const r = rig();
+        r.q.submit(1, r.starter('t1'));
+        r.q.submit(2, r.starter('t2'));
+        r.advance(1000); r.q.token(1);
+        for (let s = 2; s <= 90; s++) { r.advance(s * 1000); r.q.token(1); }
+        expect(r.ran).toEqual(['t1']);
+        expect(r.aborted).toEqual([]);
+        expect(r.logs.some((l) => l.includes('no-first-token'))).toBe(false);
+    });
+
+    it('Q7c a queued turn\'s clock starts when it STARTS, not when it was queued', () => {
+        const r = rig();
+        r.q.submit(1, r.starter('t1'));
+        r.q.submit(2, r.starter('t2'));
+        r.advance(20_000); r.q.ended(1, 'completed');
+        expect(r.ran).toEqual(['t1', 't2']);
+        r.advance(20_000 + 34_999);
+        expect(r.aborted).toEqual([]);
+        r.advance(20_000 + 35_000);
+        expect(r.aborted).toEqual([2]);
+    });
+
+    it('Q7c startStallMs 0 turns the no-first-token bound off; ended() cancels it', () => {
+        const r = rig({ startStallMs: 0 });
+        r.q.submit(1, r.starter('t1'));
+        r.q.submit(2, r.starter('t2'));
+        r.advance(600_000);
+        expect(r.ran).toEqual(['t1']);
+        const r2 = rig();
+        r2.q.submit(1, r2.starter('t1'));
+        r2.q.ended(1, 'completed');
+        r2.advance(600_000);
+        expect(r2.aborted).toEqual([]);
+    });
+
+    it('Q7c stallMs 0 (post-token bound off) does not turn the no-first-token bound off', () => {
+        const r = rig({ stallMs: 0 });
+        r.q.submit(1, r.starter('t1'));
+        r.q.submit(2, r.starter('t2'));
+        r.advance(35_000);
+        expect(r.ran).toEqual(['t1', 't2']);
+    });
+
+    it('m1 a supersede of a stall-released turn: the old generation\'s late end does not release the merged answer', () => {
+        const r = rig();
+        r.q.submit(1, r.starter('t1'));
+        r.q.token(1);
+        r.advance(10_000);                                   // stall release; generation 1 keeps running
+        expect(r.q.snapshot()).toMatchObject({ inFlight: null });
+        expect(r.q.supersede(1, { inPlace: r.starter('t1b'), fresh: r.starter('t1f') })).toBe('submitted');
+        expect(r.ran).toEqual(['t1', 't1b']);                // idle queue: in place
+        r.q.submit(2, r.starter('t2'));
+        r.q.ended(1, 'aborted');                             // the OLD generation's end, caused by the replacement's start
+        expect(r.ran).toEqual(['t1', 't1b']);                // turn 1's merged answer is still streaming
+        r.q.ended(1, 'completed');                           // the replacement's own end
+        expect(r.ran).toEqual(['t1', 't1b', 't2']);
+    });
+
+    it('m1 a supersede that cannot start at once (a typed hold) becomes a fresh commit, not an in-place rewrite', () => {
+        const r = rig();
+        const release = r.q.holdTyped();
+        expect(r.q.supersede(5, { inPlace: r.starter('in'), fresh: r.starter('fresh') })).toBe('submitted');
+        release();
+        expect(r.ran).toEqual(['fresh']);
+    });
+
+    it('m1 a supersede behind another in-flight turn becomes a fresh commit too', () => {
+        const r = rig();
+        r.q.submit(1, r.starter('t1'));
+        expect(r.q.supersede(9, { inPlace: r.starter('in'), fresh: r.starter('fresh') })).toBe('submitted');
+        r.q.ended(1, 'completed');
+        expect(r.ran).toEqual(['t1', 'fresh']);
     });
 
     it('Q7b a stream with steady tokens for 60 s is never overtaken', () => {

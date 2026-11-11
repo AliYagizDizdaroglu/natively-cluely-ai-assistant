@@ -3547,25 +3547,30 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     }
 
     // Primary responded. A newer generation (R16b) stops its request at once, not at the next token.
-    answerSignal?.addEventListener('abort', () => stall.abort(), { once: true });
-    // Emit first token then stream the rest
-    if (!firstResult.result.done && firstResult.result.value) {
-      // This token is yielded here, outside `yield* primaryStream`, so a consumer that stops
-      // on it (a superseding generation's .return(), an exit after the first words) never
-      // reaches primaryStream's own finally, the one that aborts the request. Close
-      // primaryStream on that exit. Not awaited: the consumer never waits on the primary's
-      // teardown, and since primaryStream is parked at its first yield, the close reaches
-      // the abort at once.
-      let delivered = false;
-      try {
-        yield firstResult.result.value;
-        delivered = true;
-      } finally {
-        if (!delivered) primaryStream.return(undefined);
+    const stopOnAbort = () => stall.abort();
+    answerSignal?.addEventListener('abort', stopOnAbort, { once: true });
+    try {
+      // Emit first token then stream the rest
+      if (!firstResult.result.done && firstResult.result.value) {
+        // This token is yielded here, outside `yield* primaryStream`, so a consumer that stops
+        // on it (a superseding generation's .return(), an exit after the first words) never
+        // reaches primaryStream's own finally, the one that aborts the request. Close
+        // primaryStream on that exit. Not awaited: the consumer never waits on the primary's
+        // teardown, and since primaryStream is parked at its first yield, the close reaches
+        // the abort at once.
+        let delivered = false;
+        try {
+          yield firstResult.result.value;
+          delivered = true;
+        } finally {
+          if (!delivered) primaryStream.return(undefined);
+        }
       }
-    }
-    if (!firstResult.result.done) {
-      yield* primaryStream;
+      if (!firstResult.result.done) {
+        yield* primaryStream;
+      }
+    } finally {
+      answerSignal?.removeEventListener('abort', stopOnAbort);   // review m7: the listener must not outlive the answer
     }
   }
 

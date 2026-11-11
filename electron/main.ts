@@ -273,8 +273,8 @@ import { createInterviewerTurn, turnConstantsFromEnv, turnReviveEnabled, describ
 import { pickTurnDetection, turnDispatchInput, isLateFinalChip } from './services/turnDispatch'
 import { createAnswerQueue, type AnswerQueue } from './services/answerQueue'
 import {
-  turnSealEnabled, turnRescueEnabled, answerQueueEnabled, answerStallMs,
-  describeTurnSealAtStartup, describeTurnRescueAtStartup, describeAnswerQueueAtStartup, describeAnswerCapAtStartup, describeAnswerStallAtStartup,
+  turnSealEnabled, turnRescueEnabled, answerQueueEnabled, answerStallMs, answerStartStallMs,
+  describeTurnSealAtStartup, describeTurnRescueAtStartup, describeAnswerQueueAtStartup, describeAnswerCapAtStartup, describeAnswerStallAtStartup, describeAnswerStartStallAtStartup,
   sealedLine, staleDrop, answerStart, commitAnswer, commitSupersede, type CommitDeps,
 } from './services/turnFeed'
 import { describeVerbalHedgeAtStartup } from './llm/verbalHedge'
@@ -1028,6 +1028,8 @@ export class AppState {
         clearTimer: (h) => clearTimeout(h as NodeJS.Timeout),
         log: (line) => console.log(line),
         stallMs: answerStallMs(),
+        startStallMs: answerStartStallMs(),   // I1: no first token on ANY path (coding, Gemma, Ollama...) aborts the answer and frees the queue
+        onNoFirstToken: () => this.intelligenceManager.abortCurrentAnswer(),
         typedHoldMaxMs: 60_000,   // above the slowest answer seen (36.6 s); see answerQueue.ts
       })
     : null;
@@ -3814,6 +3816,7 @@ async function initializeApp() {
     console.log(describeAnswerQueueAtStartup())
     console.log(describeAnswerCapAtStartup())
     console.log(describeAnswerStallAtStartup())
+    console.log(describeAnswerStartStallAtStartup())
     console.log(describeEarSilenceAtStartup())
     console.log(describeArchiveAtStartup(process.env, app.isPackaged, archiveRoot()))
   } catch (e) {

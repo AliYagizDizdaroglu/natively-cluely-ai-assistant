@@ -484,6 +484,20 @@ describe('the verbal hedge races gemini-3.5-flash-lite against gemini-3.1-flash-
         expect(chunks[0]).toBe('__model_source:gemini-3.5-flash-lite (hedge)__');
     });
 
+    it('m7 (review) the stall race removes its abort listener from the generation signal once the answer is drained', async () => {
+        process.env[VERBAL_HEDGE_ENV] = '0';
+        plan.push(['Answered directly.']);
+        const ctl = new AbortController();
+        const add = vi.spyOn(ctl.signal, 'addEventListener');
+        const remove = vi.spyOn(ctl.signal, 'removeEventListener');
+        const helper = new LLMHelper('fake-gemini-key');
+        const chunks = await drain(helper.streamVerbalWithGeminiFlash('tell me about a conflict', VERBAL_WHAT_TO_ANSWER_PROMPT, undefined, 'gemini-3.5-flash', false, ctl.signal));
+        expect(chunks.join('')).toContain('Answered directly.');
+        const abortAdds = add.mock.calls.filter((c) => c[0] === 'abort');
+        expect(abortAdds.length).toBeGreaterThan(0);
+        for (const a of abortAdds) expect(remove.mock.calls.some((c) => c[0] === 'abort' && c[1] === a[1])).toBe(true);
+    });
+
     it('a non-lite primary is not hedged: it keeps the ordinary stall race', async () => {
         plan.push(['Answered directly.']);
         const log = vi.spyOn(console, 'log').mockImplementation(() => {});

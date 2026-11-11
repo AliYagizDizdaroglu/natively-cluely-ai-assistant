@@ -93,30 +93,34 @@ describe.skipIf(!present)('B9 REPLAY gate: the recorded runs N, Q1, Q2, R6, BEFO
         });
     });
 
-    describe('PASS rules, AFTER, on the calibrated clean runs Q1 / Q2 / R6', () => {
-        // The faithful stand-in for a quiet machine is the logged one (S-QUIET: Q1 0, Q2 1, R6 1 machine-sound events). flap and stuck are
-        // printed in the table and evaluated in the verdict block below; they model machine sound the clean runs did not have.
-        describe.each(['Q1', 'Q2', 'R6'])('%s (logged)', (name) => {
-            const before = () => arm(name, 'logged', 'BEFORE').stats;
+    describe('PASS rules, AFTER, on the calibrated clean runs Q1 / Q2 / R6, under EVERY stand-in (spec 6.1: "every stand-in"; review I2)', () => {
+        // Accepted residual (controller ruling 2026-11-11 on the review's section B): under a STUCK VAD (a voice the new turn cannot see,
+        // spec 8.1 / bundle-3) Q2's RH16 head is a complete question and seals, so one 3.3 s question is answered in two parts. Today the head
+        // is superseded invisibly (1.2 s, before any token), so on this cell today's behaviour is better. Everything else must hold, so any
+        // OTHER new double, loss or split under any stand-in fails here. Recorded in the pass record and SPEC section 7.
+        const ALLOWED_NEW_DOUBLES: Record<string, string[]> = { 'Q2|stuck': ['RH16'] };
+        describe.each(['Q1', 'Q2', 'R6'])('%s', (name) => describe.each(STANDINS)('%s', (stand) => {
+            const before = () => arm(name, stand, 'BEFORE').stats;
             it.each(['AFTER-revive-on', 'AFTER-revive-off'] as const)('%s', (which) => {
-                const a = arm(name, 'logged', which);
+                const a = arm(name, stand, which);
+                const allowed = ALLOWED_NEW_DOUBLES[`${name}|${stand}`] ?? [];
                 expect(a.stats.completeMerges).toBe(0);
                 expect(a.stats.noAnswer.filter((id) => !before().noAnswer.includes(id))).toEqual([]);   // no item undelivered that BEFORE delivered
-                expect(a.stats.doubles.filter((id) => !before().doubles.includes(id))).toEqual([]);      // no new item with > 1 delivered answer
-                expect(a.stats.doubles.length).toBeLessThanOrEqual(before().doubles.length);
+                expect(a.stats.doubles.filter((id) => !before().doubles.includes(id))).toEqual(allowed);  // no new item with > 1 delivered answer, but the allowlisted
+                expect(a.stats.doubles.length).toBeLessThanOrEqual(before().doubles.length + allowed.length);
                 if (name === 'Q1') {
-                    expect(a.deliveredTexts.get('RH19')).toHaveLength(1);                                  // RH19 delivered once, from its own finals
+                    expect(a.deliveredTexts.get('RH19')).toHaveLength(1);                                  // RH19 delivered once, from its own finals (every stand-in)
                     expect(scriptCoverage('Real time, serverless or batch transform for a model called 2,000 times a day with a two second slot', a.deliveredTexts.get('RH19')![0])).toBeGreaterThanOrEqual(0.8);
                     expect(a.res.rescued + a.res.outcomes.filter((o) => o.o.outcome === 'revived').length).toBeGreaterThan(0);
                 }
                 for (const id of MULTI_PART) {
                     const texts = a.deliveredTexts.get(id) ?? [];
-                    expect(texts, `${name} ${id}`).toHaveLength(1);                                       // exactly one delivered answer ...
+                    expect(texts, `${name} ${stand} ${id}`).toHaveLength(1);                              // exactly one delivered answer ...
                     const script = loaded[name].items.find((i) => i.id === id)?.q ?? '';
-                    expect(scriptCoverage(script, texts[0]), `${name} ${id} coverage`).toBeGreaterThanOrEqual(0.8);   // ... covering >= 0.8 of its script words
+                    expect(scriptCoverage(script, texts[0]), `${name} ${stand} ${id} coverage`).toBeGreaterThanOrEqual(0.8);   // ... covering >= 0.8 of its script words
                 }
             });
-        });
+        }));
     });
 
     describe('the verdict under EVERY stand-in (a verdict holds only under all three)', () => {
@@ -154,6 +158,12 @@ describe.skipIf(!present)('B9 REPLAY gate: the recorded runs N, Q1, Q2, R6, BEFO
             lines.push(`B9 verdict summary: ${failures} of 18 clean-run cells fail a rule`);
             console.log(lines.join('\n'));
             expect(lines.length).toBeGreaterThan(18);
+            // review I2: exactly the accepted residual may fail, in both revive arms, and nothing else
+            const failed = lines.filter((l) => l.startsWith('B9 verdict Q') && l.includes('FAIL:')).map((l) => l.replace(/\s+/g, ' '));
+            expect(failed).toEqual([
+                'B9 verdict Q2 stuck AFTER-revive-on FAIL: new doubles [RH16]',
+                'B9 verdict Q2 stuck AFTER-revive-off FAIL: new doubles [RH16]',
+            ]);
         });
     });
 

@@ -29,6 +29,7 @@ export const TURN_RESCUE_ENV = 'NATIVELY_TURN_RESCUE';
 export const ANSWER_QUEUE_ENV = 'NATIVELY_ANSWER_QUEUE';
 export const ANSWER_CAP_ENV = 'NATIVELY_ANSWER_CAP_MS';
 export const ANSWER_STALL_ENV = 'NATIVELY_ANSWER_STALL_MS';
+export const ANSWER_START_STALL_ENV = 'NATIVELY_ANSWER_START_STALL_MS';
 
 /** First-token cap per answer (R16): 1 of 238 won-by lines took over 30 s (Q1, 31.3 s); the failure text appears only when NO token arrived. */
 export const DEFAULT_ANSWER_CAP_MS = 30_000;
@@ -38,17 +39,25 @@ export const DEFAULT_ANSWER_CAP_MS = 30_000;
  */
 export const DEFAULT_ANSWER_STALL_MS = 10_000;
 
+/** I1 (review): no-first-token bound per answer, any path: the cap plus 5 s, so the capped Gemini paths always fail on their own first. */
+export const DEFAULT_ANSWER_START_STALL_MS = DEFAULT_ANSWER_CAP_MS + 5_000;
+
 export const turnSealEnabled = (env: Env = process.env): boolean => switchOn(TURN_SEAL_ENV, env);
 export const turnRescueEnabled = (env: Env = process.env): boolean => switchOn(TURN_RESCUE_ENV, env);
 export const answerQueueEnabled = (env: Env = process.env): boolean => switchOn(ANSWER_QUEUE_ENV, env);
 export const answerCapMs = (env: Env = process.env): number => constantMs(ANSWER_CAP_ENV, DEFAULT_ANSWER_CAP_MS, env);
 export const answerStallMs = (env: Env = process.env): number => constantMs(ANSWER_STALL_ENV, DEFAULT_ANSWER_STALL_MS, env);
+export const answerStartStallMs = (env: Env = process.env): number => {
+    const cap = answerCapMs(env);
+    return constantMs(ANSWER_START_STALL_ENV, cap > 0 ? cap + 5_000 : DEFAULT_ANSWER_START_STALL_MS, env);
+};
 
 // Startup lines (throw, do not log, on a bad value so main can refuse to start).
 export const describeTurnSealAtStartup = (env: Env = process.env): string => `[Main] turn seal: ${turnSealEnabled(env) ? 'on' : 'off'}`;
 export const describeTurnRescueAtStartup = (env: Env = process.env): string => `[Main] turn rescue: ${turnRescueEnabled(env) ? 'on' : 'off'}`;
 export const describeAnswerQueueAtStartup = (env: Env = process.env): string => `[Main] answer queue: ${answerQueueEnabled(env) ? 'on' : 'off'}`;
 export const describeAnswerCapAtStartup = (env: Env = process.env): string => { const ms = answerCapMs(env); return `[Main] answer cap: ${ms > 0 ? ms : 'off'}`; };
+export const describeAnswerStartStallAtStartup = (env: Env = process.env): string => { const ms = answerStartStallMs(env); return `[Main] answer start stall: ${ms > 0 ? ms : 'off'}`; };
 export const describeAnswerStallAtStartup = (env: Env = process.env): string => { const ms = answerStallMs(env); return `[Main] answer stall: ${ms > 0 ? ms : 'off'}`; };
 
 /** R6: the log line for a dispatch/supersede that sealed its turn; null otherwise. */
