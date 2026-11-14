@@ -36,7 +36,7 @@ export interface LogEvents {
     recorded?: RecordedDispatch[];
 }
 
-export interface RawDetection { at: number; kind: 'mark' | 'drop'; source: 'live' | 'whisper'; text: string; anchor?: string; reason?: 'fragment' | 'smalltalk' | 'late-final' | 'stale-mark' | 'late-echo' }
+export interface RawDetection { at: number; kind: 'mark' | 'drop'; source: 'live' | 'whisper'; text: string; anchor?: string; reason?: 'fragment' | 'smalltalk' | 'late-final' | 'stale-mark' | 'late-echo' | 'late-echo-paraphrase' }
 export interface RecordedDispatch {
     at: number; kind: 'dispatch' | 'supersede'; finals: number; text: string; replaces?: string; turnId: number | null;
     /** the first visible token: the hedge's `won by` line, or the Live answer shown (q_at + live_first_ms), whichever came first; null when neither was logged */
@@ -49,7 +49,7 @@ const QUOTED = '("(?:[^"\\\\]|\\\\.)*")';
 const jsonStr = (s: string): string | null => { try { return JSON.parse(s); } catch { return null; } };
 const MARK_RE = new RegExp(`\\[Main\\] dispatch: mark source=(live|whisper) anchor=${QUOTED} verdict=(\\S+) question=${QUOTED}\\s*$`);
 const DROP_RE = new RegExp(`\\[Main\\] dispatch: drop source=(live|whisper) anchor=${QUOTED} verdict=(\\S+)(?: reason=(\\S+))?(?: age=\\d+)? question=${QUOTED}\\s*$`);
-const DROP_REASONS = new Set(['fragment', 'smalltalk', 'late-final', 'stale-mark', 'late-echo']);
+const DROP_REASONS = new Set(['fragment', 'smalltalk', 'late-final', 'stale-mark', 'late-echo', 'late-echo-paraphrase']);
 
 export function parseRunLog(log: string): LogEvents {
     const lines = log.split(/\r?\n/);

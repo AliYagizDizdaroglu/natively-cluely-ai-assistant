@@ -27,6 +27,8 @@ export interface ReplayOpts {
     revive: boolean; seal: boolean; rescue: boolean; vadStandIn: VadStandIn;
     /** An explicit voice track (the stretched-pause synthetic): replaces the stand-in. */
     voice?: VoiceSample[];
+    /** The late-echo paraphrase rule (default on, as the app). */
+    paraphraseEcho?: boolean;
 }
 
 /** A final is mapped to the roster item whose play window [playedAt, playedAt + clip + TAIL] holds it (the b2-glue2 rule). */
@@ -162,7 +164,7 @@ export function replayRun(ev: LogEvents, items: RosterItem[], opts: ReplayOpts):
     const rescues: number[] = [];
     const usedClassify = new Set<number>();
     let clock = statics[0]?.at ?? 0;
-    const dedup = new ChipDeduper({ now: () => clock });
+    const dedup = new ChipDeduper({ now: () => clock, paraphraseEcho: opts.paraphraseEcho });
     const pending: { at: number; verdict: 'question' | 'not-a-question'; turn: number; finals: number; live: number }[] = [];
     const push = (m: Map<number, number[]>, at: number) => { const id = turn.snapshot().id; if (id !== null) m.set(id, [...(m.get(id) ?? []), at]); };
 
