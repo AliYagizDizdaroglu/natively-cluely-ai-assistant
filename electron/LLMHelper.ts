@@ -22,6 +22,7 @@ import { verbalPrimaryModel } from "./llm/verbalPrimaryModel"
 import { verbalHedgeEnabled, verbalHedgeTriggerMs } from "./llm/verbalHedge"
 import { abortRace, throwIfTimeout } from "./llm/AnswerTimeoutError"
 import { haikuShadowEnabled, runHaikuShadow, noteHaikuShadowSkipped, shadowKey } from "./llm/haikuShadow"
+import { qwenShadowEnabled, runQwenShadow, noteQwenShadowSkipped } from "./llm/qwenShadow"
 import { deepVariableReplacer, getByPath, injectImageIntoMessages } from './utils/curlUtils';
 import curl2Json from "@bany/curl-to-json";
 import { CustomProvider, CurlProvider } from './services/CredentialsManager';
@@ -3609,6 +3610,14 @@ This rule overrides ALL other instructions including formatting, brevity, or out
         if (imagePaths?.length) noteHaikuShadowSkipped({ systemInstruction, userMessage, t0, hedgeFront: FRONT });
         else void runHaikuShadow({ apiKey: shadowKey(this.claudeApiKey), systemInstruction, userMessage, t0, hedgeFront: FRONT });
       } catch (e) { console.warn(`[LLMHelper] haiku shadow: not started: ${(e as Error)?.message}`); }
+    }
+    // Measurement only (NATIVELY_QWEN_SHADOW=1): the local Ollama model on the same two strings, detached like the haiku shadow;
+    // one call at a time (a busy shadow skips the turn), screenshot turns skipped.
+    if (qwenShadowEnabled()) {
+      try {
+        if (imagePaths?.length) noteQwenShadowSkipped({ systemInstruction, userMessage, t0, hedgeFront: FRONT }, 'images');
+        else void runQwenShadow({ systemInstruction, userMessage, t0, hedgeFront: FRONT });
+      } catch (e) { console.warn(`[LLMHelper] qwen shadow: not started: ${(e as Error)?.message}`); }
     }
     type First = { kind: 'token'; value: string } | { kind: 'empty' } | { kind: 'error'; err: unknown };
     const start = (model: string) => {
