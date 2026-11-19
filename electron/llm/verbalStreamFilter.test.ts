@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { filterVerbalLines, extractSuggestions, stripSuggestionBlock, stripSpokenNotation, cutAtWordBudget, filterCodeFences, SPOKEN_WORD_GUARD, extractCues, stripCueBlock, trimCues, type Suggestion } from './verbalStreamFilter';
 import { CUES_SENTINEL } from './prompts';
+import { ANSWER_RESTART } from './streamTaps';
 
 /** Feed `text` through the filter in fixed-size chunks; return concatenated output. */
 async function runFilter(text: string, chunkSize = 6): Promise<string> {
@@ -465,6 +466,16 @@ describe('the offers block BEFORE the spoken answer (spec 2026-09-30 offers-befo
 });
 
 describe('cutAtWordBudget (spec 2026-09-04 §4)', () => {
+    it('fix-1119 A: ANSWER_RESTART passes through, drops the dead stream\'s held tail and restarts the count', async () => {
+        async function* src() { yield 'One two three. Four fi'; yield ANSWER_RESTART; yield 'Alpha beta.'; }
+        const done: any[] = []; const out: string[] = [];
+        for await (const c of cutAtWordBudget(src(), { limit: 80, floor: 2, onDone: (r) => done.push(r) })) out.push(c);
+        const at = out.indexOf(ANSWER_RESTART);
+        expect(out.slice(0, at)).toEqual(['One two three.']);   // " Four fi" was held (buffer mode past floor) and is dropped
+        expect(out.slice(at + 1).join('')).toBe('Alpha beta.');
+        expect(done).toEqual([{ words: 2, cut: false, allowance: false }]);
+    });
+
     /** n distinct words ending in a period — sentence i of an answer. */
     const sentence = (n: number, i: number) => Array.from({ length: n }, (_, k) => `w${i}x${k}`).join(' ') + '.';
     const words = (s: string) => (s.match(/\S+/g) ?? []).length;

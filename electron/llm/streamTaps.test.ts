@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { tapFirstToken } from './streamTaps';
+import { tapFirstToken, ANSWER_RESTART } from './streamTaps';
 
 async function* chunks(cs: string[]) { for (const c of cs) yield c; }
 async function drain(g: AsyncGenerator<string>) { const out: string[] = []; for await (const c of g) out.push(c); return out; }
@@ -52,5 +52,11 @@ describe('tapFirstToken', () => {
         expect(out).toEqual(['__model_source:gemini-3.5-flash-lite (fallback)__']);
         expect(firsts).toEqual([]);
         expect(heads).toEqual([]);
+    });
+    it('fix-1119 A: ANSWER_RESTART passes through but is not part of the head (review M2: asserts heads only)', async () => {
+        const heads: string[] = [];
+        const out = await drain(tapFirstToken(chunks([ANSWER_RESTART, 'Hi']), () => {}, (h) => heads.push(h)));
+        expect(out).toEqual([ANSWER_RESTART, 'Hi']);
+        expect(heads).toEqual(['Hi']);
     });
 });
