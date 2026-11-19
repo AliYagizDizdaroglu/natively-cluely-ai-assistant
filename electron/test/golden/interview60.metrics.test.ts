@@ -1165,3 +1165,74 @@ describe('spokenCodingRoutes counts coding routes only on questions that are NOT
         expect(spokenCodingRoutes([child])).toBe(1); // parent unknown: the follow-up's own level stands
     });
 });
+
+/**
+ * fix-1119 F: claim-once scored max(anchor→item, item→anchor). RH02 "Why that one?" has ONE content word (`that`), so item→anchor
+ * was 1.00 against RH15's anchor ("…shipped that hurt…"), above RH15's own 0.90: RH02 took RH15's answer in every b1 run since
+ * 2026-10-06 (RH02 a false double, RH15 a false race loss). Synthetic shape of 11-17 05:17:50-05:18:44.
+ */
+describe('claimOf: fix-1119 F — a one-word item does not claim a later long question by its single word', () => {
+    const T0 = Date.parse('2026-01-01T00:00:00.000Z');
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const run = (extraShortAnswer: boolean) => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'i60-f1119-'));
+        const timeline = {
+            startedAt: iso(T0 - 1000), startedMs: T0 - 1000, startDebug: 0, endDebug: 1e9, startDiag: 0, endDiag: 1e9, endedAt: iso(T0 + 200000),
+            items: [
+                { id: 'RH02', kind: 'spoken', level: 'followup', q: 'Why that one?', playedAt: T0, clipSecs: 1.6 },
+                { id: 'RH15', kind: 'spoken', level: 'main', q: 'Tell me about a model you shipped that hurt a business metric, and what you changed afterwards.', playedAt: T0 + 45000, clipSecs: 6 },
+            ],
+        };
+        const a = (at: number, anchor: string) => `${iso(at)} [LOG] [Main] dispatch: answer source=whisper anchor="${anchor}" verdict=match question="${anchor}"`;
+        const dbg = [
+            a(T0 + 5000, 'Why that one?'),
+            ...(extraShortAnswer ? [a(T0 + 9000, 'Why that one?')] : []),
+            `${iso(T0 + 51900)} [LOG] [Main] dispatch: mark source=whisper anchor="Tell me about a model you shipped that hurt a business metric," verdict=match question="Tell me about a model you shipped that hurt a business metric,"`,
+            a(T0 + 52800, 'Tell me about a model you shipped that hurt a business metric, and what you changed afterward'),
+            `${iso(T0 + 54200)} [LOG] [Main] dispatch: drop source=live anchor="Tell me about a model you shipped that hurt a business metric" verdict=match reason=stale-mark question="Tell me about a model you shipped that hurt a business metric"`,
+        ];
+        const diag = [`[${iso(T0 + 5001)}] route: VERBAL-TECHNICAL (selected model, filtered)`, `[${iso(T0 + 9001)}] route: VERBAL-TECHNICAL (selected model, filtered)`, `[${iso(T0 + 52801)}] route: BEHAVIORAL (Flash Lite, filtered)`];
+        fs.writeFileSync(path.join(dir, 'interview60.timeline.json'), JSON.stringify(timeline));
+        fs.writeFileSync(path.join(dir, 'natively_debug.log'), dbg.join('\n') + '\n');
+        fs.writeFileSync(path.join(dir, 'verbal-diag.log'), diag.join('\n') + '\n');
+        const m = computeRunFromFiles({ debugLog: path.join(dir, 'natively_debug.log'), diagLog: path.join(dir, 'verbal-diag.log'),
+            timelinePath: path.join(dir, 'interview60.timeline.json'), answersPath: path.join(dir, 'interview60.answers.json') });
+        fs.rmSync(dir, { recursive: true, force: true });
+        return m;
+    };
+    it('RH15 keeps its own answer: no false double on RH02, no false race loss on RH15', () => {
+        const m = run(false);
+        const rh02 = m.items.find((i: any) => i.id === 'RH02'), rh15 = m.items.find((i: any) => i.id === 'RH15');
+        expect(rh02.dispatches).toBe(1);
+        expect(rh15.answered).toBe(true);
+        expect(rh15.raceLoss).toBe(false);
+        expect(m.surfacedMulti).toBe(0);
+        expect(m.raceLosses).toBe(0);
+        expect(m.answersToNobody).toBe(0);
+    });
+    it('control: two real answers to the one-word item are still a double', () => {
+        const m = run(true);
+        expect(m.items.find((i: any) => i.id === 'RH02').dispatches).toBe(2);
+        expect(m.surfacedMulti).toBe(1);
+    });
+});
+
+/** fix-1119 F calibration on the recorded runs (untracked; NATIVELY_RUNS_DIR points a worktree at MAIN's). */
+const RUNS = process.env.NATIVELY_RUNS_DIR ?? path.join(HERE, 'interview60.runs');
+const runDir = (name: string) => path.join(RUNS, name);
+const haveRuns = ['2026-11-17T05-22-59-b1-final', '2026-11-11T10-01-46-b1-smoke', '2026-10-12T17-38-08-st25-smoke']
+    .every((n) => fs.existsSync(path.join(runDir(n), 'natively_debug.log')));
+describe.skipIf(!haveRuns)('fix-1119 F calibration on the recorded runs', () => {
+    it('11-17: RH02 is no double and RH15 no race loss — 47 answered', () => {
+        const m = computeRun(runDir('2026-11-17T05-22-59-b1-final'));
+        expect(m.surfacedMulti).toBe(0);
+        expect(m.raceLosses).toBe(0);
+        expect(m.answered).toBe(47);
+    });
+    it('real ones still count: the EF06 double (11-11 10:01 smoke), the st25 race losses', () => {
+        const s = computeRun(runDir('2026-11-11T10-01-46-b1-smoke'));
+        expect(s.items.filter((i: any) => i.dispatches > 1).map((i: any) => i.id)).toEqual(['EF06']);
+        const st = computeRun(runDir('2026-10-12T17-38-08-st25-smoke'));
+        expect(st.items.filter((i: any) => i.raceLoss).map((i: any) => i.id)).toEqual(['ST02', 'ST03', 'ST04']);
+    });
+});

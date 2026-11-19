@@ -4,12 +4,16 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { overlap, logSince } from './interview60.lib.mjs';
+import { overlap, logSince, contentWordCount } from './interview60.lib.mjs';
 
 const CONTAMINATED = ['[2026-09-02T16:21:50'];
 const ts = (s) => Date.parse(s);
 // A long question is 'answered whole' at this content-word coverage (see the gate row).
 const LONG_WHOLE_COVERAGE = 0.8;
+// fix-1119 F: the item→text direction of the claim score counts only for a played item with at least this many content words. With
+// one ("Why that one?" → `that`) the overlap is 1.00 against ANY text containing that word: RH02 took RH15's answer in every b1 run
+// since 2026-10-06 (a false double on RH02, a false race loss on RH15). The text→item direction still lets a short item claim its own.
+const MIN_REVERSE_WORDS = 2;
 const pct = (a, p) => (a.length ? a[Math.min(a.length - 1, Math.floor(a.length * p))] : null);
 // stt life/gap stats are seconds rounded to one decimal, distinct from pct()'s
 // unrounded pick — moved verbatim from the report generator.
@@ -236,7 +240,10 @@ export function computeRunFromFiles({ debugLog, diagLog, timelinePath, answersPa
             // to falsely claim it, review fix round 1 I1).
             const candidates = allWindows
                 .filter((it) => d.at >= it.playedAt - 2000 && d.at <= it.spokeEnd + 60000)
-                .map((it) => ({ it, score: Math.max(overlap(d.anchor, it.q), overlap(it.q, d.anchor), d.question && d.verdict === 'paraphrase' ? overlap(d.question, it.q) : 0, d.question && d.verdict === 'paraphrase' ? overlap(it.q, d.question) : 0) }))
+                .map((it) => {
+                    const reverse = contentWordCount(it.q) >= MIN_REVERSE_WORDS;
+                    return { it, score: Math.max(overlap(d.anchor, it.q), reverse ? overlap(it.q, d.anchor) : 0, d.question && d.verdict === 'paraphrase' ? overlap(d.question, it.q) : 0, d.question && d.verdict === 'paraphrase' && reverse ? overlap(it.q, d.question) : 0) };
+                })
                 .filter((c) => c.score >= 0.15);
             if (!candidates.length) continue;
             candidates.sort((a, b) => {
