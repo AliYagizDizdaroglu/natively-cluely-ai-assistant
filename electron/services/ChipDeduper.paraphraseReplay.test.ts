@@ -24,7 +24,7 @@ describe.skipIf(!present)('G1 paraphrase replay over the recorded runs', () => {
     const onlyOn: string[] = [];
     for (const run of fs.readdirSync(RUNS).sort()) {
       if (run >= REPLAY_BEFORE) continue;
-      const f =path.join(RUNS, run, 'natively_debug.log');
+      const f = path.join(RUNS, run, 'natively_debug.log');
       if (!fs.existsSync(f)) continue;
       const lines = fs.readFileSync(f, 'utf8').split(/\r?\n/);
       let clock = 0;
