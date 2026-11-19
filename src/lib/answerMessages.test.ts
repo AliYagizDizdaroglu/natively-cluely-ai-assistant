@@ -14,6 +14,33 @@ function makeNewId(prefix = 'id'): () => string {
     return () => `${prefix}-${n++}`;
 }
 
+describe('applyAnswerToken: fix-1119 A restart (a re-asked answer replaces the dead stream in place)', () => {
+    it('M1 unkeyed: the streaming bubble\'s text and cues are replaced, not appended; no new bubble', () => {
+        const prev: AnswerMessage[] = [{ id: 'a1', role: 'system', text: 'Half an ', intent: 'what_to_answer', isStreaming: true, cues: ['old'] }];
+        const r1 = applyAnswerToken(prev, 'Whole', false, makeNewId(), ['new'], undefined, true);
+        expect(r1).toHaveLength(1);
+        expect(r1[0]).toMatchObject({ id: 'a1', text: 'Whole', cues: ['new'], isStreaming: true });
+        const r2 = applyAnswerToken(prev, 'Whole', false, makeNewId(), undefined, undefined, true);
+        expect(r2[0].text).toBe('Whole');
+        expect(r2[0].cues).toBeUndefined();
+    });
+
+    it('M2 keyed append bubble: only the "(full answer)" bubble restarts; the Live bubble is untouched', () => {
+        const live: AnswerMessage = { id: 'l1', role: 'system', text: 'Live words', intent: 'what_to_answer', isStreaming: false, turnId: 3, origin: 'live' };
+        const app: AnswerMessage = { id: 'p1', role: 'system', text: 'Half ', intent: 'what_to_answer', isStreaming: true, turnId: 3, origin: 'pipeline', append: true, label: '(full answer)' };
+        const meta: BubbleMeta = { turnId: 3, origin: 'pipeline', append: true };
+        const r = applyAnswerToken([live, app], 'Whole', false, makeNewId(), undefined, meta, true);
+        expect(r).toHaveLength(2);
+        expect(r[0]).toEqual(live);
+        expect(r[1]).toMatchObject({ id: 'p1', text: 'Whole', append: true });
+    });
+
+    it('control: the same token without restart appends', () => {
+        const prev: AnswerMessage[] = [{ id: 'a1', role: 'system', text: 'Half an ', intent: 'what_to_answer', isStreaming: true }];
+        expect(applyAnswerToken(prev, 'Whole', false, makeNewId())[0].text).toBe('Half an Whole');
+    });
+});
+
 describe('applyAnswerToken', () => {
     it('appends a new streaming message when nothing is streaming', () => {
         const question: AnswerMessage = { id: 'q1', role: 'user', text: '🎙 tell me about yourself' };
