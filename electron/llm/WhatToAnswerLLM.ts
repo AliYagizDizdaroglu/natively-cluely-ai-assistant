@@ -5,7 +5,7 @@ import { IntentResult } from "./IntentClassifier";
 import { filterVerbalLines, stripSuggestionBlock, stripSpokenNotation, cutAtWordBudget, filterCodeFences, stripCueBlock, SPOKEN_WORD_GUARD, type Suggestion } from "./verbalStreamFilter";
 import { lastInterviewerTurn } from "./lastInterviewerTurn";
 import { stripUnknownMarkers } from "./unknownMarkerFilter";
-import { tapFirstToken } from "./streamTaps";
+import { tapFirstToken, ANSWER_RESTART } from "./streamTaps";
 import { verbalPrimaryModel } from "./verbalPrimaryModel";
 import { AnswerTimeoutError, throwIfTimeout } from "./AnswerTimeoutError";
 import * as fs from "fs";
@@ -35,6 +35,8 @@ const STALL_SWITCH = /^__model_source:(\S+) \(fallback\)__$/;
 const GEMMA_HANDOVER = /^__model_source:(Gemini Flash)__$/;
 /** The hedge's winner, as LLMHelper.streamGeminiWithHedge announces it: one whole chunk. */
 const HEDGE_WINNER = /^__model_source:(\S+) \(hedge\)__$/;
+/** fix-1119 A: thrown through an abandoned filter chain by `restartable`, and caught only there. */
+const RESTART_MARK = Symbol('answer restart');
 
 /** The text an all-legs-failed stream yields instead of an answer; IntelligenceEngine reads it to end the turn as failed. */
 export const NO_ANSWER_SENTINEL = '[No answer — ';
@@ -131,6 +133,43 @@ export class WhatToAnswerLLM {
         for await (const chunk of filter(watch())) {
             if (announce) { yield announce; announce = null; }
             yield chunk;
+        }
+    }
+
+    /**
+     * fix-1119 A: LLMHelper restarts the raw stream at ANSWER_RESTART (it re-asked the other Flash Lite after a mid-answer death).
+     * Every filter keeps state — the cue block is decided once, line prefixes and the offers block are buffered — so the text after
+     * the sentinel runs through a FRESH `chain`. The old chain is abandoned mid-stream: a private symbol is thrown through it, so none
+     * of its end-of-stream flushes or callbacks run (no filter catches). The sentinel is passed on, outside the chain, for the word
+     * guard and the engine. A consumer that stops early still closes `raw`, as before.
+     */
+    private async *restartable(
+        raw: AsyncGenerator<string>,
+        chain: (raw: AsyncGenerator<string>) => AsyncGenerator<string>,
+        onRestart: () => void,
+    ): AsyncGenerator<string> {
+        for (;;) {
+            async function* segment(): AsyncGenerator<string> {
+                let handedOver = false;
+                try {
+                    for (;;) {
+                        const r = await raw.next();
+                        if (r.done) return;
+                        if (r.value === ANSWER_RESTART) { handedOver = true; throw RESTART_MARK; }
+                        yield r.value;
+                    }
+                } finally {
+                    if (!handedOver) await raw.return(undefined);
+                }
+            }
+            try {
+                yield* chain(segment());
+                return;
+            } catch (e) {
+                if (e !== RESTART_MARK) throw e;
+            }
+            onRestart();
+            yield ANSWER_RESTART;
         }
     }
 
@@ -440,7 +479,12 @@ ANSWER SHAPE: ${intentResult.answerShape}
                 // pickFallback never sees it: streamWithGemmaGuarded swallows Flash's own errors).
                 let answering = primaryModel;
                 const filteredAndNamed = (raw: AsyncGenerator<string>) =>
-                    this.nameStallSwitch(raw, filtered, (model) => { answering = model; });
+                    this.restartable(
+                        raw,
+                        (r) => this.nameStallSwitch(r, filtered, (model) => { answering = model; }),
+                        // fix-1119 A: the re-ask writes its own cue block; report it (the engine shows it with the restarted answer).
+                        () => { cuesSent = false; },
+                    );
 
                 yield* tapFirstToken(
                     cutAtWordBudget(
