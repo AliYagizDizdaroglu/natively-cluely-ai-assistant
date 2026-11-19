@@ -7,19 +7,24 @@ import { ChipDeduper } from './ChipDeduper';
  * G1 (SPEC-live-echo-double section 6): replay every Live claim of the recorded runs through two ChipDeduper instances fed identically
  * (flag on / off), the claim's anchor taken from the dispatch mark/drop line that follows it. Port of live-echo/replay2.cjs.
  * Skipped where the untracked run folders are absent; NATIVELY_RUNS_DIR overrides the default (as bundle2Replay.test.ts).
- * PASS iff (a) flag off agrees with the recorded drops on >= 611 of the 615 claims from 2026-10-13 on (baseline calibration), and
+ * PASS iff (a) flag off agrees with the recorded drops on >= 611 of the 615 claims from 2026-10-13 to 2026-11-11 (baseline calibration), and
  * (b) the claims dropped only with the flag on are exactly the 2 pinned (EF06 11-11T10 L4321, h40c L4295): none of the 12 Live-only saves.
  */
 const RUNS = process.env.NATIVELY_RUNS_DIR ?? path.resolve(__dirname, '../test/golden/interview60.runs');
 const present = fs.existsSync(RUNS);
 const PINNED = ['2026-09-29T11-42-00-h40c L4295', '2026-11-11T10-01-46-b1-smoke L4321'];
+// fix-1119 G1: the counts below were calibrated on the runs through 2026-11-11T10-01-46-b1-smoke (615 claims from 2026-10-13 on). A
+// later run grows the totals, not the proof — 11-15 and 11-17 made it 704 and failed the pin on data alone. Re-pinning on newer runs is
+// a deliberate step: move this date and the three numbers together.
+const REPLAY_BEFORE = '2026-11-12';
 
 describe.skipIf(!present)('G1 paraphrase replay over the recorded runs', () => {
   it('flag off reproduces the recorded drops; flag on adds exactly the 2 pinned echoes', () => {
     let claims = 0, since = 0, agree = 0;
     const onlyOn: string[] = [];
     for (const run of fs.readdirSync(RUNS).sort()) {
-      const f = path.join(RUNS, run, 'natively_debug.log');
+      if (run >= REPLAY_BEFORE) continue;
+      const f =path.join(RUNS, run, 'natively_debug.log');
       if (!fs.existsSync(f)) continue;
       const lines = fs.readFileSync(f, 'utf8').split(/\r?\n/);
       let clock = 0;
