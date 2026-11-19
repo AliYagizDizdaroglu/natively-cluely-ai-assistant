@@ -785,7 +785,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
       ipcRenderer.removeListener("intelligence-assist-update", subscription)
     }
   },
-  onIntelligenceSuggestedAnswerToken: (callback: (data: { token: string; question: string; confidence: number; replace?: boolean; cues?: string[]; turnId?: number; origin?: 'live' | 'pipeline'; append?: boolean; label?: string }) => void) => {
+  onIntelligenceSuggestedAnswerToken: (callback: (data: { token: string; question: string; confidence: number; replace?: boolean; restart?: boolean; cues?: string[]; turnId?: number; origin?: 'live' | 'pipeline'; append?: boolean; label?: string }) => void) => {
     const subscription = (_: any, data: any) => callback(data)
     ipcRenderer.on("intelligence-suggested-answer-token", subscription)
     return () => {

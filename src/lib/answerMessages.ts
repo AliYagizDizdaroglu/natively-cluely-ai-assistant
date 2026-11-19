@@ -154,7 +154,9 @@ export function applyAnswerToken(
     replace: boolean,
     newId: () => string,
     cues?: string[],
-    meta?: BubbleMeta
+    meta?: BubbleMeta,
+    // fix-1119 A: the first token of a re-asked answer — it REPLACES the text (and cues) of the bubble a plain token would append to.
+    restart = false,
 ): AnswerMessage[] {
     // `cues` rides the first prose token of a stream that opened with a cue block (cue mode);
     // a restart takes the new stream's cues and never inherits the old ones.
@@ -174,7 +176,9 @@ export function applyAnswerToken(
             const i = lastStreamingMatch(prev, meta);
             if (i !== -1) {
                 const updated = [...prev];
-                updated[i] = { ...prev[i], text: prev[i].text + token, ...withCues };
+                updated[i] = restart
+                    ? { ...prev[i], text: token, cues: cues && cues.length ? cues : undefined }
+                    : { ...prev[i], text: prev[i].text + token, ...withCues };
                 return updated;
             }
         }
@@ -199,7 +203,9 @@ export function applyAnswerToken(
     const target = unkeyedStreamingTarget(prev, meta);
     if (target !== -1) {
         const updated = [...prev];
-        updated[target] = { ...prev[target], text: prev[target].text + token, ...withCues };
+        updated[target] = restart
+            ? { ...prev[target], text: token, cues: cues && cues.length ? cues : undefined }
+            : { ...prev[target], text: prev[target].text + token, ...withCues };
         return updated;
     }
 
