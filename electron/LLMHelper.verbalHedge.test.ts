@@ -37,7 +37,9 @@ vi.mock('electron', () => ({
 type ErrorStep = { error: string };
 type DelayedStep = { after: number; chunks: string[] } | { after: number; error: string };
 type GatedStep = { gate: Promise<void>; chunks: string[] };
-const plan: Array<'silent' | ErrorStep | string[] | DelayedStep | GatedStep> = [];
+/** fix-1119 A: the chunks stream, then (after `afterMs`, default at once) the SDK throws — the 2026-11-17 EF01 shape. */
+type MidStep = { chunks: string[]; thenError: string; afterMs?: number };
+const plan: Array<'silent' | ErrorStep | string[] | DelayedStep | GatedStep | MidStep> = [];
 /** The abort signal each SDK call was given, in call order. */
 const signals: Array<AbortSignal | null> = [];
 const abortError = () => Object.assign(new Error('aborted'), { name: 'AbortError' });
@@ -50,6 +52,11 @@ const generateContentStream = vi.fn(async (params: { model: string; contents: un
     }
     const streamed = step;   // typed without the pre-token ErrorStep, which the closure below would otherwise forget
     async function* stream() {
+        if (typeof streamed === 'object' && !Array.isArray(streamed) && 'thenError' in streamed) {
+            for (const text of streamed.chunks) yield { text: () => text };
+            if (streamed.afterMs) await new Promise<void>((resolve) => setTimeout(resolve, streamed.afterMs));
+            throw new Error(streamed.thenError);   // fix-1119 A: words, then the SDK throws
+        }
         if (streamed === 'silent') {
             await new Promise<never>((_resolve, reject) => {
                 if (!signal) return;   // no signal: the wait never completes
@@ -84,12 +91,27 @@ vi.mock('@google/genai', () => ({
 import { LLMHelper } from './LLMHelper';
 import { VERBAL_WHAT_TO_ANSWER_PROMPT } from './llm/prompts';
 import { VERBAL_HEDGE_ENV, VERBAL_HEDGE_TRIGGER_ENV } from './llm/verbalHedge';
+import { ANSWER_RESTART } from './llm/streamTaps';
 
 async function drain(gen: AsyncGenerator<string, void, unknown>) {
     const chunks: string[] = [];
     for await (const chunk of gen) chunks.push(chunk);
     return chunks;
 }
+
+/** Drain until the end or the first error, keeping what streamed before it. */
+async function drainUntilError(gen: AsyncGenerator<string, void, unknown>) {
+    const chunks: string[] = [];
+    try { for await (const chunk of gen) chunks.push(chunk); return { chunks, err: undefined as Error | undefined }; }
+    catch (err) { return { chunks, err: err as Error }; }
+}
+const MID = (thenError = 'Incomplete JSON segment at the end') => ({ chunks: ['A Docker image is ', 'the read-only template'], thenError });
+const lines = (spy: { mock: { calls: unknown[][] } }) => spy.mock.calls.map((c) => c.join(' '));
+const behavioral = (helper: LLMHelper, signal?: AbortSignal) =>
+    helper.streamVerbalWithGeminiFlash('what is a docker image', VERBAL_WHAT_TO_ANSWER_PROMPT, undefined, undefined, false, signal);
+/** The engine's technical call: the same as `technical`, carrying the generation's answer signal (only such callers get a re-ask). */
+const technicalA = (h: LLMHelper, s: AbortSignal = new AbortController().signal) =>
+    h.streamChat('how do you make ingestion idempotent', undefined, undefined, VERBAL_WHAT_TO_ANSWER_PROMPT, false, 'gemini-3.1-flash-lite', undefined, s);
 
 /** The technical route's exact call (WhatToAnswerLLM → streamChat with the verbal prompt). */
 const technical = (helper: LLMHelper) =>
@@ -563,5 +585,182 @@ describe('the verbal hedge races gemini-3.5-flash-lite against gemini-3.1-flash-
             log.mockRestore();
             warn.mockRestore();
         }
+    });
+});
+
+describe('fix-1119 A: a winner that dies after its first token is re-asked once on the other Flash Lite', () => {
+    const savedHedge = process.env[VERBAL_HEDGE_ENV];
+    const savedTrigger = process.env[VERBAL_HEDGE_TRIGGER_ENV];
+    const savedLevel = process.env.NATIVELY_GEMINI_THINKING_LEVEL;
+
+    beforeEach(() => {
+        vi.useFakeTimers();
+        generateContentStream.mockClear();
+        plan.length = 0;
+        signals.length = 0;
+        process.env[VERBAL_HEDGE_ENV] = '1';
+        delete process.env[VERBAL_HEDGE_TRIGGER_ENV];
+        delete process.env.NATIVELY_GEMINI_THINKING_LEVEL;
+    });
+    afterEach(() => {
+        vi.useRealTimers();
+        if (savedHedge === undefined) delete process.env[VERBAL_HEDGE_ENV]; else process.env[VERBAL_HEDGE_ENV] = savedHedge;
+        if (savedTrigger === undefined) delete process.env[VERBAL_HEDGE_TRIGGER_ENV]; else process.env[VERBAL_HEDGE_TRIGGER_ENV] = savedTrigger;
+        if (savedLevel === undefined) delete process.env.NATIVELY_GEMINI_THINKING_LEVEL; else process.env.NATIVELY_GEMINI_THINKING_LEVEL = savedLevel;
+    });
+
+    it('A1: front 3.5-lite dies mid-answer: 3.1-lite (LOW) is asked with the same strings; restart sentinel, label, then the new answer', async () => {
+        plan.push(MID(), ['A container is a running instance of an image.']);
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+        try {
+            const out = drain(technicalA(new LLMHelper('fake-gemini-key')));
+            await vi.advanceTimersByTimeAsync(1);
+            const chunks = await out;
+            expect(asked()).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
+            const [a, b] = generateContentStream.mock.calls.map((c) => c[0] as any);
+            expect(b.config?.thinkingConfig?.thinkingLevel).toBe('LOW');
+            expect(JSON.stringify(b.contents)).toBe(JSON.stringify(a.contents));
+            expect(JSON.stringify(b.config?.systemInstruction)).toBe(JSON.stringify(a.config?.systemInstruction));
+            expect(chunks).toEqual([
+                '__model_source:gemini-3.5-flash-lite (hedge)__', 'A Docker image is ', 'the read-only template',
+                ANSWER_RESTART, '__model_source:gemini-3.1-flash-lite (fallback)__', 'A container is a running instance of an image.',
+            ]);
+            expect(lines(log).filter((l) => l.includes('verbal re-ask'))).toHaveLength(1);
+            expect(lines(log).find((l) => l.includes('verbal re-ask'))).toMatch(/^\[LLMHelper\] verbal re-ask: gemini-3\.5-flash-lite died mid-answer \(Incomplete JSON segment at the end\); gemini-3\.1-flash-lite restarted the answer, first token at \d+ms$/);
+        } finally { log.mockRestore(); }
+    });
+
+    it('A1b: trigger-path winner 3.1-lite dies mid-answer: 3.5-lite is re-asked at HIGH', async () => {
+        plan.push('silent', MID(), ['Re-asked answer.']);
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+        try {
+            const out = drain(technicalA(new LLMHelper('fake-gemini-key')));
+            await vi.advanceTimersByTimeAsync(2600);
+            const chunks = await out;
+            expect(asked()).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite']);
+            expect((generateContentStream.mock.calls[2][0] as any).config?.thinkingConfig?.thinkingLevel).toBe('HIGH');
+            expect(chunks.filter((c) => c === ANSWER_RESTART)).toHaveLength(1);
+            expect(chunks.at(-1)).toBe('Re-asked answer.');
+        } finally { log.mockRestore(); }
+    });
+
+    it('A2: the re-ask fails before its first token: the ORIGINAL error propagates, no sentinel, one warn', async () => {
+        plan.push(MID(), { error: '503 reask' });
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+        try {
+            const out = drainUntilError(technicalA(new LLMHelper('fake-gemini-key')));
+            await vi.advanceTimersByTimeAsync(1);
+            const { chunks, err } = await out;
+            expect(err?.message).toBe('Incomplete JSON segment at the end');
+            expect(chunks).not.toContain(ANSWER_RESTART);
+            const reask = lines(warn).filter((l) => l.includes('verbal re-ask'));
+            expect(reask).toHaveLength(1);
+            expect(reask[0]).toMatch(/^\[LLMHelper\] verbal re-ask: gemini-3\.1-flash-lite failed: .*503 reask.* after gemini-3\.5-flash-lite died mid-answer \(Incomplete JSON segment at the end\); ending the answer as before$/);
+        } finally { warn.mockRestore(); log.mockRestore(); }
+    });
+
+    it('A3: the re-ask is silent: at 8000 ms (10 s queue stall bound − 2 s) it is aborted and the original error propagates', async () => {
+        plan.push(MID(), 'silent');
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+        try {
+            let settled = false;
+            const out = drainUntilError(technicalA(new LLMHelper('fake-gemini-key'))).finally(() => { settled = true; });
+            await vi.advanceTimersByTimeAsync(7999);
+            expect(settled).toBe(false);
+            await vi.advanceTimersByTimeAsync(1);
+            const { chunks, err } = await out;
+            expect(err?.message).toBe('Incomplete JSON segment at the end');
+            expect(chunks).not.toContain(ANSWER_RESTART);
+            expect(signals[1]?.aborted).toBe(true);
+            expect(lines(warn).find((l) => l.includes('verbal re-ask'))).toMatch(/no first token in 8000ms/);
+        } finally { warn.mockRestore(); log.mockRestore(); }
+    });
+
+    it('A4: a newer generation during the re-ask wait ends the answer quietly and aborts the re-ask request', async () => {
+        plan.push(MID(), 'silent');
+        const ctl = new AbortController();
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+        try {
+            const out = drainUntilError(behavioral(new LLMHelper('fake-gemini-key'), ctl.signal));
+            await vi.advanceTimersByTimeAsync(1000);
+            ctl.abort();
+            await vi.advanceTimersByTimeAsync(0);
+            const { chunks, err } = await out;
+            expect(err).toBeUndefined();
+            expect(chunks).not.toContain(ANSWER_RESTART);
+            expect(signals[1]?.aborted).toBe(true);
+        } finally { log.mockRestore(); }
+    });
+
+    it('A5: a winner that throws after the generation was stopped is not re-asked (today\'s path)', async () => {
+        plan.push(MID('aborted'));
+        const ctl = new AbortController();
+        const gen = behavioral(new LLMHelper('fake-gemini-key'), ctl.signal);
+        expect((await gen.next()).value).toBe('__model_source:gemini-3.5-flash-lite (hedge)__');
+        expect((await gen.next()).value).toBe('A Docker image is ');
+        ctl.abort();
+        const { err } = await drainUntilError(gen);
+        expect(err?.message).toBe('aborted');
+        expect(asked()).toEqual(['gemini-3.5-flash-lite']);
+    });
+
+    it('A6: the re-ask also dies after its first token: that error propagates, no third request', async () => {
+        plan.push(MID(), { chunks: ['A container is '], thenError: 'socket hang up' });
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+        try {
+            const out = drainUntilError(technicalA(new LLMHelper('fake-gemini-key')));
+            await vi.advanceTimersByTimeAsync(1);
+            const { chunks, err } = await out;
+            expect(err?.message).toBe('socket hang up');
+            expect(chunks.filter((c) => c === ANSWER_RESTART)).toHaveLength(1);
+            expect(asked()).toHaveLength(2);
+        } finally { log.mockRestore(); }
+    });
+
+    it('A7: a consumer that stops on the restart sentinel aborts the re-ask request', async () => {
+        plan.push(MID(), ['A container is a running instance of an image.']);
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+        try {
+            for await (const c of technicalA(new LLMHelper('fake-gemini-key'))) { if (c === ANSWER_RESTART) break; }
+            await vi.advanceTimersByTimeAsync(0);
+            expect(asked()).toHaveLength(2);
+            expect(signals[1]?.aborted).toBe(true);
+        } finally { log.mockRestore(); }
+    });
+
+    it('A8 (scope pin): with NATIVELY_VERBAL_HEDGE=0 a mid-answer death still propagates with one request (the stall race is unchanged)', async () => {
+        process.env[VERBAL_HEDGE_ENV] = '0';
+        plan.push(MID());
+        const { err } = await drainUntilError(technicalA(new LLMHelper('fake-gemini-key')));
+        expect(err?.message).toBe('Incomplete JSON segment at the end');
+        expect(asked()).toHaveLength(1);
+    });
+
+    // review C1: the typed-chat IPC path streams this hedge with NO answer signal and cannot honour the sentinel: it keeps today's propagation.
+    it('A9 (scope pin, typed path): no answer signal: a mid-answer death propagates, one request, no sentinel', async () => {
+        plan.push(MID());
+        const { chunks, err } = await drainUntilError(new LLMHelper('fake-gemini-key').streamVerbalWithGeminiFlash('what is a docker image', VERBAL_WHAT_TO_ANSWER_PROMPT, undefined, 'gemini-3.1-flash-lite'));
+        expect(err?.message).toBe('Incomplete JSON segment at the end');
+        expect(asked()).toHaveLength(1);
+        expect(chunks).not.toContain(ANSWER_RESTART);
+    });
+
+    // review I2: the queue releases (and the next answer aborts this one) `stall` ms after the last visible token; a stream that died
+    // late leaves too little of that budget for a re-ask to show its first words.
+    it('A10: the stream died 7500 ms after its last chunk: too little budget, no re-ask, original error, one skipped warn', async () => {
+        plan.push({ chunks: ['A Docker image is '], thenError: 'late death', afterMs: 7500 });
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+        try {
+            const out = drainUntilError(technicalA(new LLMHelper('fake-gemini-key')));
+            await vi.advanceTimersByTimeAsync(7500);
+            const { chunks, err } = await out;
+            expect(err?.message).toBe('late death');
+            expect(chunks).not.toContain(ANSWER_RESTART);
+            expect(asked()).toHaveLength(1);
+            expect(lines(warn).filter((l) => l.includes('verbal re-ask: skipped'))).toHaveLength(1);
+        } finally { warn.mockRestore(); log.mockRestore(); }
     });
 });

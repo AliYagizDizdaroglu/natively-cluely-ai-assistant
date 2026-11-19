@@ -21,6 +21,8 @@ import { geminiThinkingLevelFromEnv, firstTokenTimeoutMs, screenshotFirstTokenTi
 import { verbalPrimaryModel } from "./llm/verbalPrimaryModel"
 import { verbalHedgeEnabled, verbalHedgeTriggerMs } from "./llm/verbalHedge"
 import { abortRace, throwIfTimeout } from "./llm/AnswerTimeoutError"
+import { ANSWER_RESTART } from "./llm/streamTaps"
+import { answerStallMs, DEFAULT_ANSWER_STALL_MS } from "./services/turnFeed"
 import { haikuShadowEnabled, runHaikuShadow, noteHaikuShadowSkipped, shadowKey } from "./llm/haikuShadow"
 import { qwenShadowEnabled, runQwenShadow, noteQwenShadowSkipped } from "./llm/qwenShadow"
 import { deepVariableReplacer, getByPath, injectImageIntoMessages } from './utils/curlUtils';
@@ -3679,7 +3681,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     if (frontFirst !== 'trigger' && frontFirst.kind === 'token') {
       ab.dispose();
       console.log(`[LLMHelper] verbal hedge: won by ${FRONT} at ${since()}ms; other=not-started`);
-      yield* deliverUntilAbort(front, frontFirst.value);
+      yield* this.deliverWithMidAnswerReask(deliverUntilAbort(front, frontFirst.value), FRONT, userMessage, imagePaths, systemInstruction, answerSignal);
       return;
     }
     const reason = frontFirst === 'trigger' ? 'trigger' : frontFirst.kind === 'error' ? 'front-error' : 'front-empty';
@@ -3715,7 +3717,109 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     // A front that failed BEFORE the trigger (reason=front-error) is already named above, so it is not named twice.
     if (reason === 'trigger' && loser.settled?.kind === 'error') console.warn(`[LLMHelper] verbal hedge: ${loser.model} failed before its first token: ${(loser.settled.err as Error)?.message ?? String(loser.settled.err)}`);
     console.log(`[LLMHelper] verbal hedge: won by ${winner.leg.model} at ${since()}ms; other=${other}`);
-    yield* deliverUntilAbort(winner.leg, winner.value);
+    yield* this.deliverWithMidAnswerReask(deliverUntilAbort(winner.leg, winner.value), winner.leg.model, userMessage, imagePaths, systemInstruction, answerSignal);
+  }
+
+  /**
+   * fix-1119 A: the hedge's winner can die AFTER its first token — 2026-11-17 EF01: 3.5-lite sent a few words, then the SDK threw
+   * "Incomplete JSON segment at the end", and the reader kept half a sentence (the flight's only wrong answer). `delivered` can only
+   * throw after its first token (deliver holds it already). Unless the generation was stopped (a newer one, or the cap — never a model
+   * failure), the other Flash Lite is re-asked once with the same two strings; see reaskAfterMidAnswerFailure.
+   */
+  private async * deliverWithMidAnswerReask(
+    delivered: AsyncGenerator<string, void, unknown>,
+    model: string,
+    userMessage: string,
+    imagePaths: string[] | undefined,
+    systemInstruction: string,
+    answerSignal?: AbortSignal,
+  ): AsyncGenerator<string, void, unknown> {
+    let failure: unknown;
+    let lastChunkAt = Date.now();
+    try {
+      for await (const chunk of delivered) { lastChunkAt = Date.now(); yield chunk; }
+      return;
+    } catch (err) {
+      // Only the engine's generations carry an answerSignal, and only they honour ANSWER_RESTART (WhatToAnswerLLM → engine →
+      // arbiter → renderer). The typed-chat IPC path (ipcHandlers gemini-chat-stream) streams this hedge with no signal and would
+      // print the sentinel and append a second answer: it keeps today's propagation.
+      if (!answerSignal || answerSignal.aborted) throw err;
+      failure = err;
+    }
+    // QB1: the queue releases (and the next answer aborts this one) `stall` ms after the last VISIBLE token; the re-ask must show its
+    // first words inside what is left, less 2 s for its own cue block. Too little left: today's handling.
+    const stall = answerStallMs() || DEFAULT_ANSWER_STALL_MS;
+    const deadlineMs = stall - (Date.now() - lastChunkAt) - 2_000;
+    if (deadlineMs < 1_000) { console.warn(`[LLMHelper] verbal re-ask: skipped, ${Date.now() - lastChunkAt}ms since the last token of ${model} (${(failure as Error)?.message ?? String(failure)}); ending the answer as before`); throw failure; }
+    yield* this.reaskAfterMidAnswerFailure(model, failure, userMessage, imagePaths, systemInstruction, answerSignal, deadlineMs);
+  }
+
+  /**
+   * One request to the other Flash Lite (3.5-lite HIGH, 3.1-lite LOW: keyed on the model, as the hedge's legs), raced against its own
+   * first-token deadline and the generation's signal. Its first token is preceded by ANSWER_RESTART (the consumers drop what the dead
+   * stream showed) and the `(fallback)` label. A deadline, a failure or an empty stream throws the ORIGINAL error: today's handling,
+   * partial kept. A failure after the re-ask's own first token propagates: there is no second re-ask.
+   */
+  private async * reaskAfterMidAnswerFailure(
+    failedModel: string,
+    failure: unknown,
+    userMessage: string,
+    imagePaths: string[] | undefined,
+    systemInstruction: string,
+    answerSignal: AbortSignal | undefined,
+    deadlineMs: number,
+  ): AsyncGenerator<string, void, unknown> {
+    const other = failedModel === GEMINI_FLASH_FALLBACK_MODEL ? GEMINI_FLASH_MODEL : GEMINI_FLASH_FALLBACK_MODEL;
+    const why = (failure as Error)?.message ?? String(failure);
+    const t0 = Date.now();
+    const stop = new AbortController();
+    const gen = this.streamWithGeminiModel(userMessage, other, imagePaths, systemInstruction, stop.signal, other === GEMINI_FLASH_FALLBACK_MODEL ? 'HIGH' : 'LOW');
+    type Next = { kind: 'token'; value: string } | { kind: 'empty' } | { kind: 'error'; err: unknown };
+    let timer!: NodeJS.Timeout;
+    const deadline = new Promise<'deadline'>((resolve) => { timer = setTimeout(() => resolve('deadline'), deadlineMs); });
+    const ab = abortRace(answerSignal);
+    let first: Next | 'deadline' | 'abort';
+    try {
+      first = await Promise.race([
+        gen.next().then(
+          (r): Next => (r.done || !r.value ? { kind: 'empty' } : { kind: 'token', value: r.value }),
+          (err): Next => ({ kind: 'error', err }),
+        ),
+        deadline,
+        ab.promise,
+      ]);
+    } finally {
+      clearTimeout(timer);
+      ab.dispose();
+    }
+    if (first === 'abort') { stop.abort(); throwIfTimeout(answerSignal); return; }
+    if (first === 'deadline' || first.kind !== 'token') {
+      stop.abort();   // a still-pending next() rejects into the handler above: no unhandled rejection
+      const how = first === 'deadline' ? `no first token in ${deadlineMs}ms`
+        : first.kind === 'error' ? `failed: ${(first.err as Error)?.message ?? String(first.err)}` : 'ended empty';
+      console.warn(`[LLMHelper] verbal re-ask: ${other} ${how} after ${failedModel} died mid-answer (${why}); ending the answer as before`);
+      throw failure;
+    }
+    console.log(`[LLMHelper] verbal re-ask: ${failedModel} died mid-answer (${why}); ${other} restarted the answer, first token at ${Date.now() - t0}ms`);
+    const stopOnAbort = () => stop.abort();
+    answerSignal?.addEventListener('abort', stopOnAbort, { once: true });
+    try {
+      // Hand-yielded outside `yield* gen`: a consumer that stops on one of these never reaches gen's own finally, so close it here,
+      // not awaited (it is parked at its first yield: the close aborts at once) — the deliver() pattern above.
+      let delivered = false;
+      try {
+        yield ANSWER_RESTART;
+        // Label carries no "_" — consumers match /__model_source:([^_]+)__/; "(fallback)" is the switch WhatToAnswerLLM re-announces.
+        yield `__model_source:${other} (fallback)__`;
+        yield first.value;
+        delivered = true;
+      } finally {
+        if (!delivered) gen.return(undefined);
+      }
+      yield* gen;
+    } finally {
+      answerSignal?.removeEventListener('abort', stopOnAbort);
+    }
   }
 
   /**

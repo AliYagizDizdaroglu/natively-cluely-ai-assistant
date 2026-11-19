@@ -7,6 +7,13 @@
  */
 const SENTINEL_CHUNK = /^__model_source:[^_]*__$/;
 
+/**
+ * fix-1119 A: one whole chunk, yielded by LLMHelper when the answer model died mid-answer and the other Flash Lite was re-asked
+ * with the same strings: what was streamed before it is void. WhatToAnswerLLM runs a fresh filter chain after it, cutAtWordBudget
+ * restarts its count, IntelligenceEngine restarts the answer in place. Never shown, never counted as a token.
+ */
+export const ANSWER_RESTART = '__answer_restart__';
+
 /** Observe a token stream without altering it: first non-empty token time, and the first 120 characters. */
 export async function* tapFirstToken(
     stream: AsyncGenerator<string>,
