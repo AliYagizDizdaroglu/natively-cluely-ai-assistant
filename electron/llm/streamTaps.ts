@@ -23,7 +23,7 @@ export async function* tapFirstToken(
 ): AsyncGenerator<string> {
     let first = true, head = '', headSent = false;
     for await (const chunk of stream) {
-        const isSentinel = SENTINEL_CHUNK.test(chunk);
+        const isSentinel = SENTINEL_CHUNK.test(chunk) || chunk === ANSWER_RESTART;
         if (first && chunk.length > 0 && !isSentinel) { first = false; onFirst(Date.now() - t0); }
         if (!headSent && !isSentinel) {
             head += chunk;

@@ -11,6 +11,7 @@
 
 import * as fs from "fs";
 import * as path from "path";
+import { ANSWER_RESTART } from "./streamTaps";
 
 const DIAG_LOG = path.join(process.cwd(), "verbal-diag.log");
 function diagLog(msg: string) {
@@ -942,6 +943,9 @@ export async function* cutAtWordBudget(
     let probe = '';
     for await (let chunk of source) {
         if (SENTINEL_CHUNK.test(chunk)) { yield chunk; continue; } // not words — leaves carry/inWord alone
+        // fix-1119 A: the answer restarted (LLMHelper re-asked after a mid-answer death): what was streamed is void, so is the tail
+        // held for a sentence end; the count, and the one budget line, measure the answer the reader ends with.
+        if (chunk === ANSWER_RESTART) { emitted = 0; inWord = false; mode = 'stream'; carry = ''; decided = false; payload = false; probe = ''; yield chunk; continue; }
         if (!decided) {
             const head = (probe += chunk).trimStart();
             if (head === '' || head === '{') continue;
