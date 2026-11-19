@@ -41,8 +41,8 @@ export function createRouterWiring(deps: WiringDeps) {
 
     // The three payloads are today's (main.ts suggested_answer_token / suggested_answer / _source), plus turnId/origin
     // only when the engine gave a turnId.
-    onToken(token: string, question: string, confidence: number, replace?: boolean, cues?: string[], turnId?: number): void {
-      arbiter.forward({ ch: 'token', p: { token, question, confidence, replace: replace === true, ...(cues ? { cues } : {}), ...pipelineTag(turnId) } });
+    onToken(token: string, question: string, confidence: number, replace?: boolean, cues?: string[], turnId?: number, restart?: boolean): void {
+      arbiter.forward({ ch: 'token', p: { token, question, confidence, replace: replace === true, ...(cues ? { cues } : {}), ...pipelineTag(turnId), ...(restart ? { restart: true as const } : {}) } });
     },
     onFinal(answer: string, question: string, confidence: number, replace?: boolean, turnId?: number): void {
       arbiter.forward({ ch: 'final', p: { answer, question, confidence, replace: replace === true, ...pipelineTag(turnId) } });

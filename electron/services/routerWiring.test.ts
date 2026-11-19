@@ -99,6 +99,13 @@ describe('engine listeners build today\'s payloads plus turnId/origin', () => {
     expect(p).toEqual({ token: 'hi', question: 'q?', confidence: 0.9, replace: false });
     expect(Object.keys(p)).toEqual(['token', 'question', 'confidence', 'replace']);
   });
+  it('fix-1119 A: onToken with restart=true adds restart:true; without it the key is absent', () => {
+    const { w, calls } = setup();
+    w.onToken('hi', 'q?', 0.9, false, undefined, 7, true);
+    expect(calls[0][1].p).toEqual({ token: 'hi', question: 'q?', confidence: 0.9, replace: false, turnId: 7, origin: 'pipeline', restart: true });
+    w.onToken('hi', 'q?', 0.9, false, undefined, 7);
+    expect(Object.keys(calls[1][1].p)).not.toContain('restart');
+  });
   it('onFinal: with and without a turnId', () => {
     const { w, calls } = setup();
     w.onFinal('ans', 'q', 1, undefined, 2);

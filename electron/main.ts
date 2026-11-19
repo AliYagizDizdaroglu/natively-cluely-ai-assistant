@@ -2769,9 +2769,9 @@ export class AppState {
       this.routerWiring.onFinal(answer, question, confidence, replace, turnId)
     })
 
-    this.intelligenceManager.on('suggested_answer_token', (token: string, question: string, confidence: number, replace?: boolean, cues?: string[], turnId?: number) => {
-      // `cues` rides the first prose token of a stream that opened with a cue block (cue mode).
-      this.routerWiring.onToken(token, question, confidence, replace, cues, turnId)
+    this.intelligenceManager.on('suggested_answer_token', (token: string, question: string, confidence: number, replace?: boolean, cues?: string[], turnId?: number, restart?: boolean) => {
+      // `cues` rides the first prose token of a stream that opened with a cue block (cue mode); `restart` (fix-1119 A) the first token of a re-asked answer.
+      this.routerWiring.onToken(token, question, confidence, replace, cues, turnId, restart)
       if (turnId != null) this.answerQueue?.token(turnId)   // QB1: the stall bound counts from the last token
     })
 
