@@ -864,3 +864,44 @@ describe('RouterArbiter: eviction bounds the turn map by age, dispatched or not'
     expect(h.sent.length).toBe(before);
   });
 });
+
+describe('RouterArbiter: fix-1119 A restart (same generation, re-asked after a mid-answer death)', () => {
+  it('Live shown: the shadow capture and the history hold the re-ask only (the dead stream\'s text is void)', () => {
+    const h = boot();
+    dispatch(h);
+    h.go(Q + 300); h.a.forward(src(1, 'gemini')); h.a.forward(tok(1, 'Half ')); h.a.forward(tok(1, 'Whole.', { restart: true }));
+    h.a.forward(fin(1, 'Whole.')); h.a.forward(end(1));
+    const liveFull = `Docker is ${words(40)}`;
+    h.go(Q + 800); h.a.routerTurn(rt(1, 'Docker is ', Q + 800));
+    h.go(Q + 1500); h.a.routerTurn(rt(1, liveFull, Q + 800));
+    h.go(Q + 2500); h.a.routerTurn(rt(1, liveFull, Q + 800, done(Q + 2500)));
+    const shadow = caps(h).find((c) => c.kind === 'shadow');
+    expect(shadow.text).toBe('Whole.');
+    expect(h.sent.every((o) => o.ch === 'source' ? o.label === LIVE_LABEL : o.p.origin === 'live')).toBe(true);
+  });
+
+  it('pipeline shown (pin): the restart token is forwarded with restart:true; no stale end is expected; one line after the completed end', () => {
+    const h = boot();
+    h.a.setRouterUp(false, Q - 3000);
+    dispatch(h);
+    h.a.forward(src(1, 'gemini')); h.a.forward(tok(1, 'Half '));
+    h.a.forward(src(1, 'gemini-other (fallback)')); h.a.forward(tok(1, 'Whole.', { restart: true }));
+    h.a.forward(fin(1, 'Whole.')); h.a.forward(hist(1, 'Whole.')); h.a.forward(end(1, 'completed'));
+    h.a.turnClosed(1, Q + 3000);
+    expect(sigs(h)).toEqual(['src:gemini@1', 'tok:Half |pipeline@1', 'src:gemini-other (fallback)@1', 'tok:Whole.|pipeline@1', 'fin:Whole.|pipeline@1']);
+    expect((h.sent[3] as { p: { restart?: boolean } }).p.restart).toBe(true);
+    expect(h.diag.filter((l) => l.startsWith('[Router] end dropped'))).toEqual([]);
+    expect(lines(h)).toHaveLength(1);
+    expect(h.history.map((x) => x.text)).toEqual(['Whole.']);
+  });
+
+  it('decision pending: the dead stream\'s held tokens are dropped at the restart; the release shows the re-ask only, with no restart flag (nothing was on screen)', () => {
+    const h = boot();
+    dispatch(h);
+    h.a.forward(src(1, 'gemini')); h.a.forward(tok(1, 'Half ')); h.a.forward(tok(1, 'more '));
+    h.a.forward(tok(1, 'Whole.', { restart: true })); h.a.forward(fin(1, 'Whole.')); h.a.forward(end(1));
+    h.go(Q + 600); h.a.routerTurn(rt(1, 'hard', Q + 600, done(Q + 600)));
+    expect(sigs(h)).toEqual(['src:gemini@1', 'tok:Whole.|pipeline@1', 'fin:Whole.|pipeline@1']);
+    expect((h.sent[1] as { p: { restart?: boolean } }).p.restart).toBeUndefined();
+  });
+});

@@ -9,7 +9,7 @@ export type QSrc = 'vad' | 'final';
 export type Origin = 'live' | 'pipeline';
 export type RouterEndKind = 'generationComplete' | 'turnComplete' | 'interrupted' | 'closed' | 'cap';
 export interface RouterTurnIn { seq: number; text: string; firstTextAt: number; completed: boolean; endKind?: RouterEndKind; endedAt?: number; afterComplete?: boolean }
-export interface TokenPayload { token: string; question: string; confidence: number; replace: boolean; cues?: string[]; turnId?: number; origin?: Origin; append?: true; label?: '(full answer)' }
+export interface TokenPayload { token: string; question: string; confidence: number; replace: boolean; cues?: string[]; turnId?: number; origin?: Origin; append?: true; label?: '(full answer)'; restart?: true }
 export interface FinalPayload { answer: string; question: string; confidence: number; replace: boolean; turnId?: number; origin?: Origin; append?: true }
 export type Outbound = { ch: 'token'; p: TokenPayload } | { ch: 'final'; p: FinalPayload } | { ch: 'source'; label: string; turnId?: number };
 export type PipelineIn =
@@ -334,6 +334,7 @@ export class RouterArbiter {
     switch (ev.ch) {
       case 'source': t.pipeSource = ev.label; this.route(t, ev); break;
       case 'token': {
+        if (ev.p.restart) this.onRestart(t);   // fix-1119 A: before the replace check — a restart is not a supersede
         if (ev.p.replace) this.onSupersede(t);
         if (ev.p.token === '' && !ev.p.replace && !ev.p.cues?.length) break;   // filtered away: nothing to hold or show; cues must survive
         if (ev.p.token !== '') {
@@ -366,11 +367,23 @@ export class RouterArbiter {
     const app = t.mode === 'appended' ? ({ append: true, replace: false } as const) : {};   // an append never replaces the Live bubble
     // fix4 (R2): replace:true overwrites the previous bubble, so it is kept only when this turn already has visible text
     if (!t.visible && (o.ch === 'token' || o.ch === 'final') && o.p.replace) o = { ...o, p: { ...o.p, replace: false } } as Outbound;
+    // fix-1119 A: as fix4 for replace: a restart rewrites the bubble, so only a turn that has shown text keeps it
+    if (!t.visible && o.ch === 'token' && o.p.restart) { const { restart: _r, ...p } = o.p; o = { ch: 'token', p }; }
     if (o.ch === 'source') this.emit(t, { ch: 'source', label: o.label, turnId: t.id });
     else if (o.ch === 'token') {
       if (label) t.appendLabelPending = false;
       this.emit(t, { ch: 'token', p: { ...o.p, turnId: t.id, origin: 'pipeline', ...app, ...(label ? { label: '(full answer)' as const } : {}) } });
     } else this.emit(t, { ch: 'final', p: { ...o.p, turnId: t.id, origin: 'pipeline', ...app } });
+  }
+
+  /**
+   * fix-1119 A: the pipeline stream restarted in place — LLMHelper re-asked the other Flash Lite after the answer model died
+   * mid-answer. Same generation, so unlike a supersede no stale end is coming (staleEnds untouched) and a Live display is not
+   * stopped. What the stream said so far is void: its text, and its held tokens/final (sources kept, the label may be pending).
+   */
+  private onRestart(t: Turn): void {
+    t.pipeText = ''; t.finalText = null;
+    t.held = t.held.filter((o) => o.ch === 'source');
   }
 
   /** Item 13, case E: runs when a token with replace:true arrives, before the token itself is routed. */
