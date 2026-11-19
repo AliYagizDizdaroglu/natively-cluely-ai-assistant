@@ -43,6 +43,9 @@ export function logSince(file, from, to) {
 
 const norm = (s) => new Set((String(s).toLowerCase().match(/[a-z0-9]+/g) || []).filter((w) => w.length > 3));
 
+/** The number of distinct content words (len > 3) — the unit `overlap` counts in. */
+export const contentWordCount = (s) => norm(s).size;
+
 /** Fraction of a's content words (len > 3) present in b. 0 when a has none. */
 export function overlap(a, b) {
     const A = norm(a), B = norm(b);
