@@ -13,6 +13,7 @@ import {
 } from './llm';
 import { getAnswerShapeGuidance, IntentResult } from './llm/IntentClassifier';
 import { NO_ANSWER_SENTINEL } from './llm/WhatToAnswerLLM';
+import { ANSWER_RESTART } from './llm/streamTaps';
 import { pinSettledQuestion } from './llm/lastInterviewerTurn';
 import { withParentExchange } from './llm/followUpParent';
 import { earlierQuestionEnabled, buildEarlierQuestion, interviewerLinesBefore } from './llm/earlierQuestion';
@@ -50,7 +51,7 @@ function detectRefinementIntent(userText: string): { isRefinement: boolean; inte
 export interface IntelligenceModeEvents {
     'assist_update': (insight: string) => void;
     'suggested_answer': (answer: string, question: string, confidence: number, replace?: boolean, turnId?: number) => void;
-    'suggested_answer_token': (token: string, question: string, confidence: number, replace?: boolean, cues?: string[], turnId?: number) => void;
+    'suggested_answer_token': (token: string, question: string, confidence: number, replace?: boolean, cues?: string[], turnId?: number, restart?: boolean) => void;
     'suggested_answer_source': (label: string, turnId?: number) => void;
     /**
      * Fired from a finally on every exit of runWhatShouldISay that carries a turnId (plan rev 2 I2). `generationId` is the
@@ -509,6 +510,14 @@ export class IntelligenceEngine extends EventEmitter {
             // replaced" from "this streaming message is the replacement I already started" —
             // only the FIRST token of a replacing stream may say so.
             let firstReplaceToken = options.replaceAnswer === true;
+            // fix-1119 A: set by ANSWER_RESTART; the next visible token restarts the answer in place (a 7th argument, true — every other
+            // token keeps today's six).
+            let restartNext = false;
+            const emitToken = (text: string, replace: boolean, cues: string[] | undefined) => {
+                if (!restartNext) { this.emit('suggested_answer_token', text, question || 'inferred', confidence, replace, cues, options.turnId ?? undefined); return; }
+                restartNext = false;
+                this.emit('suggested_answer_token', text, question || 'inferred', confidence, replace, cues, options.turnId ?? undefined, true);
+            };
 
             for await (const token of stream) {
                 if (this.currentGenerationId !== generationId) {
@@ -518,6 +527,16 @@ export class IntelligenceEngine extends EventEmitter {
                     await stream.return(undefined);
                     streamAborted = true;
                     break;
+                }
+                // fix-1119 A: the answer model died mid-answer and LLMHelper re-asked the other Flash Lite: what was shown is void. History,
+                // the final event and `[Answer] full:` hold the re-ask's answer only; its cues arrive after this sentinel. Nothing visible
+                // yet (review I3): the next token is an ordinary first token, so no restart flag.
+                if (token === ANSWER_RESTART) {
+                    console.log(`[IntelligenceEngine] answer restarted turn=${options.turnId ?? 'none'}: ${fullAnswer.length} chars of the dead stream dropped`);
+                    restartNext = fullAnswer !== '';
+                    fullAnswer = '';
+                    pendingCues = null;
+                    continue;
                 }
                 // Intercept model source sentinel — may be merged with content by filter chain
                 // so use regex replace rather than exact startsWith/endsWith check.
@@ -531,7 +550,7 @@ export class IntelligenceEngine extends EventEmitter {
                     const cues = pendingCues ?? undefined;
                     pendingCues = null;
                     disarmCap();   // a visible token is out: the cap never cuts a streaming answer
-                    this.emit('suggested_answer_token', stripped, question || 'inferred', confidence, replace, cues, options.turnId ?? undefined);
+                    emitToken(stripped, replace, cues);
                     fullAnswer += stripped;
                     continue;
                 }
@@ -540,7 +559,7 @@ export class IntelligenceEngine extends EventEmitter {
                 const cues = pendingCues ?? undefined;
                 pendingCues = null;
                 disarmCap();   // a visible token is out: the cap never cuts a streaming answer
-                this.emit('suggested_answer_token', token, question || 'inferred', confidence, replace, cues, options.turnId ?? undefined);
+                emitToken(token, replace, cues);
                 fullAnswer += token;
             }
             // R16b: a newer generation ended the stream with no further token (its signal stopped the request); nothing is left to say.
