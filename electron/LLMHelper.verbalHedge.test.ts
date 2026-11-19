@@ -511,4 +511,57 @@ describe('the verbal hedge races gemini-3.5-flash-lite against gemini-3.1-flash-
             log.mockRestore();
         }
     });
+
+    // fix-1119 B: 8 of the 10 `other=failed` lines on 2026-11-17 named no reason — the loser failed AFTER the trigger, a path
+    // that logged only `other=failed`. The pre-trigger front error (reason=front-error) is already named once, before the back starts.
+    it('fix-1119 B1: front fails after the trigger, back wins: the warn names the front and its error', async () => {
+        plan.push({ after: 3000, error: '503 late front' }, { after: 1000, chunks: ['Back answered.'] });
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            const out = drain(technical(new LLMHelper('fake-gemini-key')));
+            await vi.advanceTimersByTimeAsync(4000);
+            await out;
+            const warns = warn.mock.calls.map((c) => c.join(' '));
+            const named = warns.filter((l) => l.includes('failed before its first token'));
+            expect(named).toHaveLength(1);
+            expect(named[0]).toMatch(/^\[LLMHelper\] verbal hedge: gemini-3\.5-flash-lite failed before its first token: .*503 late front/);
+            expect(log.mock.calls.map((c) => c.join(' ')).find((l) => l.includes('won by'))).toMatch(/won by gemini-3\.1-flash-lite at \d+ms; other=failed/);
+        } finally {
+            log.mockRestore();
+            warn.mockRestore();
+        }
+    });
+
+    it('fix-1119 B2: back fails, front wins after the trigger: the warn names the back and its error', async () => {
+        plan.push({ after: 7000, chunks: ['Front answered late.'] }, { error: '503 back' });
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            const out = drain(technical(new LLMHelper('fake-gemini-key')));
+            await vi.advanceTimersByTimeAsync(7000);
+            await out;
+            const named = warn.mock.calls.map((c) => c.join(' ')).filter((l) => l.includes('failed before its first token'));
+            expect(named).toHaveLength(1);
+            expect(named[0]).toMatch(/^\[LLMHelper\] verbal hedge: gemini-3\.1-flash-lite failed before its first token: .*503 back/);
+        } finally {
+            log.mockRestore();
+            warn.mockRestore();
+        }
+    });
+
+    it('fix-1119 B3 (control): a front that fails before the trigger is named exactly once', async () => {
+        plan.push({ error: '503 front' }, ['Back answered after the front failed.']);
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            const out = drain(technical(new LLMHelper('fake-gemini-key')));
+            await vi.advanceTimersByTimeAsync(1);
+            await out;
+            expect(warn.mock.calls.map((c) => c.join(' ')).filter((l) => l.includes('failed before its first token'))).toHaveLength(1);
+        } finally {
+            log.mockRestore();
+            warn.mockRestore();
+        }
+    });
 });

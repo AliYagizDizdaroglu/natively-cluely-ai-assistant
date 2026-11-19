@@ -3711,6 +3711,9 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     // genuinely done (failed or empty) is left alone.
     const other = loser.settled?.kind === 'error' ? 'failed' : loser.settled?.kind === 'empty' ? 'empty' : 'aborted';
     if (loser.settled?.kind !== 'error' && loser.settled?.kind !== 'empty') loser.stop.abort();   // its pending next() rejects into `first` (already caught): no unhandled rejection
+    // fix-1119 B: a loser that failed after the trigger was recorded only as `other=failed` (8 of 10 on 2026-11-17 had no reason).
+    // A front that failed BEFORE the trigger (reason=front-error) is already named above, so it is not named twice.
+    if (reason === 'trigger' && loser.settled?.kind === 'error') console.warn(`[LLMHelper] verbal hedge: ${loser.model} failed before its first token: ${(loser.settled.err as Error)?.message ?? String(loser.settled.err)}`);
     console.log(`[LLMHelper] verbal hedge: won by ${winner.leg.model} at ${since()}ms; other=${other}`);
     yield* deliverUntilAbort(winner.leg, winner.value);
   }
