@@ -333,3 +333,38 @@ describe('graderPromptVersion (the comparability stamp)', () => {
         expect(graderPromptVersion()).toBe(graderPromptVersion(RUBRIC));
     });
 });
+
+describe('pairAnswers with the answer queue (a queued turn waits for the one in flight)', () => {
+    const d = (iso: string, anchor: string) => `${iso} [LOG] [Main] dispatch: answer source=whisper anchor="${anchor}" verdict=match`;
+    const l = (iso: string, rest: string) => `${iso} [LOG] ${rest}`;
+    const D1 = d('2026-09-04T08:00:16.000Z', 'What is the difference between a docker image and a container?');
+    const D2 = d('2026-09-04T08:00:45.000Z', 'Why do docker layers matter for build times?');
+
+    it('gives a late full to the turn that was in flight, not to the queued dispatch that cut its window', () => {
+        const log = [
+            D1,
+            D2,
+            l('2026-09-04T08:00:45.001Z', '[Main] answer queue: wait turn=2 behind=1'),
+            l('2026-09-04T08:00:46.500Z', '[Answer] full: "first answer, late"'),
+            l('2026-09-04T08:00:46.502Z', '[Main] answer queue: start turn=2 waitedMs=1500'),
+            l('2026-09-04T08:00:46.510Z', '[Answer] full: "second answer"'),
+        ].join('\n');
+        expect(pairAnswers(log, timeline).map((p) => [p.id, p.answer])).toEqual([['W01', 'first answer, late'], ['W02', 'second answer']]);
+    });
+
+    it('a wait that is dropped takes no full and does not cut its predecessor window', () => {
+        const log = [
+            D1,
+            D2,
+            l('2026-09-04T08:00:45.001Z', '[Main] answer queue: wait turn=2 behind=1'),
+            l('2026-09-04T08:00:46.000Z', '[Answer] full: "first answer, late"'),
+            l('2026-09-04T08:00:46.100Z', '[Main] answer queue: dropped turn=2 reason=superseded'),
+        ].join('\n');
+        expect(pairAnswers(log, timeline).map((p) => [p.id, p.answer])).toEqual([['W01', 'first answer, late'], ['W02', null]]);
+    });
+
+    it('without any queue line the pairing is the old one (a full after the next dispatch goes to the next)', () => {
+        const log = [D1, D2, l('2026-09-04T08:00:46.000Z', '[Answer] full: "only"')].join('\n');
+        expect(pairAnswers(log, timeline).map((p) => [p.id, p.answer])).toEqual([['W01', null], ['W02', 'only']]);
+    });
+});
