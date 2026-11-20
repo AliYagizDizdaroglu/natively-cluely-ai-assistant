@@ -96,22 +96,26 @@ export function pairAnswers(debugLog, timeline) {
     // The answer queue (bundle-2) serializes answers: a dispatch that logs `answer queue: wait turn=N`
     // produces its full line only after `answer queue: start turn=N`, while the full line of the turn
     // it waited behind may land in between. So a queued dispatch's window opens at its start line, and
-    // one that never starts (dropped/merged) takes no full and does not cut its predecessor's window.
+    // one that never starts (dropped; a merged turn still logs its start later) takes no full and does
+    // not cut its predecessor's window. Membership is by LOG POSITION (several lines can share one
+    // millisecond); the 60 s cap counts from the effective start.
     // Logs with no queue lines (every run before bundle-2) get effStart = dispatch time, as before.
     const waits = [...debugLog.matchAll(/^(\S+) \[LOG\] \[Main\] answer queue: wait turn=(\d+) behind=/gm)].map((m) => ({ idx: m.index, turn: m[2] }));
+    const droppeds = [...debugLog.matchAll(/^(\S+) \[LOG\] \[Main\] answer queue: dropped turn=(\d+)/gm)].map((m) => ({ idx: m.index, turn: m[2] }));
     const starts = [...debugLog.matchAll(/^(\S+) \[LOG\] \[Main\] answer queue: start turn=(\d+) waitedMs=/gm)].map((m) => ({ idx: m.index, at: Date.parse(m[1]), turn: m[2] }));
     for (const d of dispatches) {
-        d.effStart = d.at; d.bounds = true;
+        d.effStart = d.at; d.effIdx = d.idx; d.bounds = true;
         const nextAny = all.find((x) => x.idx > d.idx)?.idx ?? Infinity;
         const w = waits.find((x) => x.idx > d.idx && x.idx < nextAny);
         if (!w) continue;
-        const st = starts.find((x) => x.idx > w.idx && x.turn === w.turn);
-        if (st) d.effStart = st.at; else { d.effStart = null; d.bounds = false; }
+        const dropIdx = droppeds.find((x) => x.idx > w.idx && x.turn === w.turn)?.idx ?? Infinity;
+        const st = starts.find((x) => x.idx > w.idx && x.idx < dropIdx && x.turn === w.turn);
+        if (st) { d.effStart = st.at; d.effIdx = st.idx; } else { d.effStart = null; d.bounds = false; }
     }
     const extendsList = all.filter((d) => d.action === 'extend');
     const supersedeList = all.filter((d) => d.action === 'supersede');
     const fulls = [...debugLog.matchAll(/^(\S+) \[LOG\] \[Answer\] full: (".*")$/gm)]
-        .map((m) => ({ at: Date.parse(m[1]), text: JSON.parse(m[2]) }));
+        .map((m) => ({ idx: m.index, at: Date.parse(m[1]), text: JSON.parse(m[2]) }));
     // Answers pair with the first full line in their window (bounded by the next
     // answer dispatch). An extend (main.ts: the fuller sentence of a question
     // already answered from its head) then takes the first full line after it
@@ -125,8 +129,8 @@ export function pairAnswers(debugLog, timeline) {
     };
     const pairs = dispatches.map((d, i) => {
         const nextBound = dispatches.slice(i + 1).find((x) => x.bounds);
-        const end = Math.min(nextBound?.effStart ?? Infinity, d.at + 60_000);
-        const full = d.effStart == null ? null : fulls.find((f) => f.at >= d.effStart && f.at < end) ?? null;
+        const endIdx = nextBound?.effIdx ?? Infinity;
+        const full = d.effStart == null ? null : fulls.find((f) => f.idx > d.effIdx && f.idx < endIdx && f.at < d.effStart + 60_000) ?? null;
         if (full) taken.add(full);
         let best = null, bestOv = 0;
         for (const it of items) {

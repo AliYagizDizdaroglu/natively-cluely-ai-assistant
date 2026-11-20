@@ -363,6 +363,57 @@ describe('pairAnswers with the answer queue (a queued turn waits for the one in 
         expect(pairAnswers(log, timeline).map((p) => [p.id, p.answer])).toEqual([['W01', 'first answer, late'], ['W02', null]]);
     });
 
+    it('orders by log position when the predecessor full, its end and the next start share one timestamp', () => {
+        const T = '2026-09-04T08:00:46.500Z';
+        const log = [
+            D1, D2,
+            l('2026-09-04T08:00:45.001Z', '[Main] answer queue: wait turn=2 behind=1'),
+            l(T, '[Answer] full: "first answer, late"'),
+            l(T, '[IntelligenceEngine] answer end turn=1 kind=completed'),
+            l(T, '[Main] answer queue: start turn=2 waitedMs=1500'),
+            l(T, '[Answer] full: "second answer"'),
+        ].join('\n');
+        expect(pairAnswers(log, timeline).map((p) => [p.id, p.answer])).toEqual([['W01', 'first answer, late'], ['W02', 'second answer']]);
+    });
+
+    it('counts the 60 s cap from the queue start, not from the dispatch', () => {
+        const log = [
+            D1, D2,
+            l('2026-09-04T08:00:45.001Z', '[Main] answer queue: wait turn=2 behind=1'),
+            l('2026-09-04T08:00:46.000Z', '[Answer] full: "first answer, late"'),
+            l('2026-09-04T08:01:25.000Z', '[Main] answer queue: start turn=2 waitedMs=40000'),
+            l('2026-09-04T08:01:55.000Z', '[Answer] full: "second answer"'),
+        ].join('\n');
+        expect(pairAnswers(log, timeline).map((p) => [p.id, p.answer])).toEqual([['W01', 'first answer, late'], ['W02', 'second answer']]);
+    });
+
+    it('does not take a start of the same turn that comes after a dropped line', () => {
+        const log = [
+            D1, D2,
+            l('2026-09-04T08:00:45.001Z', '[Main] answer queue: wait turn=2 behind=1'),
+            l('2026-09-04T08:00:46.000Z', '[Main] answer queue: dropped turn=2 reason=superseded'),
+            l('2026-09-04T08:00:47.000Z', '[Main] answer queue: start turn=2 waitedMs=2000'),
+            l('2026-09-04T08:00:48.000Z', '[Answer] full: "stray"'),
+        ].join('\n');
+        expect(pairAnswers(log, timeline).map((p) => [p.id, p.answer])).toEqual([['W01', 'stray'], ['W02', null]]);
+    });
+
+    it('chains two consecutive waits (three dispatches)', () => {
+        const D3 = d('2026-09-04T08:00:55.000Z', 'Look at the problem on screen and walk me through it.');
+        const log = [
+            D1, D2,
+            l('2026-09-04T08:00:45.001Z', '[Main] answer queue: wait turn=2 behind=1'),
+            D3,
+            l('2026-09-04T08:00:55.001Z', '[Main] answer queue: wait turn=3 behind=2'),
+            l('2026-09-04T08:00:56.000Z', '[Answer] full: "a1"'),
+            l('2026-09-04T08:00:56.001Z', '[Main] answer queue: start turn=2 waitedMs=11000'),
+            l('2026-09-04T08:00:57.000Z', '[Answer] full: "a2"'),
+            l('2026-09-04T08:00:57.001Z', '[Main] answer queue: start turn=3 waitedMs=2000'),
+            l('2026-09-04T08:00:58.000Z', '[Answer] full: "a3"'),
+        ].join('\n');
+        expect(pairAnswers(log, timeline).map((p) => [p.id, p.answer])).toEqual([['W01', 'a1'], ['W02', 'a2'], ['C01', 'a3']]);
+    });
+
     it('without any queue line the pairing is the old one (a full after the next dispatch goes to the next)', () => {
         const log = [D1, D2, l('2026-09-04T08:00:46.000Z', '[Answer] full: "only"')].join('\n');
         expect(pairAnswers(log, timeline).map((p) => [p.id, p.answer])).toEqual([['W01', null], ['W02', 'only']]);
