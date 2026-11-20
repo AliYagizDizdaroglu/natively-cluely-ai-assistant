@@ -1,4 +1,5 @@
 import type { TurnDecision } from './interviewerTurn';
+import { isFragment } from './questionShape';
 
 /** The subset of main.ts's DetectionInput a turn keeps from the detections that marked it. */
 export interface MarkedDetection { question: string; intent: 'verbal' | 'coding' | 'behavioral'; source: 'live' | 'whisper'; anchor?: string; verdict: 'match' | 'paraphrase' | 'replaced' | 'unverifiable' }
@@ -11,8 +12,13 @@ export function pickTurnDetection<T extends MarkedDetection>(current: T | null, 
 }
 
 /** The DetectionInput the turn's dispatch/supersede sends through dispatchDetection. `turnId` is the machine turn's id, captured here at dispatch (spec 2026-10-03 §3.1): the answer call's ledger key and the only path that gets an EARLIER QUESTION block. */
-export function turnDispatchInput<T extends MarkedDetection>(base: T, d: Extract<TurnDecision, { kind: 'dispatch' | 'supersede' }>, turnId: number | null): T & { anchor: string; liveTexts: string[]; turnDispatch: true; resolving: true; turnId?: number } {
-    return { ...base, question: d.text, anchor: d.text, liveTexts: d.live, turnDispatch: true, resolving: true, ...(turnId != null ? { turnId } : {}) };
+export function turnDispatchInput<T extends MarkedDetection>(base: T, d: Extract<TurnDecision, { kind: 'dispatch' | 'supersede' }>, turnId: number | null): T & { anchor: string; liveTexts: string[]; turnDispatch: true; resolving: true; textFromLive: boolean; turnId?: number } {
+    return { ...base, question: d.text, anchor: d.text, liveTexts: d.live, turnDispatch: true, resolving: true, textFromLive: d.fromLive, ...(turnId != null ? { turnId } : {}) };
+}
+
+/** R36 round 3: a Live claim under 4 words is never admitted. It does not apply to a turn dispatch whose text is the interviewer's own STT finals (textFromLive === false): that text is not a Live claim, whichever ear marked the turn first (EF06). */
+export function dropsAsLiveFragment(d: { source: 'live' | 'whisper'; followUp?: boolean; question: string; turnDispatch?: boolean; textFromLive?: boolean }): boolean {
+    return d.source === 'live' && !d.followUp && isFragment(d.question) && !(d.turnDispatch === true && d.textFromLive === false);
 }
 
 /** D2: how long after an absorbed final its own whisper chip may still arrive: detect latency over 4826 calls p50 561 ms, p99 1926, p99.9 3274, max 8016; a 1.5 s debounce + 3.3 s fits, a detection slower than ~3.5 s still marks (M4: tag the chip with its final's id to remove the window). */

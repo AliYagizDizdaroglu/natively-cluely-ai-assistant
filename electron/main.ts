@@ -237,6 +237,8 @@ interface DetectionInput {
   liveTexts?: string[];
   /** The turn's own dispatch/supersede, arriving through actOnTurn — skips dispatchDetection's marking block. */
   turnDispatch?: true;
+  /** Turn dispatch/supersede only: the turn's text came from Live (true) or from the STT finals (false). */
+  textFromLive?: boolean;
   /** Set on a turn dispatch/supersede: the machine turn's id at dispatch (spec 2026-10-03 §3.1) — runWhatShouldISay's ledger key; absent on every other path, which then gets no EARLIER QUESTION block. */
   turnId?: number;
   /** A short follow-up the Live ear reported after a recent answer ("Why that one?"): exempt from the under-4-words fragment drop, and carried onto the turn's dispatch. */
@@ -270,7 +272,7 @@ import { isSmallTalk } from './services/smallTalk'
 import { resolveSttProvider } from './services/sttProviderOverride'
 import { createEnergyVad, EnergyVad } from './audio/energyVad'
 import { createInterviewerTurn, turnConstantsFromEnv, turnReviveEnabled, describeTurnReviveAtStartup, InterviewerTurn, TurnDecision } from './services/interviewerTurn'
-import { pickTurnDetection, turnDispatchInput, isLateFinalChip } from './services/turnDispatch'
+import { pickTurnDetection, turnDispatchInput, isLateFinalChip, dropsAsLiveFragment } from './services/turnDispatch'
 import { createAnswerQueue, type AnswerQueue } from './services/answerQueue'
 import {
   turnSealEnabled, turnRescueEnabled, lateEchoParaphraseEnabled, describeLateEchoParaphraseAtStartup, answerQueueEnabled, answerStallMs, answerStartStallMs,
@@ -2238,7 +2240,7 @@ export class AppState {
     // A Live claim under 4 words is never worth admitting, holding, or
     // answering (R36 round 3). Text-shape only, checked before the reconcile
     // verdict is trusted, regardless of mode or resolving.
-    if (d.source === 'live' && !d.followUp && isFragment(d.question)) {
+    if (dropsAsLiveFragment(d)) {
       const anchorLog = JSON.stringify((d.anchor ?? d.question).slice(0, 80));
       console.log(`[Main] dispatch: drop source=live anchor=${anchorLog} verdict=fragment question=${JSON.stringify(d.question)}`);
       return;

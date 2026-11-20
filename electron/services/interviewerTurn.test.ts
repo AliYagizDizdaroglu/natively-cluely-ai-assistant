@@ -505,3 +505,27 @@ describe('speechEnd() (plan Task 7, spec §4.3 Q)', () => {
         expect(turn.speechEnd()).toBeNull();
     });
 });
+
+describe('interviewerTurn — a 3-word STT final marked first by the Live ear', () => {
+    it('dispatches with fromLive false (text is the STT final)', () => {
+        const turn = createInterviewerTurn();
+        turn.speech(true, T);
+        turn.detected('live', T + 500);
+        turn.final("What's the downside?", T + 2000);
+        turn.speech(false, T + 1800);
+        const d = drain(turn, T + 2000, T + 6000).map((x) => x.d).find((x) => x.kind === 'dispatch');
+        expect(d).toMatchObject({ kind: 'dispatch', text: "What's the downside?", finals: 1, fromLive: false });
+    });
+    it('a supersede over finals carries fromLive false', () => {
+        const turn = createInterviewerTurn();
+        turn.speech(true, T);
+        turn.final('When would you reach for a service mesh in an ML serving stack?', T + 3000);
+        turn.detected('whisper', T + 3400);
+        turn.speech(false, T + 3200);
+        expect(turn.tick(T + 4400).kind).toBe('dispatch');
+        turn.speech(true, T + 5000);
+        turn.final('And when would you not?', T + 7000);
+        turn.speech(false, T + 6500);
+        expect(turn.tick(T + 7700)).toMatchObject({ kind: 'supersede', fromLive: false });
+    });
+});

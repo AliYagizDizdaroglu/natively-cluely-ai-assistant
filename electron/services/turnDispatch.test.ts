@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { pickTurnDetection, turnDispatchInput, isLateFinalChip, type MarkedDetection } from './turnDispatch';
+import { pickTurnDetection, turnDispatchInput, isLateFinalChip, dropsAsLiveFragment, type MarkedDetection } from './turnDispatch';
 import type { TurnDecision } from './interviewerTurn';
 
 const detection = (over: Partial<MarkedDetection> = {}): MarkedDetection => ({
@@ -72,6 +72,7 @@ describe('turnDispatchInput — the DetectionInput a turn dispatch/supersede sen
             live: [],
             replaces: 'What is a DAG?',
             finals: 3,
+            fromLive: false,
         };
         const input = turnDispatchInput(base, decision, null);
         expect(input.question).toBe('the fuller joined transcript');
@@ -113,5 +114,29 @@ describe('isLateFinalChip (D2): a whisper detection of an absorbed final marks n
     });
     it('a partial-word overlap is not containment', () => {
         expect(isLateFinalChip('your rea', absorbed, 11_000)).toBe(false);
+    });
+});
+
+describe('dropsAsLiveFragment — the Live-fragment drop spares a turn dispatch whose text is the STT finals', () => {
+    const q = { source: 'live' as const, question: "What's the downside?" };
+    it('live + turn dispatch + text from STT finals + 3 words -> not dropped', () => expect(dropsAsLiveFragment({ ...q, turnDispatch: true, textFromLive: false })).toBe(false));
+    it('same with Live text -> dropped', () => expect(dropsAsLiveFragment({ ...q, turnDispatch: true, textFromLive: true })).toBe(true));
+    it('a live mark (no turnDispatch) of 3 words -> dropped', () => expect(dropsAsLiveFragment(q)).toBe(true));
+    it('turn dispatch with textFromLive unset -> dropped', () => expect(dropsAsLiveFragment({ ...q, turnDispatch: true })).toBe(true));
+    it('whisper 3 words -> not dropped', () => expect(dropsAsLiveFragment({ ...q, source: 'whisper' })).toBe(false));
+    it('live 4+ words -> not dropped', () => expect(dropsAsLiveFragment({ source: 'live', question: 'What is the downside here?' })).toBe(false));
+    it('live follow-up -> not dropped', () => expect(dropsAsLiveFragment({ ...q, followUp: true })).toBe(false));
+});
+
+describe('turnDispatchInput carries textFromLive', () => {
+    it('dispatch built from finals -> false; from Live-only text -> true', () => {
+        const mk = (fromLive: boolean): Extract<TurnDecision, { kind: 'dispatch' }> => ({ kind: 'dispatch', text: 'x y z', live: [], finished: true, gateMs: 1200, finals: fromLive ? 0 : 1, fromLive });
+        expect(turnDispatchInput(detection(), mk(false), null).textFromLive).toBe(false);
+        expect(turnDispatchInput(detection(), mk(true), null).textFromLive).toBe(true);
+    });
+    it('supersede carries fromLive', () => {
+        const mk = (fromLive: boolean): Extract<TurnDecision, { kind: 'supersede' }> => ({ kind: 'supersede', text: 'x y z', live: [], replaces: 'x', finals: 2, fromLive });
+        expect(turnDispatchInput(detection(), mk(false), null).textFromLive).toBe(false);
+        expect(turnDispatchInput(detection(), mk(true), null).textFromLive).toBe(true);
     });
 });
