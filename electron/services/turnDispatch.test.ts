@@ -119,8 +119,9 @@ describe('isLateFinalChip (D2): a whisper detection of an absorbed final marks n
 
 describe('dropsAsLiveFragment — the Live-fragment drop spares a turn dispatch whose text is the STT finals', () => {
     const q = { source: 'live' as const, question: "What's the downside?" };
-    it('live + turn dispatch + text from STT finals + 3 words -> not dropped', () => expect(dropsAsLiveFragment({ ...q, turnDispatch: true, textFromLive: false })).toBe(false));
-    it('same with Live text -> dropped', () => expect(dropsAsLiveFragment({ ...q, turnDispatch: true, textFromLive: true })).toBe(true));
+    it('live + turn dispatch + text from STT finals + 3 words -> not dropped', () => expect(dropsAsLiveFragment({ ...q, turnDispatch: true, textFromLive: false, verdict: 'match' })).toBe(false));
+    it('same 3-word finals case with verdict unverifiable -> dropped', () => expect(dropsAsLiveFragment({ ...q, turnDispatch: true, textFromLive: false, verdict: 'unverifiable' })).toBe(true));
+    it('same with Live text -> dropped', () => expect(dropsAsLiveFragment({ ...q, turnDispatch: true, textFromLive: true, verdict: 'match' })).toBe(true));
     it('a live mark (no turnDispatch) of 3 words -> dropped', () => expect(dropsAsLiveFragment(q)).toBe(true));
     it('turn dispatch with textFromLive unset -> dropped', () => expect(dropsAsLiveFragment({ ...q, turnDispatch: true })).toBe(true));
     it('whisper 3 words -> not dropped', () => expect(dropsAsLiveFragment({ ...q, source: 'whisper' })).toBe(false));

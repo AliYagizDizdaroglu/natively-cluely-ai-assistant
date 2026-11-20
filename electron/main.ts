@@ -272,7 +272,7 @@ import { isSmallTalk } from './services/smallTalk'
 import { resolveSttProvider } from './services/sttProviderOverride'
 import { createEnergyVad, EnergyVad } from './audio/energyVad'
 import { createInterviewerTurn, turnConstantsFromEnv, turnReviveEnabled, describeTurnReviveAtStartup, InterviewerTurn, TurnDecision } from './services/interviewerTurn'
-import { pickTurnDetection, turnDispatchInput, isLateFinalChip, dropsAsLiveFragment } from './services/turnDispatch'
+import { pickTurnDetection, turnDispatchInput, isLateFinalChip, dropsAsLiveFragment, isTurnFinalsExempt } from './services/turnDispatch'
 import { createAnswerQueue, type AnswerQueue } from './services/answerQueue'
 import {
   turnSealEnabled, turnRescueEnabled, lateEchoParaphraseEnabled, describeLateEchoParaphraseAtStartup, answerQueueEnabled, answerStallMs, answerStartStallMs,
@@ -2240,6 +2240,9 @@ export class AppState {
     // A Live claim under 4 words is never worth admitting, holding, or
     // answering (R36 round 3). Text-shape only, checked before the reconcile
     // verdict is trusted, regardless of mode or resolving.
+    if (isTurnFinalsExempt(d) && isFragment(d.question) && d.source === 'live' && !d.followUp) {
+      console.log(`[Main] dispatch: fragment exempt source=live reason=turn-finals words=${d.question.trim().split(/\s+/).filter(Boolean).length}`);
+    }
     if (dropsAsLiveFragment(d)) {
       const anchorLog = JSON.stringify((d.anchor ?? d.question).slice(0, 80));
       console.log(`[Main] dispatch: drop source=live anchor=${anchorLog} verdict=fragment question=${JSON.stringify(d.question)}`);
