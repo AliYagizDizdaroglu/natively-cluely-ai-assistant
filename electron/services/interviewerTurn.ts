@@ -123,7 +123,7 @@ export type TurnDecision =
     | { kind: 'classify'; text: string; finals: number; live: number; turn: number }
     /** `sealed`: present (true) only when the seal option is on and this text is a complete question: the turn is sealed at this decision. */
     | { kind: 'dispatch'; text: string; live: string[]; finished: boolean; gateMs: number; finals: number; fromLive: boolean; sealed?: true }
-    | { kind: 'supersede'; text: string; live: string[]; replaces: string; finals: number; sealed?: true }
+    | { kind: 'supersede'; text: string; live: string[]; replaces: string; finals: number; fromLive: boolean; sealed?: true }
     | { kind: 'close'; reason: 'candidate' | 'continuation-expired' | 'not-a-question' | 'nothing-heard' };
 
 export interface FinalProvenance { onsetAt?: number; textSinceAt?: number }
@@ -511,13 +511,13 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
                     // maxHoldMs has passed since the LATER of the last final and the last VAD
                     // off-transition, same as the plain fail-safe above.
                     if (quiet(t, now) || now >= Math.max(t.lastFinalAt, t.lastSpeechAt) + c.maxHoldMs) {
-                        const { text } = textOf(t);
+                        const { text, fromLive } = textOf(t);
                         const replaces = t.dispatched.text;
                         t.dispatched = { at: now, text }; // the dispatch time moves to now
                         t.pendingAfterDispatch = false;
                         const seals = sealOn && completeQuestion(text);   // R6: the joined text is a complete question: sealed from here
                         if (seals) t.sealedAt = now;
-                        return { kind: 'supersede', text, live: [...t.live], replaces, finals: t.finals.length, ...(seals ? { sealed: true as const } : {}) };
+                        return { kind: 'supersede', text, live: [...t.live], replaces, finals: t.finals.length, fromLive, ...(seals ? { sealed: true as const } : {}) };
                     }
                     return { kind: 'hold', reason: holdReason(t, now) };
                 }
