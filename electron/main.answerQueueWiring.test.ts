@@ -96,3 +96,11 @@ describe('answer queue wiring in main.ts', () => {
         }
     });
 });
+
+describe('Live-fragment drop wiring in main.ts', () => {
+    it('dispatchDetection decides the Live-fragment drop through dropsAsLiveFragment, not the old inline test', () => {
+        const b = body(main, /private dispatchDetection\(d: DetectionInput\): void \{/);
+        expect(b).toContain('dropsAsLiveFragment(d)');
+        expect(b).not.toContain("d.source === 'live' && !d.followUp && isFragment(d.question)");
+    });
+});

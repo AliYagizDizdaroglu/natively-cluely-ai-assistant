@@ -16,9 +16,14 @@ export function turnDispatchInput<T extends MarkedDetection>(base: T, d: Extract
     return { ...base, question: d.text, anchor: d.text, liveTexts: d.live, turnDispatch: true, resolving: true, textFromLive: d.fromLive, ...(turnId != null ? { turnId } : {}) };
 }
 
-/** R36 round 3: a Live claim under 4 words is never admitted. It does not apply to a turn dispatch whose text is the interviewer's own STT finals (textFromLive === false): that text is not a Live claim, whichever ear marked the turn first (EF06). */
-export function dropsAsLiveFragment(d: { source: 'live' | 'whisper'; followUp?: boolean; question: string; turnDispatch?: boolean; textFromLive?: boolean }): boolean {
-    return d.source === 'live' && !d.followUp && isFragment(d.question) && !(d.turnDispatch === true && d.textFromLive === false);
+/** R36 round 3: a Live claim under 4 words is never admitted. It does not apply to a turn dispatch whose text is the interviewer's own STT finals (textFromLive === false): that text is not a Live claim, whichever ear marked the turn first (EF06). Tightened: an unverifiable detection still drops. */
+export function dropsAsLiveFragment(d: { source: 'live' | 'whisper'; followUp?: boolean; question: string; turnDispatch?: boolean; textFromLive?: boolean; verdict?: MarkedDetection['verdict'] }): boolean {
+    return d.source === 'live' && !d.followUp && isFragment(d.question) && !isTurnFinalsExempt(d);
+}
+
+/** The exemption alone: a turn dispatch whose text is STT finals AND whose detection was checked against the transcript (verdict not unverifiable). */
+export function isTurnFinalsExempt(d: { turnDispatch?: boolean; textFromLive?: boolean; verdict?: MarkedDetection['verdict'] }): boolean {
+    return d.turnDispatch === true && d.textFromLive === false && d.verdict !== 'unverifiable';
 }
 
 /** D2: how long after an absorbed final its own whisper chip may still arrive: detect latency over 4826 calls p50 561 ms, p99 1926, p99.9 3274, max 8016; a 1.5 s debounce + 3.3 s fits, a detection slower than ~3.5 s still marks (M4: tag the chip with its final's id to remove the window). */
