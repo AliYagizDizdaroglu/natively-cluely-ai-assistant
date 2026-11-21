@@ -240,6 +240,27 @@ describe('RouterArbiter: Live shown (case B) and the appends (case C)', () => {
     expect(one(h)).toMatchObject({ turn: '1', route: 'easy-answer', reason: '-', shown: 'live', live_first_ms: '800', live_words: '42', shadow: '300', ear: '3.1', router: 'up' });
   });
 
+  it('fix-1121: backticks in the Live text never reach the shown tokens, the final, the capture or the history', () => {
+    // 2026-11-21 flight RE18: Live wrote "You use the `git reset ..." and the backticks were shown and read aloud. Pipeline answers
+    // drop backticks in verbalStreamFilter; the Live display path did not.
+    const liveTicked = `You use the \`git reset\` command ${words(30)} and \`git revert\` ${words(5, 'v')}`;
+    const clean = liveTicked.replace(/`/g, '');
+    const h = boot();
+    dispatch(h);
+    h.go(Q + 800); h.a.routerTurn(rt(1, 'You use the `git ', Q + 800));
+    h.go(Q + 1500); h.a.routerTurn(rt(1, liveTicked, Q + 800));
+    h.go(Q + 2500); h.a.routerTurn(rt(1, liveTicked, Q + 800, done(Q + 2500)));
+    h.go(Q + 3000); h.a.forward(fin(1, 'Shadow')); h.a.forward(end(1));
+    const toks = h.sent.filter((o) => o.ch === 'token').map((o) => (o as { p: { token: string } }).p.token);
+    const finals = h.sent.filter((o) => o.ch === 'final') as { p: { answer: string; origin: string } }[];
+    expect(finals).toHaveLength(1);
+    expect(finals[0].p.origin).toBe('live');
+    expect(toks.join('')).toBe(clean);
+    expect(finals[0].p.answer).toBe(clean);
+    expect(h.history.map((x) => x.text)).toEqual([clean]);
+    expect(caps(h)[0]).toMatchObject({ kind: 'live', text: clean });
+  });
+
   it('M4: Live tokens sent before any pipeline token carry question "" and confidence 1', () => {
     const h = boot();
     dispatch(h);
