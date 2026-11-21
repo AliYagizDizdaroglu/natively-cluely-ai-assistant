@@ -268,7 +268,10 @@ export class RouterArbiter {
     }
   }
 
-  private sendLiveToken(t: Turn, out: string): void {
+  private sendLiveToken(t: Turn, raw: string): void {
+    // fix-1121: a spoken answer never carries a backtick (verbalStreamFilter drops them on the pipeline path); Live's text reached
+    // the screen and the reader with them (2026-11-21 RE18; 8 of ~400 Live answers since 10-08).
+    const out = raw.replace(/`/g, '');
     if (!out) return;
     t.live.shownText += out;
     this.emit(t, { ch: 'token', p: { token: out, question: t.pQuestion ?? '', confidence: t.pConf ?? 1, replace: false, turnId: t.id, origin: 'live' } });
