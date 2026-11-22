@@ -1066,6 +1066,17 @@ describe('a closing __CUES__ line inside the cue block (2026-10-23, flight r3 RH
             expect((await runPieces([...`${HB}__MORE__\n${A}`])).out).toBe(`__MORE__\n${A}`);
             expect((await runPieces([...`${HB}__SPOKEN ANS`])).out).toBe('__SPOKEN ANS');
         });
+        it('stripCueBlock char by char equals extractCues when a tab sits inside a header-shaped line (review note)', async () => {
+            const text = `${HB}__SPOKEN\t__\nI would.`;
+            expect((await runPieces([...text])).out).toBe(extractCues(text).prose);
+        });
+        it('stripCueBlock: a single-underscore line after the block is released at once, not held (review note)', async () => {
+            const seen: string[] = [];
+            async function* src() { for (const p of [HB, '_e', 'mphasis_ is key']) yield p; }
+            for await (const p of stripCueBlock(src())) seen.push(p);
+            expect(seen[0]).toBe('_e');
+            expect(seen.join('')).toBe('_emphasis_ is key');
+        });
     });
     it('a sentinel after the prose has begun stays in the prose', async () => {
         const text = `${BLOCK}${ANSWER}\n__CUES__\nMore.`;
@@ -1077,7 +1088,7 @@ describe('a closing __CUES__ line inside the cue block (2026-10-23, flight r3 RH
         const rnd = (n: number) => { s = (s * 1103515245 + 12345) & 0x7fffffff; return s % n; };
         const parts = ['__CUES__\n', '1| alpha\n', '2| beta gamma\n', '\n', '__CUES__\n', '  __CUES__ \r\n', '__CU', 'Prose here.', '__init__ x\n', '3 things matter\n', '1|', '\r\n', '__', '__CUES__'];
         // 2026-11-22 flight: invented header lines the model writes right after the block (case and spaces vary; __MORE__ and a dunder are NOT headers)
-        const headers = ['__SPOKEN ANSWER__\n', '__spoken answer__\r\n', '  __Spoken__:\n', '__SMART SPOKEN ANSWER__', '__AS_SPOKEN__\n\n', '__MORE__\n', '__init__\n', '__init__ is the constructor\n', '__ x __\n', '__SPOKEN ANS'];
+        const headers = ['__SPOKEN ANSWER__\n', '__spoken answer__\r\n', '  __Spoken__:\n', '__SMART SPOKEN ANSWER__', '__AS_SPOKEN__\n\n', '__MORE__\n', '__init__\n', '__init__ is the constructor\n', '__ x __\n', '__SPOKEN ANS', '__SPOKEN\t__\n'];   // review: a tab once made the stream show what extractCues dropped
         for (let n = 0; n < 400; n++) {
             let text = rnd(2) ? '__CUES__\n' : '';
             if (text && rnd(3) === 0) text += '1| alpha\n' + (rnd(2) ? '2| beta\n' : '') + headers[rnd(headers.length)];

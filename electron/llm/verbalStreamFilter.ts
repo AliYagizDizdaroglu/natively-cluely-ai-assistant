@@ -425,9 +425,9 @@ const offersIn = (lines: string[]): Suggestion[] => {
  * lowercase). Both cue parsers consume ONE such whole line directly after the block. __MORE__ and __CUES__ are
  * real sentinels and are never headers; a line like "__init__ is the constructor" is not a whole-line header.
  */
-const CUE_HEADER = /^__\s*[A-Za-z][A-Za-z0-9_ ]*?\s*__:?$/;
+const CUE_HEADER = /^__ *[A-Za-z][A-Za-z0-9_ ]*? *__:?$/;   // plain spaces only, as the prefix below (review: a tab made stream != extractCues)
 /** A partial line that can still grow into a CUE_HEADER (the streaming hold): "_", "__", "__SPOKEN AN", "__SPOKEN ANSWER__". */
-const CUE_HEADER_PREFIX = /^_{1,2}\s*([A-Za-z][A-Za-z0-9_ ]*:?)?$/;
+const CUE_HEADER_PREFIX = /^(_|__ *([A-Za-z][A-Za-z0-9_ ]*:?)?)$/;   // "_x" can never become a header: not held
 const isCueHeader = (t: string): boolean => {
     if (!CUE_HEADER.test(t)) return false;
     const name = t.replace(/[\s:]/g, '').toUpperCase();
