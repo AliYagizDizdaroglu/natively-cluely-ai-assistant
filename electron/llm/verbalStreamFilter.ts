@@ -419,6 +419,22 @@ const offersIn = (lines: string[]): Suggestion[] => {
 };
 
 /**
+ * 2026-11-22 flight (b1-final): RH06/RH08/RH09 wrote an invented header line right after the cue block
+ * ("__SPOKEN ANSWER__", "__spoken answer__"; bench arms also "__SPOKEN__", "__AS_SPOKEN__"), which reached the
+ * screen and the speech (delivery 0). unknownMarkerFilter only strips `__[A-Z][A-Z0-9_]*__` (no spaces, no
+ * lowercase). Both cue parsers consume ONE such whole line directly after the block. __MORE__ and __CUES__ are
+ * real sentinels and are never headers; a line like "__init__ is the constructor" is not a whole-line header.
+ */
+const CUE_HEADER = /^__\s*[A-Za-z][A-Za-z0-9_ ]*?\s*__:?$/;
+/** A partial line that can still grow into a CUE_HEADER (the streaming hold): "_", "__", "__SPOKEN AN", "__SPOKEN ANSWER__". */
+const CUE_HEADER_PREFIX = /^_{1,2}\s*([A-Za-z][A-Za-z0-9_ ]*:?)?$/;
+const isCueHeader = (t: string): boolean => {
+    if (!CUE_HEADER.test(t)) return false;
+    const name = t.replace(/[\s:]/g, '').toUpperCase();
+    return name !== '__MORE__' && name !== CUES_SENTINEL;
+};
+
+/**
  * Splits a completed verbal answer into its cue block and the spoken prose.
  *
  * The model is asked (CUE_RULE) to OPEN with the sentinel and a few `N| key phrase` lines —
@@ -432,7 +448,8 @@ const offersIn = (lines: string[]): Suggestion[] => {
  *
  * A closing `__CUES__` line inside the block is consumed like a blank line (2026-10-23, r3 RH15).
  * The block ends at the first non-empty line that is not a cue line; that line and everything
- * after it are prose, untouched. No sentinel at the start means no cues and the text is
+ * after it are prose, untouched, except that ONE invented header line directly after the block
+ * (isCueHeader, 2026-11-22) is dropped. No sentinel at the start means no cues and the text is
  * returned unchanged. Lines are trimmed and wrapping quotes removed, never truncated HERE:
  * the display cap is trimCues, applied by the engine at the display boundary and logged, so
  * the harness and the bench keep the raw block (cues_wellformed measures the model).
@@ -454,6 +471,7 @@ export function extractCues(text: string): { cues: string[]; prose: string } {
         const phrase = cuePhrase(m);
         if (phrase) cues.push(phrase);
     }
+    if (i < lines.length && isCueHeader(lines[i].trim())) i++;   // 2026-11-22 flight: RH06/RH08/RH09 began with "__SPOKEN ANSWER__" after the block (delivery 0)
     return { cues, prose: lines.slice(i).join('\n') };
 }
 
@@ -472,7 +490,9 @@ export function extractCues(text: string): { cues: string[]; prose: string } {
  * streams from its first word instead of waiting for a newline that never comes (final review
  * I2, 2026-09-30: 14 of 22 answers at the 05:00 smoke arrived whole). A partial cue line
  * ("1| Spa") is held to its newline, which is when the loop reads it. The result on a whole
- * string, joined, equals extractCues; the pieces are the source's.
+ * string, joined, equals extractCues; the pieces are the source's. A partial line that can still become an
+ * invented header ("__SPOKEN AN") is held to its newline too; a completed header line is dropped and the
+ * rest is prose (2026-11-22).
  */
 export async function* stripCueBlock(
     source: AsyncGenerator<string>,
@@ -516,7 +536,9 @@ export async function* stripCueBlock(
             }
             phase = 'prose';
             report();
-            yield pending;   // this line and everything after it, intact
+            // 2026-11-22 flight: a header line right after the block is dropped; the next line is prose
+            const rest = isCueHeader(t) ? pending.slice(nl + 1) : pending;   // this line and everything after it, intact
+            if (rest) yield rest;
             pending = '';
             break;
         }
@@ -531,7 +553,8 @@ export async function* stripCueBlock(
         if (phase === 'block') {
             const head = pending.trim();
             // r3 RH15 (2026-10-23): a partial that is still a prefix of the closing sentinel ("_", "__CU", "__CUES__") is held too
-            if (head !== '' && !CUE_LINE_PREFIX.test(head) && !CUES_SENTINEL.startsWith(head)) {
+            // 2026-11-22: a partial that can still become an invented header line ("__SPOKEN AN") is held too
+            if (head !== '' && !CUE_LINE_PREFIX.test(head) && !CUES_SENTINEL.startsWith(head) && !CUE_HEADER_PREFIX.test(head)) {
                 phase = 'prose';
                 report();
                 yield pending;   // the partial line, intact; everything after it streams as prose
@@ -551,6 +574,7 @@ export async function* stripCueBlock(
         const m = pending.trim().match(CUE_LINE);
         if (m) { const phrase = cuePhrase(m); if (phrase) cues.push(phrase); pending = ''; }
         else if (pending.trim() === CUES_SENTINEL) pending = '';   // a closing sentinel with no newline after it
+        else if (isCueHeader(pending.trim())) pending = '';   // 2026-11-22: the answer was only a header line
         report();
         if (pending.trim()) yield pending;
     }

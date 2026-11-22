@@ -1005,6 +1005,68 @@ describe('a closing __CUES__ line inside the cue block (2026-10-23, flight r3 RH
             expect(calls).toBe(1);
         }
     });
+    // 2026-11-22 flight: RH06/RH08/RH09 began with "__SPOKEN ANSWER__" after the block (delivery 0)
+    describe('an invented header line right after the block (2026-11-22 flight)', () => {
+        const HB = '__CUES__\n1| alpha\n2| beta gamma\n';
+        const A = 'I would shard the index.\nThen quantize it.';
+        const HEADERS = ['__SPOKEN ANSWER__', '__spoken answer__', '__SPOKEN__', '__SMART SPOKEN ANSWER__', '__AS_SPOKEN__', '__SPOKEN ANSWER__:', '  __Spoken Answer__  '];
+        it('extractCues drops the header line, cues intact, prose starts on the next line', () => {
+            for (const h of HEADERS) {
+                expect(extractCues(`${HB}${h}\n${A}`), h).toEqual({ cues: ['alpha', 'beta gamma'], prose: A });
+                expect(extractCues(`${HB}\n${h}\r\n${A}`), h).toEqual({ cues: ['alpha', 'beta gamma'], prose: A });
+                expect(extractCues(`${HB}${h}\n\n${A}`).prose, h).toBe(`\n${A}`);
+            }
+        });
+        it('extractCues drops at most one header line', () => {
+            expect(extractCues(`${HB}__SPOKEN__\n__SPOKEN ANSWER__\n${A}`).prose).toBe(`__SPOKEN ANSWER__\n${A}`);
+        });
+        it('extractCues keeps the line when there is no block', () => {
+            expect(extractCues('__spoken answer__\nI would')).toEqual({ cues: [], prose: '__spoken answer__\nI would' });
+        });
+        it('extractCues keeps a header-shaped line that is not directly after the block', () => {
+            expect(extractCues(`${HB}${A}\n__SPOKEN ANSWER__\nMore.`).prose).toBe(`${A}\n__SPOKEN ANSWER__\nMore.`);
+        });
+        it('extractCues keeps "__init__ is the constructor" after the block as prose', () => {
+            expect(extractCues(`${HB}__init__ is the constructor.`).prose).toBe('__init__ is the constructor.');
+        });
+        it('extractCues keeps a __MORE__ line after the block (not dropped by this rule; as before)', () => {
+            expect(extractCues(`${HB}__MORE__\n${A}`).prose).toBe(`__MORE__\n${A}`);
+        });
+        it('stripCueBlock streamed char by char and in random chunks: header never yielded, prose intact, cues reported once', async () => {
+            let s = 99;
+            const rnd = (n: number) => { s = (s * 1103515245 + 12345) & 0x7fffffff; return s % n; };
+            for (const h of HEADERS) {
+                const text = `${HB}${h}\n${A}`;
+                const runs: string[][] = [[...text]];
+                for (let k = 0; k < 20; k++) {
+                    const chunks: string[] = [];
+                    for (let i = 0; i < text.length;) { const len = 1 + rnd(7); chunks.push(text.slice(i, i + len)); i += len; }
+                    runs.push(chunks);
+                }
+                for (const chunks of runs) {
+                    const { out, cues, calls } = await runPieces(chunks);
+                    expect(out, JSON.stringify(chunks)).toBe(A);
+                    expect(cues).toEqual(['alpha', 'beta gamma']);
+                    expect(calls).toBe(1);
+                }
+            }
+        });
+        it('stripCueBlock: block plus header only (no prose, with and without a final newline) yields nothing and reports the cues', async () => {
+            for (const text of [`${HB}__SPOKEN ANSWER__`, `${HB}__SPOKEN ANSWER__\n`, `${HB}__spoken answer__\r\n`]) {
+                for (const chunks of [[text], [...text]]) {
+                    const { out, cues, calls } = await runPieces(chunks);
+                    expect(out, JSON.stringify(text)).toBe('');
+                    expect(cues).toEqual(['alpha', 'beta gamma']);
+                    expect(calls).toBe(1);
+                }
+            }
+        });
+        it('stripCueBlock: a non-header partial after the block still releases; an incomplete header-shaped tail is released at stream end', async () => {
+            expect((await runPieces([...`${HB}__init__ is the constructor.`])).out).toBe('__init__ is the constructor.');
+            expect((await runPieces([...`${HB}__MORE__\n${A}`])).out).toBe(`__MORE__\n${A}`);
+            expect((await runPieces([...`${HB}__SPOKEN ANS`])).out).toBe('__SPOKEN ANS');
+        });
+    });
     it('a sentinel after the prose has begun stays in the prose', async () => {
         const text = `${BLOCK}${ANSWER}\n__CUES__\nMore.`;
         expect(extractCues(text).prose).toBe(`${ANSWER}\n__CUES__\nMore.`);
@@ -1014,8 +1076,11 @@ describe('a closing __CUES__ line inside the cue block (2026-10-23, flight r3 RH
         let s = 12345;
         const rnd = (n: number) => { s = (s * 1103515245 + 12345) & 0x7fffffff; return s % n; };
         const parts = ['__CUES__\n', '1| alpha\n', '2| beta gamma\n', '\n', '__CUES__\n', '  __CUES__ \r\n', '__CU', 'Prose here.', '__init__ x\n', '3 things matter\n', '1|', '\r\n', '__', '__CUES__'];
+        // 2026-11-22 flight: invented header lines the model writes right after the block (case and spaces vary; __MORE__ and a dunder are NOT headers)
+        const headers = ['__SPOKEN ANSWER__\n', '__spoken answer__\r\n', '  __Spoken__:\n', '__SMART SPOKEN ANSWER__', '__AS_SPOKEN__\n\n', '__MORE__\n', '__init__\n', '__init__ is the constructor\n', '__ x __\n', '__SPOKEN ANS'];
         for (let n = 0; n < 400; n++) {
             let text = rnd(2) ? '__CUES__\n' : '';
+            if (text && rnd(3) === 0) text += '1| alpha\n' + (rnd(2) ? '2| beta\n' : '') + headers[rnd(headers.length)];
             for (let j = rnd(7); j > 0; j--) text += parts[rnd(parts.length)];
             const chunks: string[] = [];
             for (let i = 0; i < text.length;) { const len = 1 + rnd(5); chunks.push(text.slice(i, i + len)); i += len; }
