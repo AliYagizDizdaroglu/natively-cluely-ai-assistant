@@ -17,6 +17,8 @@ import {
     cueRuleApplies, verbalPromptFor,
     resolveGemmaSystemPrompt,
     resolveStyleSuffix,
+    SPOKEN_COMMANDS_RULE,
+    SPOKEN_LENGTH_AND_DEPTH,
 } from './prompts';
 
 describe('INTERVIEW_COPILOT_PROMPT (Gemma 4 31B default prompt when no caller override is given)', () => {
@@ -320,5 +322,41 @@ describe('the typed chat path answers without a cue block (spec 2026-09-30 §3.6
         expect(VERBAL_TYPED_PROMPT).not.toContain('[CUES FIRST]');
         expect(VERBAL_TYPED_PROMPT.endsWith('- Still first person, still open with substance, still no questions back.')).toBe(true);
         expect(VERBAL_WHAT_TO_ANSWER_PROMPT).toBe(`${VERBAL_TYPED_PROMPT}${CUE_RULE}`);
+    });
+});
+
+describe('SPOKEN_COMMANDS_RULE (spoken-commands registration 2026-11-23, sha12 3af6c320e1bd)', () => {
+    // Literal on purpose: the bench inserted exactly this text, so the constant must equal it byte for byte.
+    const RULE = '- Say command and tool names as words, and describe command-line flags, options and file paths by what they do, never as literal syntax or spelled-out symbols: say "unpack the archive with tar", not "tar dash x f".';
+    const ANCHOR = '\n- Still first person, still open with substance, still no questions back.';
+    const count = (s: string, sub: string) => s.split(sub).length - 1;
+
+    it('is the registered line, one line, no backtick', () => {
+        expect(SPOKEN_COMMANDS_RULE).toBe(RULE);
+        expect(SPOKEN_COMMANDS_RULE).not.toContain('\n');
+        expect(SPOKEN_COMMANDS_RULE).not.toContain('`');
+    });
+
+    it('both verbal prompts the hedge legs send contain the rule exactly once, immediately before the "Still first person" bullet', () => {
+        for (const p of [VERBAL_TYPED_PROMPT, VERBAL_WHAT_TO_ANSWER_PROMPT]) {
+            expect(count(p, RULE)).toBe(1);
+            expect(count(p, ANCHOR)).toBe(1);
+            expect(p).toContain('\n' + RULE + ANCHOR);
+        }
+        expect(SPOKEN_LENGTH_AND_DEPTH).toContain('\n' + RULE + ANCHOR);
+    });
+
+    it('is the only difference: removing the inserted line shortens by exactly rule + newline; cue rule and typed route unchanged', () => {
+        const stripped = VERBAL_TYPED_PROMPT.replace('\n' + RULE + ANCHOR, ANCHOR);
+        expect(stripped.length).toBe(VERBAL_TYPED_PROMPT.length - RULE.length - 1);
+        expect(VERBAL_WHAT_TO_ANSWER_PROMPT).toBe(VERBAL_TYPED_PROMPT + CUE_RULE);
+        expect(verbalPromptFor('What is a vector database?')).toBe(VERBAL_TYPED_PROMPT);
+    });
+
+    it('the coding prompts and every other non-verbal prompt do not carry it', () => {
+        for (const p of [CODE_HINT_PROMPT, CODING_STYLE_SUFFIX, GEMMA_CODE_HINT_STYLE_SUFFIX, INTERVIEW_COPILOT_PROMPT, BRAINSTORM_MODE_PROMPT, UNIVERSAL_WHAT_TO_ANSWER_PROMPT]) {
+            expect(p).not.toContain(RULE);
+            expect(p).not.toContain('Say command and tool names as words');
+        }
     });
 });

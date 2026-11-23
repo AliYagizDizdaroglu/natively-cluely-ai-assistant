@@ -241,6 +241,14 @@ ${CUE_SHAPE_RULE}
 - The spoken answer follows on the next line, in the same form as always.`;
 
 /**
+ * Spoken-commands rule (registration 2026-11-23, sha12 3af6c320e1bd): command and tool names stay,
+ * flags, options and paths are described, never read out as syntax. A benched input: the bench
+ * inserted exactly this line before the "Still first person" bullet of SPOKEN_LENGTH_AND_DEPTH.
+ * Change the wording in this one constant and its pin in prompts.test.ts.
+ */
+export const SPOKEN_COMMANDS_RULE = `- Say command and tool names as words, and describe command-line flags, options and file paths by what they do, never as literal syntax or spelled-out symbols: say "unpack the archive with tar", not "tar dash x f".`;
+
+/**
  * Condensed spoken answer + optional numbered depth offers, for the verbal paths.
  *
  * Why: EXECUTION_CONTRACT rule 11 asks for answers speakable in under 30 seconds,
@@ -297,6 +305,7 @@ Interviewers here ask multi-part questions: "cover X, Y and Z", "explain A, how 
 - Identify every part the question names and answer EACH one, in the order asked, in one or two spoken sentences each. Length follows the number of parts: roughly 20 to 30 words per part, never more than ${SPOKEN_WORD_CEILING} words in total. A one-part question stays under the usual limit.
 - For each part say the specific thing asked — the mechanism, the named service, the number, the trade-off — never a generic remark.
 - If a part asks you to implement, write, or code something, describe in words how you would build it, as if talking while you type: the approach, the key structure, and how ties, empty inputs, edge cases and failures are handled. Never output code, SQL text, formulas, LaTeX, markdown or numbered lists — every word must be pronounceable.
+${SPOKEN_COMMANDS_RULE}
 - Still first person, still open with substance, still no questions back.`;
 
 export const CODE_MUST_RUN_RULE =`Whatever you say about the standard library, the code you write must run exactly as pasted: every module, class and function it references must be imported or defined. Declining to use a stdlib shortcut as the ANSWER never means dropping an import for a tool you still use internally — if your code says collections.defaultdict anywhere, it needs \`import collections\` (or \`from collections import defaultdict\`) at the top. Code that raises NameError is a total failure regardless of how good the approach was.`;
