@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { createInterviewerTurn, type TurnDecision } from './interviewerTurn';
+import { createInterviewerTurn, ownQuestionCue, type TurnDecision } from './interviewerTurn';
 
 /**
  * bundle-2 R10 (SPEC-bundle-2.md section 2.4): rescue(). A whisper positive that main dropped as `stale-mark` (it is worded like the
@@ -11,7 +11,7 @@ type Machine = ReturnType<typeof createInterviewerTurn>;
 const mk = (o: { revive: boolean; rescue?: boolean }): Machine => createInterviewerTurn(undefined, undefined, { revive: o.revive, rescue: o.rescue ?? true });
 
 // RH19-shaped: the question text ends in a comma (the STT lost the `?`), the classifier says no, the detector's positive is worded like the previous answer.
-const FINALS = ['Suppose your model serving latency doubles', 'right after the cache invalidation,'];
+const FINALS = ['Suppose your model serving latency doubles', 'right after the cache invalidation, how would you debug it,'];
 const STALE = 'How would you debug model serving latency after cache invalidation?';
 
 function drain(m: Machine, from: number, until: number): { at: number; d: TurnDecision }[] {
@@ -143,7 +143,7 @@ describe('RS4 rescue touches nothing it must not', () => {
 });
 
 describe('RS5 where the rule stops (documented)', () => {
-    const COMMENT = 'Right, so model serving latency after cache invalidation is a topic we care about.';
+    const COMMENT = 'Right, so why model serving latency after cache invalidation is a topic we care about.';
     it('an on-topic declined comment that ends in "." shares 3+ topic words with the re-emission: no revive', () => {
         const m = mk({ revive: true });
         const v = declined(m, [COMMENT], T + 4000);
@@ -157,7 +157,7 @@ describe('RS5 where the rule stops (documented)', () => {
     });
 
     it('a trailing ! or a quoted "." also blocks', () => {
-        for (const last of ['Great, model serving latency after cache invalidation!', 'He said "model serving latency after cache invalidation."']) {
+        for (const last of ['Great, why model serving latency after cache invalidation!', 'He said "why model serving latency after cache invalidation."']) {
             const m = mk({ revive: false });
             const v = declined(m, [last], T + 4000);
             expect(m.rescue(v + 1000, STALE), last).toBeUndefined();
@@ -257,5 +257,120 @@ describe('RS4 rescue, stale positive before the verdict (revive on)', () => {
         const m = mk({ revive: true });
         const v = declined(m);
         expect(m.rescue(v + 1500, STALE)).toMatchObject({ outcome: 'revived', finals: 2 });
+    });
+});
+
+/**
+ * R1/R2 (2026-11-24 review of the early rescue). R2: the turn's OWN words must read as a question (`ownQuestionCue`) on both paths.
+ * R1: a stale positive is consumed by one applied verdict (a decline clears it) and a revive logs the positive's age.
+ */
+describe('ownQuestionCue (pure)', () => {
+    it.each([
+        'Is that right?', 'how would you debug it', 'So tell me about the cache,', 'Can you walk through it', 'Could you explain that,',
+        'serverless or batch transform for a model called 2,000 times a day with a two second SLA,', 'Give me an example', 'WHY did you pick it',
+        'Have you used Kafka', 'Walk me through the design,', 'Would you shard it', 'Compare the two,', 'Do you have a view', 'Is it faster,',
+    ])('reads as a question: %s', (s) => expect(ownQuestionCue([{ text: s }])).toBe(true));
+
+    it.each([
+        'So say the real time endpoint and the batch transform both exist,',
+        'Okay good, real time endpoint for latency and batch transform for the nightly stuff,',
+        'We use a real time endpoint and batch transform today.',
+        'However, the whole thing showed somewhat odd results,',   // how/who/what/or inside other words never match
+        'Suppose your model serving latency doubles',
+        '',
+    ])('does not: %s', (s) => expect(ownQuestionCue([{ text: s }])).toBe(false));
+
+    it('looks across all the finals joined', () => {
+        expect(ownQuestionCue([{ text: 'So say the endpoint exists,' }, { text: 'when would you choose batch' }])).toBe(true);
+    });
+});
+
+describe('R1/R2 early rescue gates (revive on)', () => {
+    const PREV = 'When would you choose a real time endpoint over batch transform?';   // the previous answered question (the stale positive's text)
+    const LEAD = 'So say the real time endpoint and the batch transform both exist,';
+    const ACK = 'Okay good, real time endpoint for latency and batch transform for the nightly stuff,';
+
+    function setup(finals: string[], staleAt: number, revive = true, stale = PREV) {
+        const m = mk({ revive });
+        m.speech(true, T);
+        finals.forEach((f, i) => m.final(f, T + 1000 + i * 3000));
+        m.speech(false, T + 1000 + (finals.length - 1) * 3000 + 200);
+        const id = m.snapshot().id!;
+        m.rescue(staleAt, stale);
+        return { m, id };
+    }
+
+    it.each([['lead-in', LEAD], ['acknowledgement', ACK]])('R2 early path: a same-topic %s with no question cue is declined, not revived', (_n, text) => {
+        const { m, id } = setup([text], T + 2000);
+        expect(m.detected('whisper', T + 3500, 'not-a-question', id, 1, 0)).toMatchObject({ outcome: 'declined' });
+    });
+
+    it.each([['lead-in', LEAD], ['acknowledgement', ACK]])('R2 backward path: a same-topic %s with no question cue is not revived', (_n, text) => {
+        const m = mk({ revive: true });
+        const v = declined(m, [text], T + 3500);
+        expect(m.rescue(v + 1500, PREV)).toBeUndefined();
+    });
+
+    it('R1a decline then continue: a positive the first verdict rejected is not reused by the second verdict', () => {
+        const m = mk({ revive: true });
+        m.speech(true, T);
+        m.final('We use a real time endpoint and batch transform today.', T + 1000);   // terminated: gate fails
+        m.speech(false, T + 1200);
+        const id = m.snapshot().id!;
+        m.rescue(T + 2000, PREV);
+        expect(m.detected('whisper', T + 3000, 'not-a-question', id, 1, 0)).toMatchObject({ outcome: 'declined' });
+        m.tick(T + 3000);
+        m.speech(true, T + 4000);
+        m.final('and how does the team feel about it,', T + 5000);   // rejoin: unterminated, has a cue, shares topic words with PREV
+        m.speech(false, T + 5200);
+        expect(m.detected('whisper', T + 7000, 'not-a-question', id, 2, 0)).toMatchObject({ outcome: 'declined', finals: 2 });
+    });
+
+    it('R1 the revived outcome carries the positive\'s age (verdict at - positive at)', () => {
+        const { m, id } = setup(FINALS, T + 3000, true, STALE);
+        expect(m.detected('whisper', T + 7000, 'not-a-question', id, 2, 0)).toMatchObject({ outcome: 'revived', ageMs: 4000 });
+    });
+
+    it('R1b revive off, rescue on, early shape: declined and closed not-a-question (documents the gap)', () => {
+        const { m, id } = setup(FINALS, T + 3000, false, STALE);
+        m.detected('whisper', T + 7000, 'not-a-question', id, 2, 0);
+        const acts = drain(m, T + 7000, T + 30_000);
+        expect(acts.map((o) => o.d.kind)).toEqual(['close']);
+        expect(acts[0].d).toMatchObject({ reason: 'not-a-question' });
+        expect(acts.some((o) => o.d.kind === 'dispatch')).toBe(false);
+    });
+
+    it('R1c boundary: the verdict exactly 20 000 ms after the positive revives; 20 001 does not', () => {
+        for (const [gap, want] of [[20_000, 'revived'], [20_001, 'declined']] as const) {
+            const { m, id } = setup(FINALS, T + 3000, true, STALE);
+            expect(m.detected('whisper', T + 3000 + gap, 'not-a-question', id, 2, 0), String(gap)).toMatchObject({ outcome: want });
+        }
+    });
+
+    it('R1d the candidate speaks after an early positive: nothing revives, nothing leaks to the next turn', () => {
+        const { m, id } = setup(FINALS, T + 3000, true, STALE);
+        m.candidateSpoke(T + 4000);
+        expect(m.tick(T + 4000)).toMatchObject({ kind: 'close', reason: 'candidate' });
+        expect(m.detected('whisper', T + 5000, 'not-a-question', id, 2, 0)).toBeUndefined();   // verdict for the closed turn: ignored (R20)
+        const t2 = T + 6000;
+        m.speech(true, t2);
+        FINALS.forEach((f, i) => m.final(f, t2 + i * 1500));
+        m.speech(false, t2 + 3200);
+        expect(m.detected('whisper', T + 12_000, 'not-a-question', m.snapshot().id!, 2, 0)).toMatchObject({ outcome: 'declined' });
+    });
+
+    it('R2e a lead-in followed by its real question: exactly one answer, and it comes after the question', () => {
+        const Q = 'when would you choose one over the other?';
+        const { m, id } = setup([LEAD], T + 2000);
+        expect(m.detected('whisper', T + 3500, 'not-a-question', id, 1, 0)).toMatchObject({ outcome: 'declined' });
+        m.tick(T + 3500);
+        m.speech(true, T + 6000);
+        m.final(Q, T + 7500);
+        m.speech(false, T + 7700);
+        m.detected('whisper', T + 8500, 'question', id, 2, 0);
+        const acts = drain(m, T + 3600, T + 30_000).filter((o) => o.d.kind === 'dispatch' || o.d.kind === 'supersede');
+        expect(acts).toHaveLength(1);
+        expect(acts[0].at).toBeGreaterThanOrEqual(T + 7700);
+        expect((acts[0].d as any).text).toContain(Q);
     });
 });

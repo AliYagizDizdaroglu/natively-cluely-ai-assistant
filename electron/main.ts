@@ -1094,7 +1094,7 @@ export class AppState {
             if (!this.isMeetingActive) return;
             const out = this.turn.detected('whisper', Date.now(), v, d.turn, d.finals, d.live);
             if (out && out.outcome === 'declined') console.log(`[Main] turn: declined finals=${out.finals} turn=${out.turn}`);
-            if (out && out.outcome === 'revived') console.log(`[Main] turn: revived source=whisper-stale-early shared=${out.shared ?? 0} turn=${out.turn}`);
+            if (out && out.outcome === 'revived') console.log(`[Main] turn: revived source=whisper-stale-early shared=${out.shared ?? 0} ageMs=${out.ageMs ?? 0} turn=${out.turn}`);
             this.turnTick();
           });
         return;
