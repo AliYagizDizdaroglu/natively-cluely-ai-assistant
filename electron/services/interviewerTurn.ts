@@ -77,7 +77,9 @@ export type DetectedOutcome =
     /** `ageMs`: set only by the early path in detected() (verdict at - the stored stale positive's at). */
     | { outcome: 'revived'; score: number; finals: number; turn: number; shared?: number; ageMs?: number }
     /** the positive did not fit: the parked turn `turn` was closed (not-a-question) and a fresh one opened. A parked turn that went stale and was replaced inside reopenIfStale stays silent, as a stale dispatched turn does today. */
-    | { outcome: 'stepped-aside'; turn: number };
+    | { outcome: 'stepped-aside'; turn: number }
+    /** rescue() only: a stale-mark positive was remembered on the open turn for its next verdict (nothing else changed); for main's log line. */
+    | { outcome: 'stored'; turn: number; finals: number };
 
 /** A positive revives a declined turn when it quotes at least half the finals' content words (questionReconcile's MATCH) and shares at least 2. */
 const REVIVE_FIT = 0.5;
@@ -98,7 +100,7 @@ const RESCUE_TERMINATED = /[.!]["'”’)\]]*$/;
  * (RH19's own text, "serverless or batch transform ... SLA,", has no other cue; the review named alternation as an accepted question shape).
  * Provenance: the cue list is the 2026-11-24 brief's (no existing interrogative list in the repo fits: ChipDeduper FRAME_WORDS is a stop-list, not a cue list).
  */
-const OWN_QUESTION_CUE = /\?|\b(?:what|how|why|when|where|which|who|whose|can you|could you|would you|will you|do you|did you|does|is it|are you|have you|tell me|walk me|describe|explain|compare|give me|or)\b/i;
+const OWN_QUESTION_CUE = /\?|\b(?:what|how|why|when|where|which|who|whose|can you|could you|would you|will you|do you|did you|does|is it|are you|have you|tell me|walk me|describe|explain|compare|give me|should|shall|is there|are there|can we|could we|talk me through|take me through|share|an example|any|or)\b/i;
 export function ownQuestionCue(finals: { text: string }[]): boolean {
     return OWN_QUESTION_CUE.test(finals.map((f) => f.text).join(' '));
 }
@@ -500,7 +502,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             reopenIfStale(at);   // a parked turn whose window ran out becomes lastDeclined here
             // R10 early shape: an open, undetected, not-parked turn with finals (a rejoined turn that was declined before qualifies too) remembers the positive for its next applied "no" verdict (latest wins).
             // The backward path below never fired for such a turn (a newer open turn WITH finals blocks it, Rm2), so returning here changes nothing else.
-            if (turn && !turn.declined && !turn.detected && turn.finals.length > 0) { turn.stalePositive = { at, text }; return; }
+            if (turn && !turn.declined && !turn.detected && turn.finals.length > 0) { turn.stalePositive = { at, text }; return { outcome: 'stored', turn: turn.id, finals: turn.finals.length }; }
             const parked = turn !== null && turn.declined !== null;
             const src = parked ? turn : lastDeclined;
             if (!src || src.finals.length === 0) return;

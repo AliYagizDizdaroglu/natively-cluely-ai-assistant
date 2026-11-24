@@ -86,6 +86,7 @@ export function staleDrop(
         log(`[Main] turn: revived source=whisper-stale shared=${out.shared ?? 0} turn=${out.turn}`);
         return { tick: true };
     }
+    if (out && out.outcome === 'stored') log(`[Main] turn: stale positive stored turn=${out.turn} finals=${out.finals}`);
     return { tick: false };
 }
 

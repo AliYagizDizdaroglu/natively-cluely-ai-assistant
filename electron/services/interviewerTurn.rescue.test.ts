@@ -107,7 +107,7 @@ describe('RS4 rescue touches nothing it must not', () => {
         const m = mk({ revive: true });
         m.speech(true, T);
         m.final(FINALS[1], T + 500);
-        expect(m.rescue(T + 1000, STALE)).toBeUndefined();
+        expect(m.rescue(T + 1000, STALE)).toMatchObject({ outcome: 'stored' });
         expect(m.snapshot()).toMatchObject({ open: true, detected: false });
     });
 
@@ -117,7 +117,7 @@ describe('RS4 rescue touches nothing it must not', () => {
         expect(m.snapshot().open).toBe(false);           // the declined turn closed not-a-question (declined() ticked)
         m.speech(true, v + 500);
         m.final('Next, how do you shard a database?', v + 2000);
-        expect(m.rescue(v + 3000, STALE)).toBeUndefined();
+        expect(m.rescue(v + 3000, STALE)).toMatchObject({ outcome: 'stored' });
         expect(m.snapshot()).toMatchObject({ open: true, finals: 1 });
     });
 
@@ -184,7 +184,7 @@ describe('RS4 rescue, stale positive before the verdict (revive on)', () => {
 
     it('the early positive itself changes nothing; the verdict then revives (not declines) and the turn dispatches its own finals once', () => {
         const { m, early: e, out } = early(FINALS, T + 3000, T + 7000);
-        expect(e).toBeUndefined();
+        expect(e).toMatchObject({ outcome: 'stored' });
         expect(out).toMatchObject({ outcome: 'revived', finals: 2 });
         expect((out as any).shared).toBeGreaterThanOrEqual(2);
         const acts = drain(m, T + 7000, T + 25000).filter((o) => o.d.kind === 'dispatch' || o.d.kind === 'supersede');
@@ -212,7 +212,7 @@ describe('RS4 rescue, stale positive before the verdict (revive on)', () => {
         m.speech(true, T);
         m.final(FINALS[0], T + 1000);
         m.speech(false, T + 1200);
-        expect(m.rescue(T + 2000, STALE)).toBeUndefined();
+        expect(m.rescue(T + 2000, STALE)).toMatchObject({ outcome: 'stored' });
         // turn N is judged a question, dispatches at ~T+4900 and closes at ~T+12900 (8 s continuation)
         m.detected('whisper', T + 2500, 'question', m.snapshot().id!, 1, 0);
         const all = drain(m, T + 2500, T + 13_000);
@@ -236,7 +236,7 @@ describe('RS4 rescue, stale positive before the verdict (revive on)', () => {
             m.final(FINALS[0], T + 1000);
             m.speech(false, T + 1200);
             const id = m.snapshot().id!;
-            expect(m.rescue(T + 2000, STALE)).toBeUndefined();
+            expect(m.rescue(T + 2000, STALE)).toMatchObject({ outcome: 'stored' });
             m.speech(true, T + 3000);
             m.final(FINALS[1], T + 4000);
             m.speech(false, T + 4200);
@@ -268,7 +268,9 @@ describe('ownQuestionCue (pure)', () => {
     it.each([
         'Is that right?', 'how would you debug it', 'So tell me about the cache,', 'Can you walk through it', 'Could you explain that,',
         'serverless or batch transform for a model called 2,000 times a day with a two second SLA,', 'Give me an example', 'WHY did you pick it',
-        'Have you used Kafka', 'Walk me through the design,', 'Would you shard it', 'Compare the two,', 'Do you have a view', 'Is it faster,',
+        'Have you used Kafka', 'Walk me through the design,',
+        'Should we keep the cache,', 'Shall we start,', 'Is there a case for it,', 'Are there limits,', 'Can we drop it,', 'Could we shard it,', 'Talk me through the design,',
+        'Take me through the design,', 'Share how you did it,', 'Give an example of it,', 'Any thoughts on the cache,', 'Show an example,', 'Would you shard it', 'Compare the two,', 'Do you have a view', 'Is it faster,',
     ])('reads as a question: %s', (s) => expect(ownQuestionCue([{ text: s }])).toBe(true));
 
     it.each([
@@ -282,6 +284,17 @@ describe('ownQuestionCue (pure)', () => {
 
     it('looks across all the finals joined', () => {
         expect(ownQuestionCue([{ text: 'So say the endpoint exists,' }, { text: 'when would you choose batch' }])).toBe(true);
+    });
+});
+
+describe('rescue() stores are observable (finding 4)', () => {
+    it('a positive stored on an open undetected turn returns a stored outcome (turn id, finals); the early positive still changes nothing else', () => {
+        const m = mk({ revive: true });
+        m.speech(true, T);
+        m.final(FINALS[0], T + 1000);
+        const id = m.snapshot().id!;
+        expect(m.rescue(T + 2000, STALE)).toEqual({ outcome: 'stored', turn: id, finals: 1 });
+        expect(m.snapshot()).toMatchObject({ open: true, detected: false });
     });
 });
 
