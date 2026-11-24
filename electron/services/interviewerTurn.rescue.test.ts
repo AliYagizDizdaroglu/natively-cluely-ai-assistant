@@ -164,3 +164,71 @@ describe('RS5 where the rule stops (documented)', () => {
         }
     });
 });
+
+/**
+ * RS4: the stale-mark positive arrives BEFORE the not-a-question verdict (2026-11-23 smoke, RH19). rescue() remembers it on the open turn;
+ * the verdict then applies the same gates against the turn's finals and revives instead of declining.
+ */
+describe('RS4 rescue, stale positive before the verdict (revive on)', () => {
+    /** the turn hears `finals`; a stale positive arrives at `staleAt`; the classifier says no at `verdictAt`. Returns the machine, turn id and the verdict's outcome. */
+    function early(finals: string[], staleAt: number, verdictAt: number, stale = STALE) {
+        const m = mk({ revive: true });
+        m.speech(true, T);
+        finals.forEach((f, i) => m.final(f, T + 1000 + i * 3000));
+        m.speech(false, T + 1000 + (finals.length - 1) * 3000 + 200);
+        const id = m.snapshot().id!;
+        const early = m.rescue(staleAt, stale);
+        const out = m.detected('whisper', verdictAt, 'not-a-question', id, finals.length, 0);
+        return { m, id, early, out };
+    }
+
+    it('the early positive itself changes nothing; the verdict then revives (not declines) and the turn dispatches its own finals once', () => {
+        const { m, early: e, out } = early(FINALS, T + 3000, T + 7000);
+        expect(e).toBeUndefined();
+        expect(out).toMatchObject({ outcome: 'revived', finals: 2 });
+        expect((out as any).shared).toBeGreaterThanOrEqual(2);
+        const acts = drain(m, T + 7000, T + 25000).filter((o) => o.d.kind === 'dispatch' || o.d.kind === 'supersede');
+        expect(acts.map((o) => o.d.kind)).toEqual(['dispatch']);
+        expect(acts[0].d).toMatchObject({ text: FINALS.join(' '), finals: 2 });
+    });
+
+    it('a stale positive more than 20 s before the verdict: declines as today', () => {
+        const { out } = early(FINALS, T + 3000, T + 3000 + 20_001);
+        expect(out).toMatchObject({ outcome: 'declined' });
+    });
+
+    it('the last final ends with ".": declines', () => {
+        const { out } = early(['Suppose your model serving latency doubles', 'right after the cache invalidation.'], T + 3000, T + 7000);
+        expect(out).toMatchObject({ outcome: 'declined' });
+    });
+
+    it('fewer than 2 shared topic words: declines', () => {
+        const { out } = early(FINALS, T + 3000, T + 7000, 'Why that one?');
+        expect(out).toMatchObject({ outcome: 'declined' });
+    });
+
+    it('a stale positive recorded on turn N never reaches turn N+1\'s verdict', () => {
+        const m = mk({ revive: true });
+        m.speech(true, T);
+        m.final(FINALS[0], T + 1000);
+        m.speech(false, T + 1200);
+        expect(m.rescue(T + 2000, STALE)).toBeUndefined();
+        // turn N is judged a question, dispatches and closes; then a fresh turn N+1 hears the same finals and is declined
+        m.detected('whisper', T + 3000, 'question', m.snapshot().id!, 1, 0);
+        const closed = drain(m, T + 3000, T + 40_000).map((o) => o.d.kind);
+        expect(closed).toContain('dispatch');
+        expect(m.snapshot().open).toBe(false);
+        const t2 = T + 60_000;
+        m.speech(true, t2);
+        FINALS.forEach((f, i) => m.final(f, t2 + 1000 + i * 3000));
+        m.speech(false, t2 + 7200);
+        const id = m.snapshot().id!;
+        expect(m.detected('whisper', t2 + 8000, 'not-a-question', id, 2, 0)).toMatchObject({ outcome: 'declined' });
+    });
+
+    it('a stale positive on an already-declined turn still takes the backward path unchanged', () => {
+        const m = mk({ revive: true });
+        const v = declined(m);
+        expect(m.rescue(v + 1500, STALE)).toMatchObject({ outcome: 'revived', finals: 2 });
+    });
+});

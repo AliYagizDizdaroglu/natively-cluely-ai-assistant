@@ -22,13 +22,13 @@ describe.each([['revive on', true], ['revive off', false]])('RS1 RH19, %s', (_la
         expect(staleDrops).toHaveLength(2);
     });
 
-    it('rescue on: exactly 1 dispatch, from the turn\'s own 2 finals, outcome sequence declined -> revived, within 3.0 s of the second stale drop', () => {
+    it('rescue on: exactly 1 dispatch, from the turn\'s own 2 finals, outcome sequence revived (the first stale drop precedes the verdict, so the early path revives it; revive off: the backward path), within 3.0 s of the second stale drop', () => {
         const r = run(true);
         const d = r.decisions.filter((x) => x.kind === 'dispatch' && x.at >= rh19From);
         expect(d).toHaveLength(1);
         expect(d[0].text).toBe(f.events.finals.filter((x) => x.at >= rh19From).map((x) => x.text).join(' '));
         expect(d[0].finalAts).toHaveLength(2);
-        expect(r.outcomes.filter((o) => o.at >= rh19From).map((o) => o.o.outcome)).toEqual(revive ? ['declined', 'revived'] : ['revived']);
+        expect(r.outcomes.filter((o) => o.at >= rh19From).map((o) => o.o.outcome)).toEqual(['revived']);
         expect(d[0].at - staleDrops[1].at).toBeLessThanOrEqual(3000);
         expect(d[0].at - staleDrops[1].at).toBeGreaterThanOrEqual(0);
     });
