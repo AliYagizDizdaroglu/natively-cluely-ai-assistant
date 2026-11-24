@@ -82,6 +82,13 @@ describe('staleDrop (R11): the rescue call for a stale-mark drop', () => {
         expect(turn.rescue).not.toHaveBeenCalled();
     });
 
+    it('a stored positive writes one line (ids and counts only) and asks for no tick', () => {
+        const log = vi.fn();
+        expect(staleDrop(mkTurn({ outcome: 'stored', turn: 7, finals: 2 }), d('whisper'), true, 1, log)).toEqual({ tick: false });
+        expect(log).toHaveBeenCalledTimes(1);
+        expect(log).toHaveBeenCalledWith('[Main] turn: stale positive stored turn=7 finals=2');
+    });
+
     it('no outcome: no line, no tick', () => {
         const log = vi.fn();
         expect(staleDrop(mkTurn(undefined), d('whisper'), true, 1, log)).toEqual({ tick: false });
