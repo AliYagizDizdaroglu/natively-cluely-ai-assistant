@@ -1,0 +1,146 @@
+{
+ "run": "2026-11-23T11-05-11-b1-smoke",
+ "item": "RH19",
+ "predecessor": "RE09",
+ "items": [
+  {
+   "id": "RE09",
+   "level": "main",
+   "topic": "C14",
+   "kind": "spoken",
+   "q": "When would you choose a real-time endpoint over batch transform?",
+   "startSec": 557.2789999999999,
+   "clipSecs": 4.2545,
+   "playedAt": 1795431310389
+  },
+  {
+   "id": "RH19",
+   "level": "main",
+   "topic": "C15",
+   "kind": "spoken",
+   "q": "Real-time, serverless or batch transform for a model called two thousand times a day with a two-second SLA?",
+   "startSec": 581.5334999999999,
+   "clipSecs": 7.3195,
+   "playedAt": 1795431334643
+  }
+ ],
+ "from": 1795431308389,
+ "to": 1795431360243,
+ "events": {
+  "finals": [
+   {
+    "at": 1795431314664,
+    "text": "When would you choose a real time endpoint over batch transform?"
+   },
+   {
+    "at": 1795431336186,
+    "text": "Real time,"
+   },
+   {
+    "at": 1795431342011,
+    "text": "serverless or batch transform for a model called 2,000 times a day with a two second SLA,"
+   }
+  ],
+  "marks": [
+   {
+    "at": 1795431315177,
+    "source": "whisper",
+    "text": "When would you choose a real time endpoint over batch transform?"
+   }
+  ],
+  "classifies": [
+   {
+    "at": 1795431342697,
+    "finals": 2,
+    "verdict": "not-a-question",
+    "returnAt": 1795431343124
+   }
+  ],
+  "voice": [
+   {
+    "at": 1795431311080,
+    "on": true
+   },
+   {
+    "at": 1795431318315,
+    "on": false
+   },
+   {
+    "at": 1795431335337,
+    "on": true
+   },
+   {
+    "at": 1795431336307,
+    "on": true
+   },
+   {
+    "at": 1795431341602,
+    "on": true
+   },
+   {
+    "at": 1795431345833,
+    "on": false
+   }
+  ],
+  "speechStarts": [
+   {
+    "at": 1795431311080,
+    "vad": "true"
+   },
+   {
+    "at": 1795431335337,
+    "vad": "true"
+   },
+   {
+    "at": 1795431336307,
+    "vad": "true"
+   },
+   {
+    "at": 1795431341602,
+    "vad": "true"
+   }
+  ],
+  "utteranceEnds": [
+   {
+    "at": 1795431318315,
+    "vad": "false"
+   },
+   {
+    "at": 1795431345833,
+    "vad": "false"
+   }
+  ],
+  "gateOffs": [
+   1795431314157
+  ],
+  "raws": [
+   {
+    "at": 1795431315177,
+    "kind": "mark",
+    "source": "whisper",
+    "text": "When would you choose a real time endpoint over batch transform?",
+    "anchor": "When would you choose a real time endpoint over batch transform?"
+   },
+   {
+    "at": 1795431339265,
+    "kind": "drop",
+    "source": "whisper",
+    "text": "When would you choose a real time endpoint over batch transform?",
+    "reason": "stale-mark",
+    "anchor": "When would you choose a real time endpoint over batch transform?"
+   }
+  ],
+  "recorded": [
+   {
+    "at": 1795431315367,
+    "kind": "dispatch",
+    "finals": 1,
+    "text": "When would you choose a real time endpoint over batch transform?",
+    "turnId": 25,
+    "firstVisibleAt": 1795431318669,
+    "endAt": 1795431318725,
+    "endKind": "completed"
+   }
+  ]
+ }
+}

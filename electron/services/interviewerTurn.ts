@@ -183,6 +183,8 @@ interface OpenTurn {
     sealedAt: number | null;
     /** Bundle-2 R10: when the "not a question" verdict arrived (a parked turn's `declined.at` too); null: none. */
     verdictAt: number | null;
+    /** Bundle-2 R10, early shape: the latest stale-mark whisper positive that arrived while this turn was open, had finals and no verdict yet; null: none. Lives on the turn, never leaks to another. */
+    stalePositive: { at: number; text: string } | null;
 }
 
 /** What the machine remembers of the turn it closed last (D2): only what the late-final absorb rule reads. */
@@ -194,6 +196,15 @@ interface ClosedTurn {
     sealed: boolean;
     /** A voice-on in (dispatch, closedAt], snapshotted AT the close: a voice-on after the close never counts (N1). */
     voiceAfterDispatch: boolean;
+}
+
+/** The R10 content gates, shared by rescue() and the early path in detected(): the topic words `text` shares with the finals, or null when a gate fails. */
+function rescueShared(finals: { text: string }[], text: string): number | null {
+    if (RESCUE_TERMINATED.test(finals[finals.length - 1].text.trim())) return null;   // a statement ends in "." / "!": not a question lost to a missing "?"
+    const mine = topicWords(finals.map((f) => f.text).join(' '));
+    let shared = 0;
+    for (const w of topicWords(text)) if (mine.has(w)) shared++;
+    return shared < RESCUE_MIN_SHARED ? null : shared;
 }
 
 export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS, finished: (text: string) => boolean = readsFinished, opts: TurnOptions = {}): InterviewerTurn {
@@ -281,6 +292,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
                 voiceOnsAfterDispatch: [],
                 sealedAt: null,
                 verdictAt: null,
+                stalePositive: null,
             };
         }
         return turn;
@@ -416,6 +428,16 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             applyInherit(t);
             if (verdict === 'not-a-question') t.verdictAt = at;
             if (revive && verdict === 'not-a-question') {
+                // R10 early shape: a stale-mark positive that arrived before this verdict rescues the turn if the same gates pass now.
+                const sp = rescueOn ? t.stalePositive : null;
+                if (sp && at - sp.at <= RESCUE_WINDOW_MS) {
+                    const shared = rescueShared(t.finals, sp.text);
+                    if (shared !== null) {
+                        t.detected = true;
+                        t.detectedAt = at;
+                        return { outcome: 'revived', score: overlap(sp.text, t.finals.map((f) => f.text).join(' ')), finals: t.finals.length, turn: t.id, shared };
+                    }
+                }
                 t.declined = { at };
                 return { outcome: 'declined', finals: t.finals.length, turn: t.id };
             }
@@ -459,17 +481,17 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
         rescue(at: number, text: string): DetectedOutcome | void {
             if (!rescueOn) return;
             reopenIfStale(at);   // a parked turn whose window ran out becomes lastDeclined here
+            // R10 early shape: an open, undetected turn with finals and no verdict yet remembers the positive for detected() (latest wins).
+            // The backward path below never fired for such a turn (a newer open turn WITH finals blocks it, Rm2), so returning here changes nothing else.
+            if (turn && !turn.declined && !turn.detected && turn.finals.length > 0) { turn.stalePositive = { at, text }; return; }
             const parked = turn !== null && turn.declined !== null;
             const src = parked ? turn : lastDeclined;
             if (!src || src.finals.length === 0) return;
             const verdictAt = parked ? src.declined!.at : src.verdictAt;
             if (verdictAt === null || at - verdictAt > RESCUE_WINDOW_MS) return;
-            if (RESCUE_TERMINATED.test(src.finals[src.finals.length - 1].text.trim())) return;   // a statement ends in "." / "!": not a question lost to a missing "?"
+            const shared = rescueShared(src.finals, text);
+            if (shared === null) return;
             const joined = src.finals.map((f) => f.text).join(' ');
-            const mine = topicWords(joined);
-            let shared = 0;
-            for (const w of topicWords(text)) if (mine.has(w)) shared++;
-            if (shared < RESCUE_MIN_SHARED) return;
             if (!parked) {
                 // Rm2: a newer open turn WITH finals blocks the rescue; one without is discarded silently.
                 if (turn && turn.finals.length > 0) return;
