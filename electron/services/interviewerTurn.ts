@@ -74,7 +74,8 @@ export interface TurnOptions {
 export type DetectedOutcome =
     | { outcome: 'declined'; finals: number; turn: number }
     /** `shared`: set only by rescue() (the topic words the stale positive shared with the declined turn). */
-    | { outcome: 'revived'; score: number; finals: number; turn: number; shared?: number }
+    /** `ageMs`: set only by the early path in detected() (verdict at - the stored stale positive's at). */
+    | { outcome: 'revived'; score: number; finals: number; turn: number; shared?: number; ageMs?: number }
     /** the positive did not fit: the parked turn `turn` was closed (not-a-question) and a fresh one opened. A parked turn that went stale and was replaced inside reopenIfStale stays silent, as a stale dispatched turn does today. */
     | { outcome: 'stepped-aside'; turn: number };
 
@@ -91,6 +92,16 @@ const contentWords = (s: string): Set<string> => { const tokens: string[] = s.to
 const RESCUE_WINDOW_MS = 20_000;
 const RESCUE_MIN_SHARED = 2;
 const RESCUE_TERMINATED = /[.!]["'”’)\]]*$/;
+/**
+ * R2 (2026-11-24 review): the turn's OWN words must read as a question, since the stale positive's text is the PREVIOUS answered question and
+ * topic overlap with it says nothing about this turn. A "?" or an interrogative/request cue as a whole word/phrase, plus a "X or Y" alternation
+ * (RH19's own text, "serverless or batch transform ... SLA,", has no other cue; the review named alternation as an accepted question shape).
+ * Provenance: the cue list is the 2026-11-24 brief's (no existing interrogative list in the repo fits: ChipDeduper FRAME_WORDS is a stop-list, not a cue list).
+ */
+const OWN_QUESTION_CUE = /\?|\b(?:what|how|why|when|where|which|who|whose|can you|could you|would you|will you|do you|did you|does|is it|are you|have you|tell me|walk me|describe|explain|compare|give me|or)\b/i;
+export function ownQuestionCue(finals: { text: string }[]): boolean {
+    return OWN_QUESTION_CUE.test(finals.map((f) => f.text).join(' '));
+}
 const topicWords = (s: string): Set<string> => new Set([...contentWords(s)].filter((w) => !FRAME_WORDS.has(w)));
 
 const TRAILING_CONNECTIVE = /\b(and|or|so|but|because|with|for|to|of|the|a|an|then|also|plus|versus|vs|including|like|such as|as)\s*$/i;
@@ -183,7 +194,11 @@ interface OpenTurn {
     sealedAt: number | null;
     /** Bundle-2 R10: when the "not a question" verdict arrived (a parked turn's `declined.at` too); null: none. */
     verdictAt: number | null;
-    /** Bundle-2 R10, early shape: the latest stale-mark whisper positive that arrived while this turn was open, had finals and no verdict yet; null: none. Lives on the turn, never leaks to another. */
+    /**
+     * Bundle-2 R10, early shape: the latest stale-mark whisper positive that arrived while this turn was open, undetected, NOT parked (declined) and had finals;
+     * null: none. That includes a turn whose "no" verdict was already applied and which then rejoined (a continued, declined turn is an ordinary undetected turn again),
+     * so a positive is cleared by the next applied "no" verdict (revive or decline): one verdict uses it. Lives on the turn, never leaks to another.
+     */
     stalePositive: { at: number; text: string } | null;
 }
 
@@ -201,6 +216,7 @@ interface ClosedTurn {
 /** The R10 content gates, shared by rescue() and the early path in detected(): the topic words `text` shares with the finals, or null when a gate fails. */
 function rescueShared(finals: { text: string }[], text: string): number | null {
     if (RESCUE_TERMINATED.test(finals[finals.length - 1].text.trim())) return null;   // a statement ends in "." / "!": not a question lost to a missing "?"
+    if (!ownQuestionCue(finals)) return null;   // R2: the turn itself must ask something (a same-topic lead-in or acknowledgement does not)
     const mine = topicWords(finals.map((f) => f.text).join(' '));
     let shared = 0;
     for (const w of topicWords(text)) if (mine.has(w)) shared++;
@@ -430,12 +446,13 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             if (revive && verdict === 'not-a-question') {
                 // R10 early shape: a stale-mark positive that arrived before this verdict rescues the turn if the same gates pass now.
                 const sp = rescueOn ? t.stalePositive : null;
+                t.stalePositive = null;   // one applied verdict uses the positive, whether it revives or declines: a later verdict (after a rejoin) never reuses a rejected one
                 if (sp && at - sp.at <= RESCUE_WINDOW_MS) {
                     const shared = rescueShared(t.finals, sp.text);
                     if (shared !== null) {
                         t.detected = true;
                         t.detectedAt = at;
-                        return { outcome: 'revived', score: overlap(sp.text, t.finals.map((f) => f.text).join(' ')), finals: t.finals.length, turn: t.id, shared };
+                        return { outcome: 'revived', score: overlap(sp.text, t.finals.map((f) => f.text).join(' ')), finals: t.finals.length, turn: t.id, shared, ageMs: at - sp.at };
                     }
                 }
                 t.declined = { at };
@@ -481,7 +498,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
         rescue(at: number, text: string): DetectedOutcome | void {
             if (!rescueOn) return;
             reopenIfStale(at);   // a parked turn whose window ran out becomes lastDeclined here
-            // R10 early shape: an open, undetected turn with finals and no verdict yet remembers the positive for detected() (latest wins).
+            // R10 early shape: an open, undetected, not-parked turn with finals (a rejoined turn that was declined before qualifies too) remembers the positive for its next applied "no" verdict (latest wins).
             // The backward path below never fired for such a turn (a newer open turn WITH finals blocks it, Rm2), so returning here changes nothing else.
             if (turn && !turn.declined && !turn.detected && turn.finals.length > 0) { turn.stalePositive = { at, text }; return; }
             const parked = turn !== null && turn.declined !== null;
