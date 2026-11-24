@@ -207,23 +207,50 @@ describe('RS4 rescue, stale positive before the verdict (revive on)', () => {
         expect(out).toMatchObject({ outcome: 'declined' });
     });
 
-    it('a stale positive recorded on turn N never reaches turn N+1\'s verdict', () => {
+    it("a stale positive recorded on turn N never reaches turn N+1's verdict, even inside the 20 s window", () => {
         const m = mk({ revive: true });
         m.speech(true, T);
         m.final(FINALS[0], T + 1000);
         m.speech(false, T + 1200);
         expect(m.rescue(T + 2000, STALE)).toBeUndefined();
-        // turn N is judged a question, dispatches and closes; then a fresh turn N+1 hears the same finals and is declined
-        m.detected('whisper', T + 3000, 'question', m.snapshot().id!, 1, 0);
-        const closed = drain(m, T + 3000, T + 40_000).map((o) => o.d.kind);
+        // turn N is judged a question, dispatches at ~T+4900 and closes at ~T+12900 (8 s continuation)
+        m.detected('whisper', T + 2500, 'question', m.snapshot().id!, 1, 0);
+        const all = drain(m, T + 2500, T + 13_000);
+        const closed = all.map((o) => o.d.kind);
         expect(closed).toContain('dispatch');
         expect(m.snapshot().open).toBe(false);
-        const t2 = T + 60_000;
+        // turn N+1 hears the same finals; its verdict lands 17 s after N's stored positive (< 20 s): it must still decline
+        const t2 = T + 13_500;
         m.speech(true, t2);
-        FINALS.forEach((f, i) => m.final(f, t2 + 1000 + i * 3000));
-        m.speech(false, t2 + 7200);
+        FINALS.forEach((f, i) => m.final(f, t2 + i * 1500));
+        m.speech(false, t2 + 3200);
         const id = m.snapshot().id!;
-        expect(m.detected('whisper', t2 + 8000, 'not-a-question', id, 2, 0)).toMatchObject({ outcome: 'declined' });
+        expect(m.detected('whisper', T + 19_000, 'not-a-question', id, 2, 0)).toMatchObject({ outcome: 'declined' });
+    });
+
+    describe('a verdict dropped because the turn grew keeps the stored positive', () => {
+        /** finals[0] heard, positive stored at T+2000, finals[1] joins (the old verdict, judged on 1 final, is dropped), then a re-classify says no at `reAt`. */
+        function grown(reAt: number) {
+            const m = mk({ revive: true });
+            m.speech(true, T);
+            m.final(FINALS[0], T + 1000);
+            m.speech(false, T + 1200);
+            const id = m.snapshot().id!;
+            expect(m.rescue(T + 2000, STALE)).toBeUndefined();
+            m.speech(true, T + 3000);
+            m.final(FINALS[1], T + 4000);
+            m.speech(false, T + 4200);
+            expect(m.detected('whisper', T + 4500, 'not-a-question', id, 1, 0)).toBeUndefined();   // dropped: the turn grew
+            return m.detected('whisper', reAt, 'not-a-question', id, 2, 0);
+        }
+
+        it('re-classify within 20 s of the positive: revived', () => {
+            expect(grown(T + 8000)).toMatchObject({ outcome: 'revived', finals: 2 });
+        });
+
+        it('re-classify more than 20 s after the positive: declined', () => {
+            expect(grown(T + 2000 + 20_001)).toMatchObject({ outcome: 'declined', finals: 2 });
+        });
     });
 
     it('a stale positive on an already-declined turn still takes the backward path unchanged', () => {
