@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 // Same electron + @google/genai shims as LLMHelper.abortOnClose.test.ts.
 vi.mock('electron', () => ({
@@ -37,6 +40,9 @@ let tags: string[];
 const tagsResponse = () => ({ ok: true, json: async () => ({ models: tags.map((name) => ({ name })) }) });
 
 beforeEach(() => {
+    // The shell's own settings must not change what the code under test reads from process.env.
+    vi.stubEnv('NATIVELY_QWEN_FALLBACK', '');
+    vi.stubEnv('NATIVELY_QWEN_FALLBACK_MODEL', '');
     calls = [];
     tags = [];
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: any) => {
@@ -110,5 +116,40 @@ describe('start-up "Hello" does not evict Qwen (review follow-up B)', () => {
         });
         const h = new LLMHelper(undefined, true, 'missing:1');
         await vi.waitFor(() => expect((h as any).ollamaModel).toBe(QWEN));
+    });
+});
+
+describe('streamWithOllama carries the runner options of the legs (fix round 1, F1)', () => {
+    const drain = async (h: LLMHelper, imagePaths?: string[]) => { for await (const _ of (h as any).streamWithOllama('q', undefined, 'sys', imagePaths)) void _; };
+    const mk = (model: string) => { tags = [model]; const h = new LLMHelper(undefined, true, model); return h; };
+    const img = path.join(os.tmpdir(), 'qwen-runner-opts-test.png');   // not a decodable image: sharp fails, the raw-bytes fallback still yields an images array
+    beforeEach(() => fs.writeFileSync(img, Buffer.from('not-a-png')));
+    afterEach(() => fs.rmSync(img, { force: true }));
+    const lastBody = () => calls[calls.length - 1].body;
+
+    it('fallback model, text request (/api/generate): num_ctx + num_batch added, temperature unchanged', async () => {
+        const h = mk(QWEN);
+        await vi.waitFor(() => expect(generates().length).toBeGreaterThan(0));
+        calls = [];
+        await drain(h);
+        expect(calls[0].url).toMatch(/\/api\/generate$/);
+        expect(lastBody().options).toEqual({ temperature: 0.7, num_ctx: OPTIONS.num_ctx, num_batch: OPTIONS.num_batch });
+    });
+    it('fallback model, image request (/api/chat): num_ctx + num_batch added, temperature unchanged', async () => {
+        const h = mk(QWEN);
+        await vi.waitFor(() => expect(generates().length).toBeGreaterThan(0));
+        calls = [];
+        await drain(h, [img]);
+        expect(calls[0].url).toMatch(/\/api\/chat$/);
+        expect(lastBody().options).toEqual({ temperature: 0.2, num_ctx: OPTIONS.num_ctx, num_batch: OPTIONS.num_batch });
+    });
+    it('another model: both requests keep exactly their old options', async () => {
+        const h = mk('gemma4:e4b');
+        await vi.waitFor(() => expect(generates().length).toBeGreaterThan(0));
+        calls = [];
+        await drain(h);
+        expect(lastBody().options).toEqual({ temperature: 0.7 });
+        await drain(h, [img]);
+        expect(lastBody().options).toEqual({ temperature: 0.2 });
     });
 });

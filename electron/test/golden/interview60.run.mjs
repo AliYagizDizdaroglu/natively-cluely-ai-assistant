@@ -194,7 +194,7 @@ function commandLineOf(pid) {
  * of an unrelated session also has this checkout's path on its command line,
  * and killing node.exe by path prefix took those out too).
  */
-function appStop() {
+function appStop(releaseQwen = true) {
     fs.mkdirSync(RUNS_DIR, { recursive: true });
     if (fs.existsSync(PID_FILE)) {
         const pid = Number(fs.readFileSync(PID_FILE, 'utf8').trim());
@@ -239,7 +239,8 @@ function appStop() {
     }
     // The tree kill gives the app no chance to release the local Qwen model it held for the meeting (13.5 GB of VRAM). Empty request +
     // keep_alive 0 expires the runner without loading anything. Synchronous (this is also an 'exit' listener); Ollama down must not throw.
-    if (process.env.NATIVELY_QWEN_FALLBACK === '1') {
+    // Not at the opening stop of auto(): a Qwen pre-warmed for the flight (qwen-warm.cjs) must survive it.
+    if (releaseQwen && process.env.NATIVELY_QWEN_FALLBACK === '1') {
         const model = process.env.NATIVELY_QWEN_FALLBACK_MODEL?.trim() || 'qwen3.8-27b:ud-q3_k_xl';   // = QWEN_SHADOW_DEFAULT_MODEL
         let ok = false;
         try {
@@ -567,13 +568,13 @@ function runPreflight() {
  * rather than wastes the hour.
  */
 async function auto(label = 'after') {
-    appStop();
+    appStop(false);
     // ...and every exit of this process stops it again: the gate's process.exit, a probe that
     // gave up, a failed start, a crash. Left running, the app stays in its auto-started
     // meeting with the mic, Live and warm-ups on (after s50m, 2026-09-22: eleven hours).
     // appStop is synchronous, as an 'exit' listener must be. Ceiling: Ctrl+C or a killed
     // task emits no 'exit' — after one of those, run app:stop by hand.
-    process.on('exit', appStop);
+    process.on('exit', () => appStop());   // not `appStop` itself: 'exit' passes the exit code as the first argument
     console.log('AUTO  building electron…');
     execFileSync('cmd.exe', ['/c', 'npm', 'run', 'build:electron'], { cwd: PROJ, stdio: 'inherit' });
     await appStart();

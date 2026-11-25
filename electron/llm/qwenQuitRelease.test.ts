@@ -53,4 +53,17 @@ describe('qwenQuitRelease (review follow-up C2): the release must land before th
         expect(event2.preventDefault).not.toHaveBeenCalled();
         expect(f).toHaveBeenCalledTimes(1);
     });
+
+    // Fix round 1, F4: a second quit DURING the hold.
+    it('the pending callback does not call quit() again once another before-quit already went through', async () => {
+        vi.useFakeTimers();
+        const event = { preventDefault: vi.fn() }, quit = vi.fn();
+        const hang = vi.fn(() => new Promise(() => {})) as unknown as typeof fetch;
+        expect(qwenQuitRelease(event, quit, ON, hang)).toBe(true);
+        const event2 = { preventDefault: vi.fn() };
+        expect(qwenQuitRelease(event2, quit, ON, hang)).toBe(false);   // the user quits again: this pass runs the cleanup and the app exits
+        expect(event2.preventDefault).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(QWEN_QUIT_RELEASE_CAP_MS + 10);
+        expect(quit).not.toHaveBeenCalled();
+    });
 });
