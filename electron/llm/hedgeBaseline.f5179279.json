@@ -1,0 +1,242 @@
+{
+  "recordedFrom": "f5179279 (unchanged code)",
+  "scenarios": {
+    "front-wins": {
+      "chunks": [
+        "__model_source:gemini-3.1-flash-lite__",
+        "__model_source:gemini-3.5-flash-lite (hedge)__",
+        "Front answer",
+        "ed",
+        "."
+      ],
+      "sdk": [
+        "gemini-3.5-flash-lite:HIGH"
+      ],
+      "error": null,
+      "lines": [
+        "[Answer] cue rule: skipped words=5",
+        "[LLMHelper] ModesManager injection failed (non-fatal): Cannot find module './services/ModesManager'\nRequire stack:\n- <ROOT>\\electron\\LLMHelper.ts",
+        "[LLMHelper] verbal hedge: front=gemini-3.5-flash-lite back=gemini-3.1-flash-lite trigger=2500ms",
+        "[LLMHelper] verbal hedge: won by gemini-3.5-flash-lite at 1000ms; other=not-started",
+        "[Answer] cue block: expected-empty (cue rule skipped)",
+        "[Answer] budget: words=2 cut=no allowance=no"
+      ]
+    },
+    "back-wins-after-trigger": {
+      "chunks": [
+        "__model_source:gemini-3.1-flash-lite__",
+        "__model_source:gemini-3.1-flash-lite (hedge)__",
+        "Back answer",
+        "ed",
+        "."
+      ],
+      "sdk": [
+        "gemini-3.5-flash-lite:HIGH",
+        "gemini-3.1-flash-lite:LOW"
+      ],
+      "error": null,
+      "lines": [
+        "[Answer] cue rule: skipped words=5",
+        "[LLMHelper] ModesManager injection failed (non-fatal): Cannot find module './services/ModesManager'\nRequire stack:\n- <ROOT>\\electron\\LLMHelper.ts",
+        "[LLMHelper] verbal hedge: front=gemini-3.5-flash-lite back=gemini-3.1-flash-lite trigger=2500ms",
+        "[LLMHelper] verbal hedge: back started at 2500ms reason=trigger",
+        "[LLMHelper] verbal hedge: won by gemini-3.1-flash-lite at 3000ms; other=aborted",
+        "[Answer] cue block: expected-empty (cue rule skipped)",
+        "[Answer] budget: words=2 cut=no allowance=no"
+      ]
+    },
+    "front-error-back-wins": {
+      "chunks": [
+        "__model_source:gemini-3.1-flash-lite__",
+        "__model_source:gemini-3.1-flash-lite (hedge)__",
+        "Back answer",
+        "ed",
+        "."
+      ],
+      "sdk": [
+        "gemini-3.5-flash-lite:HIGH",
+        "gemini-3.1-flash-lite:LOW"
+      ],
+      "error": null,
+      "lines": [
+        "[Answer] cue rule: skipped words=5",
+        "[LLMHelper] ModesManager injection failed (non-fatal): Cannot find module './services/ModesManager'\nRequire stack:\n- <ROOT>\\electron\\LLMHelper.ts",
+        "[LLMHelper] verbal hedge: front=gemini-3.5-flash-lite back=gemini-3.1-flash-lite trigger=2500ms",
+        "[LLMHelper] verbal hedge: gemini-3.5-flash-lite failed before its first token: got status: 503 Service Unavailable",
+        "[LLMHelper] verbal hedge: back started at 0ms reason=front-error",
+        "[LLMHelper] verbal hedge: won by gemini-3.1-flash-lite at 0ms; other=failed",
+        "[Answer] cue block: expected-empty (cue rule skipped)",
+        "[Answer] budget: words=2 cut=no allowance=no"
+      ]
+    },
+    "front-wins-after-trigger-back-stalls": {
+      "chunks": [
+        "__model_source:gemini-3.1-flash-lite__",
+        "__model_source:gemini-3.5-flash-lite (hedge)__",
+        "Front answered la",
+        "te",
+        "."
+      ],
+      "sdk": [
+        "gemini-3.5-flash-lite:HIGH",
+        "gemini-3.1-flash-lite:LOW"
+      ],
+      "error": null,
+      "lines": [
+        "[Answer] cue rule: skipped words=5",
+        "[LLMHelper] ModesManager injection failed (non-fatal): Cannot find module './services/ModesManager'\nRequire stack:\n- <ROOT>\\electron\\LLMHelper.ts",
+        "[LLMHelper] verbal hedge: front=gemini-3.5-flash-lite back=gemini-3.1-flash-lite trigger=2500ms",
+        "[LLMHelper] verbal hedge: back started at 2500ms reason=trigger",
+        "[LLMHelper] verbal hedge: won by gemini-3.5-flash-lite at 4000ms; other=aborted",
+        "[Answer] cue block: expected-empty (cue rule skipped)",
+        "[Answer] budget: words=3 cut=no allowance=no"
+      ]
+    },
+    "back-errors-front-wins-after-trigger": {
+      "chunks": [
+        "__model_source:gemini-3.1-flash-lite__",
+        "__model_source:gemini-3.5-flash-lite (hedge)__",
+        "Front answered la",
+        "te",
+        "."
+      ],
+      "sdk": [
+        "gemini-3.5-flash-lite:HIGH",
+        "gemini-3.1-flash-lite:LOW"
+      ],
+      "error": null,
+      "lines": [
+        "[Answer] cue rule: skipped words=5",
+        "[LLMHelper] ModesManager injection failed (non-fatal): Cannot find module './services/ModesManager'\nRequire stack:\n- <ROOT>\\electron\\LLMHelper.ts",
+        "[LLMHelper] verbal hedge: front=gemini-3.5-flash-lite back=gemini-3.1-flash-lite trigger=2500ms",
+        "[LLMHelper] verbal hedge: back started at 2500ms reason=trigger",
+        "[LLMHelper] verbal hedge: gemini-3.1-flash-lite failed before its first token: got status: 503 Service Unavailable",
+        "[LLMHelper] verbal hedge: won by gemini-3.5-flash-lite at 4000ms; other=failed",
+        "[Answer] cue block: expected-empty (cue rule skipped)",
+        "[Answer] budget: words=3 cut=no allowance=no"
+      ]
+    },
+    "both-503-then-redirect-answers": {
+      "chunks": [
+        "__model_source:gemini-3.1-flash-lite__",
+        "__model_source:gemini-3.5-flash-lite (fallback)__",
+        "__model_source:gemini-3.5-flash-lite (hedge)__",
+        "Redirect answer",
+        "ed",
+        "."
+      ],
+      "sdk": [
+        "gemini-3.5-flash-lite:HIGH",
+        "gemini-3.1-flash-lite:LOW",
+        "gemini-3.5-flash-lite:HIGH"
+      ],
+      "error": null,
+      "lines": [
+        "[Answer] cue rule: skipped words=5",
+        "[LLMHelper] ModesManager injection failed (non-fatal): Cannot find module './services/ModesManager'\nRequire stack:\n- <ROOT>\\electron\\LLMHelper.ts",
+        "[LLMHelper] verbal hedge: front=gemini-3.5-flash-lite back=gemini-3.1-flash-lite trigger=2500ms",
+        "[LLMHelper] verbal hedge: gemini-3.5-flash-lite failed before its first token: got status: 503 Service Unavailable",
+        "[LLMHelper] verbal hedge: back started at 0ms reason=front-error",
+        "[LLMHelper] verbal hedge: no answer - front error, back error",
+        "[WhatToAnswerLLM] verbal primary failed before first token (got status: 503 Service Unavailable) — redirecting to gemini-3.5-flash-lite",
+        "[LLMHelper] verbal hedge: front=gemini-3.5-flash-lite back=gemini-3.1-flash-lite trigger=2500ms",
+        "[LLMHelper] verbal hedge: won by gemini-3.5-flash-lite at 0ms; other=not-started",
+        "[Answer] cue block: expected-empty (cue rule skipped)",
+        "[Answer] budget: words=2 cut=no allowance=no"
+      ]
+    },
+    "all-four-503": {
+      "chunks": [
+        "__model_source:gemini-3.1-flash-lite__",
+        "__model_source:gemini-3.5-flash-lite (fallback)__",
+        "[No answer — both the primary model and the gemini-3.5-flash-lite fallback failed: got status: 503 Service Unavailable]"
+      ],
+      "sdk": [
+        "gemini-3.5-flash-lite:HIGH",
+        "gemini-3.1-flash-lite:LOW",
+        "gemini-3.5-flash-lite:HIGH",
+        "gemini-3.1-flash-lite:LOW"
+      ],
+      "error": null,
+      "lines": [
+        "[Answer] cue rule: skipped words=5",
+        "[LLMHelper] ModesManager injection failed (non-fatal): Cannot find module './services/ModesManager'\nRequire stack:\n- <ROOT>\\electron\\LLMHelper.ts",
+        "[LLMHelper] verbal hedge: front=gemini-3.5-flash-lite back=gemini-3.1-flash-lite trigger=2500ms",
+        "[LLMHelper] verbal hedge: gemini-3.5-flash-lite failed before its first token: got status: 503 Service Unavailable",
+        "[LLMHelper] verbal hedge: back started at 0ms reason=front-error",
+        "[LLMHelper] verbal hedge: no answer - front error, back error",
+        "[WhatToAnswerLLM] verbal primary failed before first token (got status: 503 Service Unavailable) — redirecting to gemini-3.5-flash-lite",
+        "[LLMHelper] verbal hedge: front=gemini-3.5-flash-lite back=gemini-3.1-flash-lite trigger=2500ms",
+        "[LLMHelper] verbal hedge: gemini-3.5-flash-lite failed before its first token: got status: 503 Service Unavailable",
+        "[LLMHelper] verbal hedge: back started at 0ms reason=front-error",
+        "[LLMHelper] verbal hedge: no answer - front error, back error",
+        "[WhatToAnswerLLM] Stream failed: Error: got status: 503 Service Unavailable"
+      ]
+    },
+    "both-empty": {
+      "chunks": [
+        "__model_source:gemini-3.1-flash-lite__"
+      ],
+      "sdk": [
+        "gemini-3.5-flash-lite:HIGH",
+        "gemini-3.1-flash-lite:LOW"
+      ],
+      "error": null,
+      "lines": [
+        "[Answer] cue rule: skipped words=5",
+        "[LLMHelper] ModesManager injection failed (non-fatal): Cannot find module './services/ModesManager'\nRequire stack:\n- <ROOT>\\electron\\LLMHelper.ts",
+        "[LLMHelper] verbal hedge: front=gemini-3.5-flash-lite back=gemini-3.1-flash-lite trigger=2500ms",
+        "[LLMHelper] verbal hedge: back started at 0ms reason=front-empty",
+        "[LLMHelper] verbal hedge: no answer - front empty, back empty",
+        "[Answer] cue block: expected-empty (cue rule skipped)",
+        "[Answer] budget: words=0 cut=no allowance=no"
+      ]
+    },
+    "both-stall-until-cap": {
+      "chunks": [
+        "__model_source:gemini-3.1-flash-lite__",
+        "[No answer — no answer in time (30 s) — ask again]"
+      ],
+      "sdk": [
+        "gemini-3.5-flash-lite:HIGH",
+        "gemini-3.1-flash-lite:LOW"
+      ],
+      "error": null,
+      "lines": [
+        "[Answer] cue rule: skipped words=5",
+        "[LLMHelper] ModesManager injection failed (non-fatal): Cannot find module './services/ModesManager'\nRequire stack:\n- <ROOT>\\electron\\LLMHelper.ts",
+        "[LLMHelper] verbal hedge: front=gemini-3.5-flash-lite back=gemini-3.1-flash-lite trigger=2500ms",
+        "[LLMHelper] verbal hedge: back started at 2500ms reason=trigger",
+        "[WhatToAnswerLLM] no answer in time (30 s): ending the answer"
+      ]
+    },
+    "winner-dies-mid-answer-reask": {
+      "chunks": [
+        "__model_source:gemini-3.1-flash-lite__",
+        "__model_source:gemini-3.5-flash-lite (hedge)__",
+        "A first sentence is spoken her",
+        "__answer_restart__",
+        "__model_source:gemini-3.1-flash-lite (fallback)__",
+        "The re-ask answer",
+        "ed",
+        "."
+      ],
+      "sdk": [
+        "gemini-3.5-flash-lite:HIGH",
+        "gemini-3.1-flash-lite:LOW"
+      ],
+      "error": null,
+      "lines": [
+        "[Answer] cue rule: skipped words=5",
+        "[LLMHelper] ModesManager injection failed (non-fatal): Cannot find module './services/ModesManager'\nRequire stack:\n- <ROOT>\\electron\\LLMHelper.ts",
+        "[LLMHelper] verbal hedge: front=gemini-3.5-flash-lite back=gemini-3.1-flash-lite trigger=2500ms",
+        "[LLMHelper] verbal hedge: won by gemini-3.5-flash-lite at 0ms; other=not-started",
+        "[Answer] cue block: expected-empty (cue rule skipped)",
+        "[LLMHelper] verbal re-ask: gemini-3.5-flash-lite died mid-answer (socket hang up); gemini-3.1-flash-lite restarted the answer, first token at 0ms",
+        "[Answer] cue block: expected-empty (cue rule skipped)",
+        "[Answer] budget: words=3 cut=no allowance=no"
+      ]
+    },
+    "shadow-request-body": "{\"model\":\"qwen3.8-27b:ud-q3_k_xl\",\"stream\":true,\"think\":false,\"keep_alive\":\"30m\",\"options\":{\"temperature\":0.7,\"top_p\":0.8,\"top_k\":20,\"presence_penalty\":1.5,\"num_ctx\":16384,\"num_batch\":2048,\"num_predict\":1024},\"messages\":[{\"role\":\"system\",\"content\":\"SYS\"},{\"role\":\"user\",\"content\":\"USER\"}]}"
+  }
+}
