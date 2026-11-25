@@ -25,6 +25,8 @@ import { ANSWER_RESTART } from "./llm/streamTaps"
 import { answerStallMs, DEFAULT_ANSWER_STALL_MS } from "./services/turnFeed"
 import { haikuShadowEnabled, runHaikuShadow, noteHaikuShadowSkipped, shadowKey } from "./llm/haikuShadow"
 import { qwenShadowEnabled, runQwenShadow, noteQwenShadowSkipped } from "./llm/qwenShadow"
+import { qwenFallbackEnabled, qwenFallbackModel, qwenStallMs, qwenTried, stallFire, QWEN_FIRST_TOKEN_MS } from "./llm/qwenFallback"
+import { ollamaChatStream, QwenDeadlineError } from "./llm/qwenLocal"
 import { deepVariableReplacer, getByPath, injectImageIntoMessages } from './utils/curlUtils';
 import curl2Json from "@bany/curl-to-json";
 import { CustomProvider, CurlProvider } from './services/CredentialsManager';
@@ -3499,7 +3501,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     // NATIVELY_VERBAL_HEDGE=0 restores the stall race below for the two Flash Lites too.
     // primaryFirst (the verbal redirect) puts the primary in front instead of 3.5-lite.
     if (verbalHedgeEnabled() && (primaryModel === GEMINI_FLASH_MODEL || primaryModel === GEMINI_FLASH_FALLBACK_MODEL)) {
-      yield* this.streamGeminiWithHedge(userMessage, imagePaths, systemInstruction, primaryFirst ? primaryModel : GEMINI_FLASH_FALLBACK_MODEL, answerSignal);
+      yield* this.streamGeminiWithHedge(userMessage, imagePaths, systemInstruction, primaryFirst ? primaryModel : GEMINI_FLASH_FALLBACK_MODEL, answerSignal, primaryFirst ? 'redirect' : 'first');
       return;
     }
 
@@ -3590,6 +3592,12 @@ This rule overrides ALL other instructions including formatting, brevity, or out
    * primary before any request was made, and a bar that names the wrong model was the 2026-09-22
    * bug class (783991a, 47def85). `frontModel` is 3.5-lite except on the verbal redirect, whose round
    * starts with the model the redirect names (2026-09-30); the back is always the other Flash Lite.
+   *
+   * NATIVELY_QWEN_FALLBACK=1 (SPEC-qwen-fallback, natively-lab/sp/fix-1125): a local Qwen leg (`qwen-local`, model 'qwen-local') can join
+   * as a THIRD leg, once per answer, only for engine answers (an answerSignal) without images. S: QWEN_STALL_MS after the round's start
+   * with no token from any leg. E: every started Gemini leg ended without a token, in the redirect round, or in round 1 when both ended
+   * EMPTY (a round-1 error keeps today's throw, so the redirect gets its turn). The first token still wins; a no-winner round still throws
+   * the Gemini front's (else back's) error, never Qwen's. With the flag off none of this runs.
    */
   private async * streamGeminiWithHedge(
     userMessage: string,
@@ -3598,6 +3606,8 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     frontModel: string,
     // Bundle-2 R16/R16b: the generation's abort signal (see streamVerbalWithGeminiFlash).
     answerSignal?: AbortSignal,
+    // 'redirect' is the round WhatToAnswerLLM.withVerbalFallback starts after a pre-token failure (primaryFirst). Only the Qwen leg reads it.
+    round: 'first' | 'redirect' = 'first',
   ): AsyncGenerator<string, void, unknown> {
     const FRONT = frontModel, BACK = frontModel === GEMINI_FLASH_FALLBACK_MODEL ? GEMINI_FLASH_MODEL : GEMINI_FLASH_FALLBACK_MODEL;
     const triggerMs = verbalHedgeTriggerMs();
@@ -3621,14 +3631,18 @@ This rule overrides ALL other instructions including formatting, brevity, or out
         else void runQwenShadow({ systemInstruction, userMessage, t0, hedgeFront: FRONT });
       } catch (e) { console.warn(`[LLMHelper] qwen shadow: not started: ${(e as Error)?.message}`); }
     }
+    // NATIVELY_QWEN_FALLBACK (SPEC-qwen-fallback): with the flag off, nothing below that mentions Qwen runs, logs or fetches.
+    const qwenOn = qwenFallbackEnabled();
     type First = { kind: 'token'; value: string } | { kind: 'empty' } | { kind: 'error'; err: unknown };
-    const start = (model: string) => {
+    // `make` builds a leg's generator from its stop signal (the Qwen leg); without it the leg is a Gemini request.
+    const start = (model: string, make?: (stop: AbortSignal) => AsyncGenerator<string, void, unknown>) => {
       const stop = new AbortController();
       // Explicit levels, whatever NATIVELY_GEMINI_THINKING_LEVEL says: 3.5-lite HIGH, 3.1-lite LOW — the measured
       // pairing. Keyed on the model, not the race position: the redirect round puts 3.1-lite in front
       // (2026-10-23, review of 56d113b7).
-      const gen = this.streamWithGeminiModel(userMessage, model, imagePaths, systemInstruction, stop.signal, model === GEMINI_FLASH_FALLBACK_MODEL ? 'HIGH' : 'LOW');
-      const leg ={ model, gen, stop, settled: null as First | null, first: null as unknown as Promise<First> };
+      const gen = make ? make(stop.signal) : this.streamWithGeminiModel(userMessage, model, imagePaths, systemInstruction, stop.signal, model === GEMINI_FLASH_FALLBACK_MODEL ? 'HIGH' : 'LOW');
+      // startedAt / ended serve the Qwen leg's log lines only: `ended` = its terminal line is written (aborted / failed), once.
+      const leg ={ model, gen, stop, startedAt: Date.now(), ended: false, settled: null as First | null, first: null as unknown as Promise<First> };
       leg.first = gen.next().then(
         (r): First => (r.done || !r.value ? { kind: 'empty' } : { kind: 'token', value: r.value }),
         (err): First => ({ kind: 'error', err }),
@@ -3636,7 +3650,42 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       return leg;
     };
     type Leg = ReturnType<typeof start>;
-    const deliver = async function* (leg: Leg, firstToken: string): AsyncGenerator<string, void, unknown> {
+    const QWEN_LEG = 'qwen-local';
+    const qwenNote = (msg: string) => console.log(`[LLMHelper] qwen leg: ${msg}`);
+    // Stops a leg's request. A Qwen leg that is not already settled-dead also writes its one terminal line, BEFORE the abort, so the
+    // rejection the abort causes is not logged as a failure.
+    const abortLeg = (leg: Leg | null, why: string): void => {
+      if (!leg) return;
+      if (leg.model === QWEN_LEG && !leg.ended && leg.settled?.kind !== 'error' && leg.settled?.kind !== 'empty') { leg.ended = true; qwenNote(`aborted reason=${why}`); }
+      leg.stop.abort();
+    };
+    const qwenFailed = (err: unknown) => console.warn(`[LLMHelper] qwen leg: failed: ${((err as Error)?.message ?? String(err)).slice(0, 160)}`);
+    const watchQwen = (leg: Leg): void => {
+      void leg.first.then((r) => {
+        if (leg.ended) return;
+        if (r.kind === 'token') { qwenNote(`first token at ${since()}ms (leg ${Date.now() - leg.startedAt}ms)`); return; }
+        leg.ended = true;
+        if (r.kind === 'empty') console.warn('[LLMHelper] qwen leg: failed: ended empty');
+        else if (r.err instanceof QwenDeadlineError) qwenNote(`aborted reason=deadline ${r.err.ms}ms`);
+        else qwenFailed(r.err);
+      });
+    };
+    // A Qwen winner is delivered without the mid-answer re-ask (its `other` mapping names Gemini models); a death after its first token
+    // propagates and the partial answer is kept.
+    const deliverQwen = async function* (leg: Leg, firstToken: string): AsyncGenerator<string, void, unknown> {
+      let closed = true;
+      try {
+        yield* deliverUntilAbort(leg, firstToken);
+        closed = false;
+      } catch (e) {
+        closed = false;
+        if (!leg.ended) { leg.ended = true; qwenFailed(e); }
+        throw e;
+      } finally {
+        if (closed && !leg.ended) { leg.ended = true; qwenNote('aborted reason=consumer-closed'); }
+      }
+    };
+    const deliver = async function*(leg: Leg, firstToken: string): AsyncGenerator<string, void, unknown> {
       // The sentinel and the first token are hand-yielded outside `yield* leg.gen`; a consumer that
       // stops on either (a superseding generation) never reaches the request's own finally, so close
       // the parked generator here, not awaited (it sits at its first yield: the close aborts at once).
@@ -3652,7 +3701,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     };
     // R16b: a newer generation stops the winner's request at once (the cap is already disarmed by the first token).
     const deliverUntilAbort = async function* (leg: Leg, firstToken: string): AsyncGenerator<string, void, unknown> {
-      const stopLeg = () => leg.stop.abort();
+      const stopLeg = () => abortLeg(leg, 'answer-aborted');
       answerSignal?.addEventListener('abort', stopLeg, { once: true });
       try {
         yield* deliver(leg, firstToken);
@@ -3665,7 +3714,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     // error and start the redirect round instead of ending the answer).
     const ab = abortRace(answerSignal);
     const endOnAbort = (...legs: Array<Leg | null>): void => {
-      for (const l of legs) l?.stop.abort();
+      for (const l of legs) abortLeg(l, 'answer-aborted');
       throwIfTimeout(answerSignal);   // the cap: AnswerTimeoutError. A newer generation superseded this one: its consumer is gone, return quietly
     };
     const front = start(FRONT);
@@ -3689,15 +3738,55 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     console.log(`[LLMHelper] verbal hedge: back started at ${since()}ms reason=${reason}`);
     const back = start(BACK);
     const legs: Leg[] = reason === 'trigger' ? [front, back] : [back];
-    const winnerOrAbort = await Promise.race([
-      new Promise<{ leg: Leg; value: string } | null>((resolve) => {
-        let alive = legs.length;
-        for (const leg of legs) leg.first.then((r) => { if (r.kind === 'token') resolve({ leg, value: r.value }); else if (--alive === 0) resolve(null); });
-      }),
-      ab.promise,
-    ]);
+    // The Qwen leg (SPEC-qwen-fallback section 1): at most one per answer (qwenTried), joins the race as a third leg, never awaited
+    // by the Gemini legs. A gate that declines it logs why, once.
+    let qwenLeg = null as Leg | null;   // assigned inside closures: the cast keeps TS from narrowing it to null
+    const startQwen = (want: 'stall' | 'both-failed'): Leg | null => {
+      const gate = imagePaths?.length ? 'images' : !answerSignal ? 'no-signal' : qwenTried.has(answerSignal) ? 'tried' : null;
+      if (gate) { qwenNote(`skipped reason=${gate} want=${want}`); return null; }
+      qwenTried.add(answerSignal!);
+      const qwenModel = qwenFallbackModel();
+      qwenNote(`start reason=${want} round=${round} model=${qwenModel} at ${since()}ms`);
+      const q = start(QWEN_LEG, (sig) => ollamaChatStream({
+        model: qwenModel, systemInstruction, userMessage, signal: sig,
+        onDone: (d) => qwenNote(`done promptTok=${d.promptTok} promptMs=${d.promptMs} evalTok=${d.evalTok} evalMs=${d.evalMs} doneReason=${d.doneReason}`),
+      }));
+      qwenLeg = q;
+      watchQwen(q);
+      return q;
+    };
+    let stallTimer = undefined as NodeJS.Timeout | undefined;
+    let winnerOrAbort: { leg: Leg; value: string } | null | 'abort';
+    try {
+      winnerOrAbort = await Promise.race([
+        new Promise<{ leg: Leg; value: string } | null>((resolve) => {
+          let alive = 0;
+          const watch = (leg: Leg) => { alive++; leg.first.then((r) => { if (r.kind === 'token') resolve({ leg, value: r.value }); else if (--alive === 0) allDead(); }); };
+          // E: every started Gemini leg settled without a token. In the redirect round that is the end of the line; in round 1 only when
+          // both ended EMPTY (nothing is thrown, so no redirect would follow). A round-1 error keeps today's throw: the redirect gets its turn.
+          const allDead = () => {
+            if (qwenOn && !qwenLeg && (round === 'redirect' || (front.settled?.kind === 'empty' && back.settled?.kind === 'empty'))) {
+              const q = startQwen('both-failed');
+              if (q) { watch(q); return; }
+            }
+            resolve(null);
+          };
+          for (const leg of legs) watch(leg);
+          // S: QWEN_STALL_MS after this round's t0, still no token from any leg (re-checked at fire time), the back already started.
+          if (qwenOn) {
+            stallTimer = setTimeout(() => stallFire(
+              () => [front, back, qwenLeg].some((l) => l?.settled?.kind === 'token'),
+              () => { const q = startQwen('stall'); if (q) watch(q); },
+            ), Math.max(0, qwenStallMs() - since()));
+          }
+        }),
+        ab.promise,
+      ]);
+    } finally {
+      if (stallTimer) clearTimeout(stallTimer);
+    }
     ab.dispose();
-    if (winnerOrAbort === 'abort') { endOnAbort(front, back); return; }
+    if (winnerOrAbort === 'abort') { endOnAbort(front, back, qwenLeg); return; }
     const winner = winnerOrAbort;
     if (!winner) {
       const f = front.settled!, b = back.settled!;
@@ -3713,10 +3802,16 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     // genuinely done (failed or empty) is left alone.
     const other = loser.settled?.kind === 'error' ? 'failed' : loser.settled?.kind === 'empty' ? 'empty' : 'aborted';
     if (loser.settled?.kind !== 'error' && loser.settled?.kind !== 'empty') loser.stop.abort();   // its pending next() rejects into `first` (already caught): no unhandled rejection
+    // The third leg, when it is neither the winner nor `loser` (a Gemini winner with a Qwen leg still running; a Qwen winner and the back):
+    // every unsettled non-winner is aborted. A Qwen loser says so on its `qwen leg:` line.
+    for (const l of [front, back, qwenLeg]) {
+      if (l && l !== winner.leg && l !== loser && l.settled?.kind !== 'error' && l.settled?.kind !== 'empty') abortLeg(l, 'lost');
+    }
     // fix-1119 B: a loser that failed after the trigger was recorded only as `other=failed` (8 of 10 on 2026-11-17 had no reason).
     // A front that failed BEFORE the trigger (reason=front-error) is already named above, so it is not named twice.
     if (reason === 'trigger' && loser.settled?.kind === 'error') console.warn(`[LLMHelper] verbal hedge: ${loser.model} failed before its first token: ${(loser.settled.err as Error)?.message ?? String(loser.settled.err)}`);
     console.log(`[LLMHelper] verbal hedge: won by ${winner.leg.model} at ${since()}ms; other=${other}`);
+    if (winner.leg === qwenLeg) { yield* deliverQwen(winner.leg, winner.value); return; }
     yield* this.deliverWithMidAnswerReask(deliverUntilAbort(winner.leg, winner.value), winner.leg.model, userMessage, imagePaths, systemInstruction, answerSignal);
   }
 

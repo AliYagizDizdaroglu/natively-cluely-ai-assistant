@@ -28,6 +28,15 @@ export const QWEN_BREAKER_MIN = 10;
 /** One Qwen leg per answer, of any kind (stall, both-failed, breaker-back); keyed by the answer's own signal. */
 export const qwenTried: WeakSet<AbortSignal> = new WeakSet();
 
+/**
+ * The S timer's callback body. The "no leg has a token yet" check is made HERE, at fire time (a Gemini token that landed in the same
+ * tick as the timer must not start Qwen: spec 1, F4e), never when the timer was armed.
+ */
+export function stallFire(hasToken: () => boolean, start: () => void): void {
+    if (hasToken()) return;
+    start();
+}
+
 /** Exactly '1' is on; unset or empty is off; anything else is refused (a typo must not fly silently, on or off). */
 export function qwenFallbackEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
     const raw = env[QWEN_FALLBACK_ENV]?.trim();
