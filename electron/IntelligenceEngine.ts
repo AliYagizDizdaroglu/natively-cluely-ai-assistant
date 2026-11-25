@@ -513,6 +513,11 @@ export class IntelligenceEngine extends EventEmitter {
             // fix-1119 A: set by ANSWER_RESTART; the next visible token restarts the answer in place (a 7th argument, true — every other
             // token keeps today's six).
             let restartNext = false;
+            // The model that wrote the answer (SPEC-qwen-fallback 4.2): the model of the last source sentinel with a (hedge) or (fallback)
+            // suffix, taken when the first VISIBLE token after it is emitted. The head label has no suffix and is never used; a redirect's
+            // (fallback) label is announced BEFORE its round runs, so it counts only if that model's own words follow. undefined = no writer seen.
+            let answeredBy: string | null | undefined;
+            let pendingWriter: string | null = null;
             const emitToken = (text: string, replace: boolean, cues: string[] | undefined) => {
                 if (!restartNext) { this.emit('suggested_answer_token', text, question || 'inferred', confidence, replace, cues, options.turnId ?? undefined); return; }
                 restartNext = false;
@@ -535,6 +540,7 @@ export class IntelligenceEngine extends EventEmitter {
                     console.log(`[IntelligenceEngine] answer restarted turn=${options.turnId ?? 'none'}: ${fullAnswer.length} chars of the dead stream dropped`);
                     restartNext = fullAnswer !== '';
                     fullAnswer = '';
+                    answeredBy = null; pendingWriter = null;   // the dead stream's words are void; the re-ask's own label follows
                     pendingCues = null;
                     continue;
                 }
@@ -543,8 +549,11 @@ export class IntelligenceEngine extends EventEmitter {
                 if (token.includes('__model_source:')) {
                     const match = token.match(/__model_source:([^_]+)__/);
                     if (match) this.emit('suggested_answer_source', match[1], options.turnId ?? undefined);
+                    const writer = match ? /^(.+) \((?:hedge|fallback)\)$/.exec(match[1]) : null;
+                    if (writer) pendingWriter = writer[1];
                     const stripped = token.replace(/__model_source:[^_]*__/, '').trimStart();
                     if (!stripped) continue;
+                    if (pendingWriter) { answeredBy = pendingWriter; pendingWriter = null; }
                     const replace = firstReplaceToken;
                     firstReplaceToken = false;
                     const cues = pendingCues ?? undefined;
@@ -554,6 +563,7 @@ export class IntelligenceEngine extends EventEmitter {
                     fullAnswer += stripped;
                     continue;
                 }
+                if (pendingWriter) { answeredBy = pendingWriter; pendingWriter = null; }
                 const replace = firstReplaceToken;
                 firstReplaceToken = false;
                 const cues = pendingCues ?? undefined;
@@ -581,6 +591,7 @@ export class IntelligenceEngine extends EventEmitter {
             } else if (fullAnswer.trimStart().startsWith(NO_ANSWER_SENTINEL)) {
                 placeholderFailure = true;
             }
+            if (placeholderFailure) answeredBy = null;   // no model wrote an answer
 
             // A turn's answer goes to the router's history sink, which adds it only once the turn's route is
             // decided (the hidden shadow never enters the history: plan rev 2 I3). No turnId, no sink: today's path.
@@ -591,7 +602,8 @@ export class IntelligenceEngine extends EventEmitter {
                 type: 'assist',
                 timestamp: Date.now(),
                 question: question || 'What to Answer',
-                answer: fullAnswer
+                answer: fullAnswer,
+                answeredBy,
             });
 
             // CQ-05 fix: only emit the "complete" event after a non-aborted stream.
