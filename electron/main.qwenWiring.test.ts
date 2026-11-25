@@ -17,18 +17,22 @@ describe('main.ts wiring: qwen fallback meeting scope (T20)', () => {
         const e = lines.findIndex((l) => l === 'this.processingHelper.getLLMHelper().stopWarmthHeartbeat();');
         expect(lines.slice(e + 1, e + 5)).toContain('void qwenMeetingEnd();');
         expect(count(/^void qwenMeetingStart\(\);$/)).toBe(1);
-        expect(count(/^void qwenMeetingEnd\(\);$/)).toBe(2);   // endMeeting and before-quit
+        expect(count(/^void qwenMeetingEnd\(\);$/)).toBe(1);   // endMeeting (before-quit uses qwenQuitRelease)
         expect(count(/await qwenMeeting(Start|End)/)).toBe(0);
     });
 });
 
-describe('main.ts wiring: release at quit (review 5a)', () => {
-    it('before-quit calls qwenMeetingEnd (a quit with a meeting open never reaches endMeeting)', () => {
+describe('main.ts wiring: release at quit (review 5a, follow-up C2)', () => {
+    it('before-quit holds the first quit for the capped release, before any other cleanup (a quit with a meeting open never reaches endMeeting)', () => {
         const q = lines.findIndex((l) => l === 'app.on("before-quit", (event) => {');
         expect(q).toBeGreaterThan(-1);
         const end = lines.findIndex((l, i) => i > q && l === '})');
-        expect(lines.slice(q, end)).toContain('void qwenMeetingEnd();');
-        expect(count(/^void qwenMeetingEnd\(\);$/)).toBe(2);
+        const body = lines.slice(q, end);
+        const gate = body.indexOf('if (qwenQuitRelease(event, () => app.quit())) return;');
+        expect(gate).toBeGreaterThan(-1);
+        expect(gate).toBeLessThan(body.indexOf('appState.setQuitting(true);'));
+        expect(body).not.toContain('void qwenMeetingEnd();');
+        expect(count(/^void qwenMeetingEnd\(\);$/)).toBe(1);   // endMeeting only
     });
 });
 
