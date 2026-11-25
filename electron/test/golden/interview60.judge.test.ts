@@ -545,3 +545,48 @@ describe('answeredBy (SPEC-qwen-fallback 4.3; T22 judge part, T23)', () => {
         expect(merged.items.W02).toMatchObject({ verdict: 'wrong', answeredBy: null });
     });
 });
+
+describe('answeredBy: Live-router answers (final review finding 5)', () => {
+    const l = (iso: string, rest: string) => `${iso} [LOG] ${rest}`;
+    const D = (iso: string, anchor: string) => l(iso, `[Main] dispatch: answer source=whisper anchor="${anchor}" verdict=match`);
+    const W01 = 'What is the difference between a docker image and a container?';
+    const cap = (iso: string, kind: string, text: string) => l(iso, `[RouterAnswer] ${JSON.stringify({ turn: 1, kind, text, words: 5, firstMs: 10, endMs: 20, q_src: 'vad', superseded: false })}`);
+    const by = (log: string[]) => pairAnswers(log.join('\n'), timeline).map((p: any) => p.answeredBy ?? null);
+
+    it('a Live-shown answer is gemini-3.8-live even when a (hedge) line landed before its full line (1 of 24 on the 11-25 flight)', () => {
+        expect(by([
+            D('2026-09-04T08:00:16.000Z', W01),
+            l('2026-09-04T08:00:16.100Z', '[Main] answer source: gemini-3.5-flash-lite'),
+            l('2026-09-04T08:00:17.000Z', '[Main] answer source: gemini-3.5-flash-lite (hedge)'),
+            l('2026-09-04T08:00:17.500Z', '[Answer] full: "An image is a blueprint."'),
+            cap('2026-09-04T08:00:17.502Z', 'live', 'An image is a blueprint.'),
+        ])).toEqual(['gemini-3.8-live']);
+    });
+
+    it('a Live-shown answer with no hedge line at all is gemini-3.8-live, not null', () => {
+        expect(by([
+            D('2026-09-04T08:00:16.000Z', W01),
+            l('2026-09-04T08:00:17.500Z', '[Answer] full: "An image is a blueprint."'),
+            cap('2026-09-04T08:00:17.502Z', 'live', 'An image is a blueprint.'),
+        ])).toEqual(['gemini-3.8-live']);
+    });
+
+    it('a pipeline-shown answer keeps its hedge writer when only a shadow capture or a Live capture of OTHER text exists', () => {
+        expect(by([
+            D('2026-09-04T08:00:16.000Z', W01),
+            l('2026-09-04T08:00:17.000Z', '[Main] answer source: qwen-local (hedge)'),
+            cap('2026-09-04T08:00:17.200Z', 'live', 'The live text that was not shown.'),
+            l('2026-09-04T08:00:17.500Z', '[Answer] full: "An image is a blueprint."'),
+            cap('2026-09-04T08:00:17.502Z', 'shadow', 'An image is a blueprint.'),
+        ])).toEqual(['qwen-local']);
+    });
+
+    it('a Live capture from BEFORE the dispatch does not credit a later answer with the same text', () => {
+        expect(by([
+            cap('2026-09-04T08:00:10.000Z', 'live', 'An image is a blueprint.'),
+            D('2026-09-04T08:00:16.000Z', W01),
+            l('2026-09-04T08:00:17.000Z', '[Main] answer source: qwen-local (hedge)'),
+            l('2026-09-04T08:00:17.500Z', '[Answer] full: "An image is a blueprint."'),
+        ])).toEqual(['qwen-local']);
+    });
+});

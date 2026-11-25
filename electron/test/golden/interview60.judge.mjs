@@ -82,6 +82,8 @@ export function keepClaimed(pairs, log = console.error) {
     return pairs.filter((p) => p.id !== '?');
 }
 
+/** routerArbiter LIVE_LABEL: the label the engine gives an answer the Gemini Live router wrote. */
+export const LIVE_ANSWER_LABEL = 'gemini-3.8-live';
 /** The app's own placeholder for an answer nobody wrote (IntelligenceEngine placeholderFailure). */
 const PLACEHOLDER_ANSWER = 'Could you repeat that? I want to make sure I address your question properly.';
 /** WhatToAnswerLLM NO_ANSWER_SENTINEL: a redirect that failed ends the answer with this. */
@@ -94,8 +96,11 @@ const isPlaceholderAnswer = (text) => typeof text === 'string' && (text.startsWi
  * The head label (no suffix) names only the primary model and is never read. A placeholder or
  * no-answer text, or a window with no such line, gives null.
  */
-export function answeredByIn(sources, loIdx, hiIdx, text) {
+export function answeredByIn(sources, loIdx, hiIdx, text, lives = []) {
     if (isPlaceholderAnswer(text)) return null;
+    // A turn the Live router showed writes its [Answer] full from the Live text; a hedge line can still land before it (11-25: 1 of 24).
+    // Its [RouterAnswer] kind=live capture holds the same text and is logged just after the full line, so it is matched by text, from the window's start on.
+    if (lives.some((c) => c.idx > loIdx && c.text === text)) return LIVE_ANSWER_LABEL;
     let by = null;
     for (const s of sources) if (s.idx > loIdx && s.idx < hiIdx) by = s.model;
     return by;
@@ -141,6 +146,7 @@ export function pairAnswers(debugLog, timeline) {
     // that no answer claimed, and its text is appended to the head's answer —
     // the candidate says both, so the judge sees both.
     const sources = [...debugLog.matchAll(/^(\S+) \[LOG\] \[Main\] answer source: (\S+) \((?:hedge|fallback)\)$/gm)].map((m) => ({ idx: m.index, model: m[2] }));
+    const lives = [...debugLog.matchAll(/^\S+ \[LOG\] \[RouterAnswer\] (\{.*\})$/gm)].flatMap((m) => { try { const o = JSON.parse(m[1]); return o.kind === 'live' && typeof o.text === 'string' ? [{ idx: m.index, text: o.text }] : []; } catch { return []; } });
     const taken = new Set();
     const windowPending = [];
     const claim = (pair, item, attribution) => {
@@ -184,7 +190,7 @@ export function pairAnswers(debugLog, timeline) {
             question: null, heard: d.anchor, source: d.source, verdict: d.verdict,
             dispatchedAt: new Date(d.at).toISOString(), answer: full?.text ?? null,
             extended: false, heardExtended: null, superseded: false, heardSuperseded: null,
-            answeredBy: full ? answeredByIn(sources, d.effIdx, full.idx, full.text) : null, answeredByExtended: null,
+            answeredBy: full ? answeredByIn(sources, d.effIdx, full.idx, full.text, lives) : null, answeredByExtended: null,
         };
         if (best && bestOv >= 0.25) { item = best; attribution = 'words'; }
         else if (contentWords(d.anchor).length === 0) { item = byTime; attribution = byTime ? 'time' : null; }
@@ -208,7 +214,7 @@ export function pairAnswers(debugLog, timeline) {
         head.answer = head.answer ? `${head.answer}\n\n${full.text}` : full.text;
         head.extended = true;
         head.heardExtended = e.anchor;
-        head.answeredByExtended = answeredByIn(sources, e.idx, full.idx, full.text);
+        head.answeredByExtended = answeredByIn(sources, e.idx, full.idx, full.text, lives);
     }
     // A supersede is a continuation that REPLACES the answer already given (main.ts
     // dispatch: supersede), not a fuller sentence appended beside it (that's extend,
@@ -222,7 +228,7 @@ export function pairAnswers(debugLog, timeline) {
         head.answer = full.text;
         head.superseded = true;
         head.heardSuperseded = e.anchor;
-        head.answeredBy = answeredByIn(sources, e.idx, full.idx, full.text);
+        head.answeredBy = answeredByIn(sources, e.idx, full.idx, full.text, lives);
     }
     return pairs;
 }
