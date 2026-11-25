@@ -13,11 +13,17 @@ import { createHash } from 'crypto';
 export const QWEN_SHADOW_ENV = 'NATIVELY_QWEN_SHADOW';
 export const QWEN_SHADOW_MODEL_ENV = 'NATIVELY_QWEN_SHADOW_MODEL';
 export const QWEN_SHADOW_DEFAULT_MODEL = 'qwen3.8-27b:ud-q3_k_xl';
-const OLLAMA_CHAT = 'http://127.0.0.1:11434/api/chat';
+// Exported, unchanged, for the fallback leg (qwenLocal.ts): the leg sends the shadow's own sampling and endpoint.
+export const OLLAMA_CHAT = 'http://127.0.0.1:11434/api/chat';
 const TIMEOUT_MS = 60_000;
-const OPTIONS = { temperature: 0.7, top_p: 0.8, top_k: 20, presence_penalty: 1.5, num_ctx: 16384, num_batch: 2048, num_predict: 1024 };
+export const OPTIONS = { temperature: 0.7, top_p: 0.8, top_k: 20, presence_penalty: 1.5, num_ctx: 16384, num_batch: 2048, num_predict: 1024 };
+// qwenFallback.ts owns this flag; it is named here, not imported, so the two modules do not import each other (qwenFallback
+// reads the default model from this file). qwenFallback.test.ts pins that the two spellings agree.
+const QWEN_FALLBACK_FLAG_ENV = 'NATIVELY_QWEN_FALLBACK';
 
+/** Off with the fallback on: the fallback leg and the shadow would share one GPU (SPEC-qwen-fallback section 6). */
 export function qwenShadowEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+    if (env[QWEN_FALLBACK_FLAG_ENV]?.trim() === '1') return false;
     return env[QWEN_SHADOW_ENV]?.trim() === '1';
 }
 export function qwenShadowModel(env: NodeJS.ProcessEnv = process.env): string {
