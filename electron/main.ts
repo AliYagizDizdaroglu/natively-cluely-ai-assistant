@@ -167,7 +167,7 @@ import { createRouterWiring } from "./services/routerWiring"
 import { routerDiag } from "./services/routerDiag"
 import { shouldFailOver, shouldRestartEar, EAR_FAILOVER_MODEL } from "./services/earFailover"
 import { createEarSilenceWatch, EAR_SILENCE_GRACE_MS, earSilenceTailMsFromEnv, describeEarSilenceAtStartup, type EarSilenceWatch } from "./services/earSilence"
-import { parseDrill, muteChunk } from "./services/faultDrill"
+import { parseDrill, muteChunk, armGeminiFailDrill, clearGeminiFailDrill } from "./services/faultDrill"
 import { ChipDeduper } from "./services/ChipDeduper"
 import { AnswerOutcomeTracker } from "./services/answerOutcome"
 import { SttChannel } from "./audio/SttChannel"
@@ -280,7 +280,7 @@ import {
   sealedLine, staleDrop, answerStart, commitAnswer, commitSupersede, type CommitDeps,
 } from './services/turnFeed'
 import { describeVerbalHedgeAtStartup } from './llm/verbalHedge'
-import { describeQwenFallbackAtStartup, qwenMeetingStart, qwenMeetingEnd } from './llm/qwenFallback'
+import { describeQwenFallbackAtStartup, qwenMeetingStart, qwenMeetingEnd, qwenFallbackEnabled, qwenBreakerN } from './llm/qwenFallback'
 import { describeFollowUpParentAtStartup } from './llm/followUpParent'
 import { describeEarlierQuestionAtStartup } from './llm/earlierQuestion'
 import { InterviewArchive } from './archive/InterviewArchive'
@@ -2124,6 +2124,10 @@ export class AppState {
     // NATIVELY_QWEN_FALLBACK=1 only (a no-op with the flag off): reset the breaker and load + hold the local model. Fire-and-forget:
     // Gemini never waits on it, and it never throws.
     void qwenMeetingStart();
+    // NATIVELY_DRILL_GEMINI_FAIL (harness only; refused unless the fallback is on): armed for every live mode, ordinal back to 0.
+    if (process.env.NATIVELY_DRILL_GEMINI_FAIL) {
+      armGeminiFailDrill(process.env.NATIVELY_DRILL_GEMINI_FAIL, { packaged: app.isPackaged, harness: process.env.NATIVELY_AUTOSTART_MEETING === '1', qwenOn: qwenFallbackEnabled(), breakerN: qwenBreakerN() });
+    }
 
     if (metadata) {
       this.intelligenceManager.setMeetingMetadata(metadata);
@@ -2618,6 +2622,7 @@ export class AppState {
     this.processingHelper.getLLMHelper().stopWarmthHeartbeat();
     // NATIVELY_QWEN_FALLBACK=1 only (a no-op with the flag off): release the local model held for the meeting. Fire-and-forget.
     void qwenMeetingEnd();
+    clearGeminiFailDrill();
 
     // Reset Mouse Passthrough so the next meeting overlay starts fresh and focusable
     if (this.overlayMousePassthrough) {
