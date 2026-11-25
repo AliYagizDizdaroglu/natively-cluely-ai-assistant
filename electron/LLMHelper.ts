@@ -25,7 +25,10 @@ import { ANSWER_RESTART } from "./llm/streamTaps"
 import { answerStallMs, DEFAULT_ANSWER_STALL_MS } from "./services/turnFeed"
 import { haikuShadowEnabled, runHaikuShadow, noteHaikuShadowSkipped, shadowKey } from "./llm/haikuShadow"
 import { qwenShadowEnabled, runQwenShadow, noteQwenShadowSkipped } from "./llm/qwenShadow"
-import { qwenFallbackEnabled, qwenFallbackModel, qwenStallMs, qwenTried, stallFire, QWEN_FIRST_TOKEN_MS } from "./llm/qwenFallback"
+import {
+  qwenFallbackEnabled, qwenFallbackModel, qwenStallMs, qwenTried, stallFire,
+  qwenBreakerEntry, qwenBreakerSnapshot, qwenBreakerFailure, qwenBreakerNote31Result, qwenBreakerNoteWin,
+} from "./llm/qwenFallback"
 import { ollamaChatStream, QwenDeadlineError } from "./llm/qwenLocal"
 import { deepVariableReplacer, getByPath, injectImageIntoMessages } from './utils/curlUtils';
 import curl2Json from "@bany/curl-to-json";
@@ -3613,7 +3616,24 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     const triggerMs = verbalHedgeTriggerMs();
     const t0 = Date.now();
     const since = () => Date.now() - t0;
-    console.log(`[LLMHelper] verbal hedge: front=${FRONT} back=${BACK} trigger=${triggerMs}ms`);
+    // NATIVELY_QWEN_FALLBACK (SPEC-qwen-fallback): with the flag off, nothing below that mentions Qwen or the breaker runs, logs or fetches.
+    const qwenOn = qwenFallbackEnabled();
+    const QWEN_LEG = 'qwen-local';
+    const qwenNote = (msg: string) => console.log(`[LLMHelper] qwen leg: ${msg}`);
+    // The gates every Qwen leg of any kind must pass (spec section 1); the hedge-off gate is the stall race's, which never gets here.
+    const qwenGate = (): 'images' | 'no-signal' | 'tried' | null => imagePaths?.length ? 'images' : !answerSignal ? 'no-signal' : qwenTried.has(answerSignal) ? 'tried' : null;
+    // The breaker (spec section 2) is evaluated here, at round-1 hedge entry and never on a timer. While OPEN, a hedge whose back would be 3.1-lite
+    // starts the Qwen leg as its back, if the gates hold. A round whose FRONT is 3.1-lite has a 3.5 back: the breaker leaves it alone.
+    let backIsQwen = false;
+    if (qwenOn && BACK === GEMINI_FLASH_MODEL) {
+      const open = round === 'first' ? qwenBreakerEntry().backIsQwen : qwenBreakerSnapshot().state === 'OPEN';
+      if (open) {
+        const gate = qwenGate();
+        if (gate) qwenNote(`skipped reason=${gate} want=breaker-back`);
+        else backIsQwen = true;
+      }
+    }
+    console.log(`[LLMHelper] verbal hedge: front=${FRONT} back=${backIsQwen ? QWEN_LEG : BACK} trigger=${triggerMs}ms`);
     // Measurement only (NATIVELY_HAIKU_SHADOW=1): claude-haiku-5-5 on the same two strings, detached — not awaited, never aborted,
     // never yielded; runHaikuShadow catches everything (the try covers a synchronous throw on the way in).
     if (haikuShadowEnabled()) {
@@ -3631,8 +3651,6 @@ This rule overrides ALL other instructions including formatting, brevity, or out
         else void runQwenShadow({ systemInstruction, userMessage, t0, hedgeFront: FRONT });
       } catch (e) { console.warn(`[LLMHelper] qwen shadow: not started: ${(e as Error)?.message}`); }
     }
-    // NATIVELY_QWEN_FALLBACK (SPEC-qwen-fallback): with the flag off, nothing below that mentions Qwen runs, logs or fetches.
-    const qwenOn = qwenFallbackEnabled();
     type First = { kind: 'token'; value: string } | { kind: 'empty' } | { kind: 'error'; err: unknown };
     // `make` builds a leg's generator from its stop signal (the Qwen leg); without it the leg is a Gemini request.
     const start = (model: string, make?: (stop: AbortSignal) => AsyncGenerator<string, void, unknown>) => {
@@ -3647,11 +3665,11 @@ This rule overrides ALL other instructions including formatting, brevity, or out
         (r): First => (r.done || !r.value ? { kind: 'empty' } : { kind: 'token', value: r.value }),
         (err): First => ({ kind: 'error', err }),
       ).then((r) => { leg.settled = r; return r; });
+      // The breaker counts every 3.1-lite leg's first result (a front in the redirect round too); see qwenBreakerNote31Result.
+      if (qwenOn && model === GEMINI_FLASH_MODEL) void leg.first.then((r) => qwenBreakerNote31Result(r));
       return leg;
     };
     type Leg = ReturnType<typeof start>;
-    const QWEN_LEG = 'qwen-local';
-    const qwenNote = (msg: string) => console.log(`[LLMHelper] qwen leg: ${msg}`);
     // Stops a leg's request. A Qwen leg that is not already settled-dead also writes its one terminal line, BEFORE the abort, so the
     // rejection the abort causes is not logged as a failure.
     const abortLeg = (leg: Leg | null, why: string): void => {
@@ -3669,6 +3687,23 @@ This rule overrides ALL other instructions including formatting, brevity, or out
         else if (r.err instanceof QwenDeadlineError) qwenNote(`aborted reason=deadline ${r.err.ms}ms`);
         else qwenFailed(r.err);
       });
+    };
+    // The Qwen leg (SPEC-qwen-fallback section 1): at most one per answer (qwenTried), joins the race as a third leg (stall, both-failed) or
+    // is the back while the breaker is OPEN; never awaited by the Gemini legs. A gate that declines it logs why, once.
+    let qwenLeg = null as Leg | null;   // assigned inside closures: the cast keeps TS from narrowing it to null
+    const startQwen = (want: 'stall' | 'both-failed' | 'breaker-back'): Leg | null => {
+      const gate = qwenGate();
+      if (gate) { qwenNote(`skipped reason=${gate} want=${want}`); return null; }
+      qwenTried.add(answerSignal!);
+      const qwenModel = qwenFallbackModel();
+      qwenNote(`start reason=${want} round=${round} model=${qwenModel} at ${since()}ms`);
+      const q = start(QWEN_LEG, (sig) => ollamaChatStream({
+        model: qwenModel, systemInstruction, userMessage, signal: sig,
+        onDone: (d) => qwenNote(`done promptTok=${d.promptTok} promptMs=${d.promptMs} evalTok=${d.evalTok} evalMs=${d.evalMs} doneReason=${d.doneReason}`),
+      }));
+      qwenLeg = q;
+      watchQwen(q);
+      return q;
     };
     // A Qwen winner is delivered without the mid-answer re-ask (its `other` mapping names Gemini models); a death after its first token
     // propagates and the partial answer is kept.
@@ -3730,31 +3765,15 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     if (frontFirst !== 'trigger' && frontFirst.kind === 'token') {
       ab.dispose();
       console.log(`[LLMHelper] verbal hedge: won by ${FRONT} at ${since()}ms; other=not-started`);
+      if (qwenOn) qwenBreakerNoteWin(FRONT);
       yield* this.deliverWithMidAnswerReask(deliverUntilAbort(front, frontFirst.value), FRONT, userMessage, imagePaths, systemInstruction, answerSignal);
       return;
     }
     const reason = frontFirst === 'trigger' ? 'trigger' : frontFirst.kind === 'error' ? 'front-error' : 'front-empty';
     if (frontFirst !== 'trigger' && frontFirst.kind === 'error') console.warn(`[LLMHelper] verbal hedge: ${FRONT} failed before its first token: ${(frontFirst.err as Error)?.message ?? String(frontFirst.err)}`);
     console.log(`[LLMHelper] verbal hedge: back started at ${since()}ms reason=${reason}`);
-    const back = start(BACK);
+    const back = backIsQwen ? startQwen('breaker-back')! : start(BACK);   // the gate was checked at entry: it cannot decline here
     const legs: Leg[] = reason === 'trigger' ? [front, back] : [back];
-    // The Qwen leg (SPEC-qwen-fallback section 1): at most one per answer (qwenTried), joins the race as a third leg, never awaited
-    // by the Gemini legs. A gate that declines it logs why, once.
-    let qwenLeg = null as Leg | null;   // assigned inside closures: the cast keeps TS from narrowing it to null
-    const startQwen = (want: 'stall' | 'both-failed'): Leg | null => {
-      const gate = imagePaths?.length ? 'images' : !answerSignal ? 'no-signal' : qwenTried.has(answerSignal) ? 'tried' : null;
-      if (gate) { qwenNote(`skipped reason=${gate} want=${want}`); return null; }
-      qwenTried.add(answerSignal!);
-      const qwenModel = qwenFallbackModel();
-      qwenNote(`start reason=${want} round=${round} model=${qwenModel} at ${since()}ms`);
-      const q = start(QWEN_LEG, (sig) => ollamaChatStream({
-        model: qwenModel, systemInstruction, userMessage, signal: sig,
-        onDone: (d) => qwenNote(`done promptTok=${d.promptTok} promptMs=${d.promptMs} evalTok=${d.evalTok} evalMs=${d.evalMs} doneReason=${d.doneReason}`),
-      }));
-      qwenLeg = q;
-      watchQwen(q);
-      return q;
-    };
     let stallTimer = undefined as NodeJS.Timeout | undefined;
     let winnerOrAbort: { leg: Leg; value: string } | null | 'abort';
     try {
@@ -3773,10 +3792,15 @@ This rule overrides ALL other instructions including formatting, brevity, or out
           };
           for (const leg of legs) watch(leg);
           // S: QWEN_STALL_MS after this round's t0, still no token from any leg (re-checked at fire time), the back already started.
-          if (qwenOn) {
+          // With the Qwen back already running (breaker OPEN) there is no third leg to add.
+          if (qwenOn && !qwenLeg) {
             stallTimer = setTimeout(() => stallFire(
               () => [front, back, qwenLeg].some((l) => l?.settled?.kind === 'token'),
-              () => { const q = startQwen('stall'); if (q) watch(q); },
+              () => {
+                // A 3.1-lite leg with no first token now is a counted failure (breaker rule b), whether or not a Qwen leg may start.
+                for (const l of [front, back]) if (l.model === GEMINI_FLASH_MODEL && l.settled === null) qwenBreakerFailure('stall');
+                const q = startQwen('stall'); if (q) watch(q);
+              },
             ), Math.max(0, qwenStallMs() - since()));
           }
         }),
@@ -3792,7 +3816,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       const f = front.settled!, b = back.settled!;
       console.warn(`[LLMHelper] verbal hedge: no answer - front ${f.kind}, back ${b.kind}`);
       if (f.kind === 'error') throw f.err;
-      if (b.kind === 'error') throw b.err;
+      if (b.kind === 'error' && back !== qwenLeg) throw b.err;   // never Qwen's error (spec 1c), also as the breaker's back
       return;   // both empty: nothing to say, as in the stall race (NATIVELY_VERBAL_HEDGE=0)
     }
     const loser = winner.leg === front ? back : front;
@@ -3801,7 +3825,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     // .then() runs) — is aborted and labelled 'aborted', not 'empty': only a leg that is
     // genuinely done (failed or empty) is left alone.
     const other = loser.settled?.kind === 'error' ? 'failed' : loser.settled?.kind === 'empty' ? 'empty' : 'aborted';
-    if (loser.settled?.kind !== 'error' && loser.settled?.kind !== 'empty') loser.stop.abort();   // its pending next() rejects into `first` (already caught): no unhandled rejection
+    if (loser.settled?.kind !== 'error' && loser.settled?.kind !== 'empty') abortLeg(loser, 'lost');   // its pending next() rejects into `first` (already caught): no unhandled rejection
     // The third leg, when it is neither the winner nor `loser` (a Gemini winner with a Qwen leg still running; a Qwen winner and the back):
     // every unsettled non-winner is aborted. A Qwen loser says so on its `qwen leg:` line.
     for (const l of [front, back, qwenLeg]) {
@@ -3811,6 +3835,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     // A front that failed BEFORE the trigger (reason=front-error) is already named above, so it is not named twice.
     if (reason === 'trigger' && loser.settled?.kind === 'error') console.warn(`[LLMHelper] verbal hedge: ${loser.model} failed before its first token: ${(loser.settled.err as Error)?.message ?? String(loser.settled.err)}`);
     console.log(`[LLMHelper] verbal hedge: won by ${winner.leg.model} at ${since()}ms; other=${other}`);
+    if (qwenOn) qwenBreakerNoteWin(winner.leg.model);
     if (winner.leg === qwenLeg) { yield* deliverQwen(winner.leg, winner.value); return; }
     yield* this.deliverWithMidAnswerReask(deliverUntilAbort(winner.leg, winner.value), winner.leg.model, userMessage, imagePaths, systemInstruction, answerSignal);
   }

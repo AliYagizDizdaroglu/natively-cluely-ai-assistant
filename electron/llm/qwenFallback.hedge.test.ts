@@ -13,7 +13,7 @@ vi.mock('@google/genai', async () => (await import('./hedgeTestKit')).sdkModule(
 import { LLMHelper, GEMINI_FLASH_MODEL, GEMINI_FLASH_FALLBACK_MODEL } from '../LLMHelper';
 import { WhatToAnswerLLM, NO_ANSWER_SENTINEL } from './WhatToAnswerLLM';
 import { AnswerTimeoutError } from './AnswerTimeoutError';
-import { QWEN_FIRST_TOKEN_MS, QWEN_STALL_MS, stallFire } from './qwenFallback';
+import { QWEN_FIRST_TOKEN_MS, QWEN_STALL_MS, stallFire, qwenBreakerReset } from './qwenFallback';
 import {
     plan, resetSdk, generateContentStream, sdkModels, captureConsole, ollamaFetch, ollamaPlan, resetOllama, chatCalls,
     type SdkStep, type OllamaStep,
@@ -33,6 +33,8 @@ beforeEach(() => {
     resetSdk(); resetOllama();
     vi.stubGlobal('fetch', ollamaFetch);
     cons = captureConsole();
+    qwenBreakerReset();   // the breaker is module state: a stall counted in one test must not open it for the next
+    cons.lines.length = 0;
 });
 afterEach(() => {
     cons.restore();
