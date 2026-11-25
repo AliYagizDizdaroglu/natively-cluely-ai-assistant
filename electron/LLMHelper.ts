@@ -4240,7 +4240,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
               { role: 'user', content: unifiedContent, images }
             ],
             stream: true,
-            options: { temperature: 0.2 }
+            options: { temperature: 0.2, ...qwenRunnerOptionsFor(this.ollamaModel) }
           })
         });
       } else {
@@ -4252,7 +4252,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
             model: this.ollamaModel,
             prompt: fullPrompt,
             stream: true,
-            options: { temperature: 0.7 }
+            options: { temperature: 0.7, ...qwenRunnerOptionsFor(this.ollamaModel) }
           })
         });
       }
