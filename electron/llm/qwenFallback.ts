@@ -1,4 +1,4 @@
-import { QWEN_SHADOW_DEFAULT_MODEL, OLLAMA_CHAT } from './qwenShadow';
+import { QWEN_SHADOW_DEFAULT_MODEL, OLLAMA_CHAT, OPTIONS } from './qwenShadow';
 
 /**
  * The local-Qwen fallback leg (NATIVELY_QWEN_FALLBACK): flag, constants, the once-per-answer allowance, and the startup description.
@@ -182,12 +182,17 @@ async function ollamaPost(path: string, body: unknown, timeoutMs: number, fetchI
 // still-loading model would leave it held forever. Aborting a cold load cancels it (spike SP1), so endMeeting aborts this first.
 let warmCtl: AbortController | null = null;
 
-/** Load the model and keep it (keep_alive -1; no prompt), then read its VRAM from /api/ps. One line: `qwen warm: ok <ms> vram=<MB>` or `failed <msg>`. */
+/**
+ * Ollama RELOADS a loaded model when a request's runner options (num_ctx, num_batch) differ from the runner's, and an aborted leg cancels
+ * that reload: the 2026-11-25 drill smoke saw every leg hit its first-token deadline. So the warm-up carries the legs' OWN options (the
+ * shadow's exported object). Any future change to what a leg sends in `options` must reach this request too.
+ *
+ * Load the model and keep it (keep_alive -1; no prompt), then read its VRAM from /api/ps. One line: `qwen warm: ok <ms> vram=<MB>` or `failed <msg>`. */
 export async function warmQwen(env: NodeJS.ProcessEnv = process.env, fetchImpl: typeof fetch = globalFetch): Promise<void> {
     const model = qwenFallbackModel(env), t0 = Date.now();
     const mine = warmCtl = new AbortController();
     try {
-        await (await ollamaPost('/api/generate', { model, keep_alive: -1 }, QWEN_WARMUP_TIMEOUT_MS, fetchImpl, mine.signal)).text();
+        await (await ollamaPost('/api/generate', { model, keep_alive: -1, options: OPTIONS }, QWEN_WARMUP_TIMEOUT_MS, fetchImpl, mine.signal)).text();
         const ps = await fetchImpl(`${OLLAMA_BASE}/api/ps`, { signal: mine.signal });
         const info = ps.ok ? (await ps.json() as { models?: Array<{ name?: string; model?: string; size_vram?: number }> }).models?.find((x) => x.name === model || x.model === model) : undefined;
         const vram = info?.size_vram ? `${Math.round(info.size_vram / 1048576)}` : 'unknown';
