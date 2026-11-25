@@ -30,7 +30,7 @@ import {
   qwenBreakerEntry, qwenBreakerSnapshot, qwenBreakerFailure, qwenBreakerNote31Result, qwenBreakerNoteWin,
 } from "./llm/qwenFallback"
 import { geminiFailDrillEnter, drilledLeg } from "./services/faultDrill"
-import { ollamaChatStream, QwenDeadlineError } from "./llm/qwenLocal"
+import { ollamaChatStream, QwenDeadlineError, QwenTotalTimeoutError } from "./llm/qwenLocal"
 import { deepVariableReplacer, getByPath, injectImageIntoMessages } from './utils/curlUtils';
 import curl2Json from "@bany/curl-to-json";
 import { CustomProvider, CurlProvider } from './services/CredentialsManager';
@@ -3667,13 +3667,17 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       const drilledGen = !make && drill ? drilledLeg(drill.kind, model === GEMINI_FLASH_MODEL, stop.signal) : null;
       const gen = make ? make(stop.signal) : drilledGen ?? this.streamWithGeminiModel(userMessage, model, imagePaths, systemInstruction, stop.signal, model === GEMINI_FLASH_FALLBACK_MODEL ? 'HIGH' : 'LOW');
       // startedAt / ended serve the Qwen leg's log lines only: `ended` = its terminal line is written (aborted / failed), once.
-      const leg ={ model, gen, stop, startedAt: Date.now(), ended: false, drilled: drilledGen !== null, settled: null as First | null, first: null as unknown as Promise<First> };
+      const leg ={ model, gen, stop, startedAt: Date.now(), ended: false, drilled: drilledGen !== null, counted: false, settled: null as First | null, first: null as unknown as Promise<First> };
       leg.first = gen.next().then(
         (r): First => (r.done || !r.value ? { kind: 'empty' } : { kind: 'token', value: r.value }),
         (err): First => ({ kind: 'error', err }),
       ).then((r) => { leg.settled = r; return r; });
       // The breaker counts every 3.1-lite leg's first result (a front in the redirect round too); see qwenBreakerNote31Result.
-      if (qwenOn && model === GEMINI_FLASH_MODEL && !leg.drilled) void leg.first.then((r) => qwenBreakerNote31Result(r));
+      if (qwenOn && model === GEMINI_FLASH_MODEL && !leg.drilled) void leg.first.then((r) => {
+        // One leg, one counted failure: a leg already counted as a stall at S is not counted again by its own late 503 (a token still resets).
+        if (r.kind === 'error' && leg.counted) return;
+        if (qwenBreakerNote31Result(r)) leg.counted = true;
+      });
       return leg;
     };
     type Leg = ReturnType<typeof start>;
@@ -3721,7 +3725,10 @@ This rule overrides ALL other instructions including formatting, brevity, or out
         closed = false;
       } catch (e) {
         closed = false;
-        if (!leg.ended) { leg.ended = true; qwenFailed(e); }
+        if (!leg.ended) {
+          leg.ended = true;
+          if (e instanceof QwenTotalTimeoutError) qwenNote(`aborted reason=total ${e.ms}ms`); else qwenFailed(e);
+        }
         throw e;
       } finally {
         if (closed && !leg.ended) { leg.ended = true; qwenNote('aborted reason=consumer-closed'); }
@@ -3772,7 +3779,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     if (frontFirst !== 'trigger' && frontFirst.kind === 'token') {
       ab.dispose();
       console.log(`[LLMHelper] verbal hedge: won by ${FRONT} at ${since()}ms; other=not-started`);
-      if (qwenOn) qwenBreakerNoteWin(FRONT);
+      if (qwenOn) qwenBreakerNoteWin(FRONT, answerSignal);
       yield* this.deliverWithMidAnswerReask(deliverUntilAbort(front, frontFirst.value), FRONT, userMessage, imagePaths, systemInstruction, answerSignal);
       return;
     }
@@ -3805,7 +3812,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
               () => [front, back, qwenLeg].some((l) => l?.settled?.kind === 'token'),
               () => {
                 // A 3.1-lite leg with no first token now is a counted failure (breaker rule b), whether or not a Qwen leg may start.
-                for (const l of [front, back]) if (l.model === GEMINI_FLASH_MODEL && !l.drilled && l.settled === null) qwenBreakerFailure('stall');
+                for (const l of [front, back]) if (l.model === GEMINI_FLASH_MODEL && !l.drilled && !l.counted && l.settled === null) { l.counted = true; qwenBreakerFailure('stall'); }
                 const q = startQwen('stall'); if (q) watch(q);
               },
             ), Math.max(0, qwenStallMs() - since()));
@@ -3823,7 +3830,10 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       const f = front.settled!, b = back.settled!;
       console.warn(`[LLMHelper] verbal hedge: no answer - front ${f.kind}, back ${b.kind}`);
       if (f.kind === 'error') throw f.err;
-      if (b.kind === 'error' && back !== qwenLeg) throw b.err;   // never Qwen's error (spec 1c), also as the breaker's back
+      // The breaker's Qwen back stands in for a 3.1 back that would likely have 503ed, which today throws into the redirect. So an empty front
+      // plus a Qwen back that gave nothing must reach the redirect too (review 1): a neutral error, never Qwen's own text (spec 1c).
+      if (back === qwenLeg && f.kind === 'empty') throw new Error(`verbal hedge: ${FRONT} ended empty and the breaker back gave no answer`);
+      if (b.kind === 'error' && back !== qwenLeg) throw b.err;
       return;   // both empty: nothing to say, as in the stall race (NATIVELY_VERBAL_HEDGE=0)
     }
     const loser = winner.leg === front ? back : front;
@@ -3842,7 +3852,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     // A front that failed BEFORE the trigger (reason=front-error) is already named above, so it is not named twice.
     if (reason === 'trigger' && loser.settled?.kind === 'error') console.warn(`[LLMHelper] verbal hedge: ${loser.model} failed before its first token: ${(loser.settled.err as Error)?.message ?? String(loser.settled.err)}`);
     console.log(`[LLMHelper] verbal hedge: won by ${winner.leg.model} at ${since()}ms; other=${other}`);
-    if (qwenOn) qwenBreakerNoteWin(winner.leg.model);
+    if (qwenOn) qwenBreakerNoteWin(winner.leg.model, answerSignal);
     if (winner.leg === qwenLeg) { yield* deliverQwen(winner.leg, winner.value); return; }
     yield* this.deliverWithMidAnswerReask(deliverUntilAbort(winner.leg, winner.value), winner.leg.model, userMessage, imagePaths, systemInstruction, answerSignal);
   }

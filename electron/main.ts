@@ -4112,6 +4112,9 @@ async function initializeApp() {
       appState.cropperWindowHelper.dispose();
     }
 
+    // A quit with a meeting open never reaches endMeeting: release the local Qwen model held for the meeting (flag-gated inside; best effort).
+    void qwenMeetingEnd();
+
     // Kill Ollama if we started it
     OllamaManager.getInstance().stop();
 

@@ -179,6 +179,23 @@ describe('T9-T12: Qwen never costs Gemini anything', () => {
         expect(spoken(h.chunks)).toBe('Gemini at twelve.');
         expect(has(/qwen leg: failed: .*ECONNREFUSED/)).toBe(true);
     });   // mutation: a Qwen error awaited or thrown (treated as the end of the race)
+    it('review 4a: Qwen (started by S) still pending when Gemini wins at 12 s: its request is aborted and it logs aborted reason=lost once', async () => {
+        const h = await runHedge({ sdk: ['stall', { delay: 9500, chunks: ['Gemini at twelve.'] }], ollama: [{ delay: 5000, pieces: ['late'] }] }, 20000);
+        expect(has(/verbal hedge: won by gemini-3\.1-flash-lite at 12000ms; other=aborted$/)).toBe(true);
+        expect(chatCalls()[0].signal!.aborted).toBe(true);
+        expect(lines().filter((l) => /qwen leg: aborted reason=lost$/.test(l)).length).toBe(1);
+        expect(spoken(h.chunks)).toBe('Gemini at twelve.');
+    });   // mutation: the third-leg abort loop skips Qwen
+    it('review 3: a Qwen winner that goes silent after its first piece is aborted at the 60 s total bound', async () => {
+        const h = hedge({ sdk: ['stall', 'stall'], ollama: [{ pieces: ['a '], neverEnds: true }], capMs: 120000 });
+        await h.advance(10000 + 59999);
+        expect(chatCalls()[0].signal!.aborted).toBe(false);
+        await h.advance(1);
+        await h.finished;
+        expect(chatCalls()[0].signal!.aborted).toBe(true);
+        expect(h.state.error).toBeTruthy();
+        expect(has(/qwen leg: aborted reason=total 60000ms$/)).toBe(true);
+    });   // mutation: no total timer
     it('T10: S in round 1 uses the answer\'s one Qwen allowance; the redirect round gets none', async () => {
         const { chunks } = await answer({
             sdk: [{ delay: 11000, failWith: 'got status: 503 front' }, { delay: 8500, failWith: 'got status: 503 back' }, 'error', 'error'],

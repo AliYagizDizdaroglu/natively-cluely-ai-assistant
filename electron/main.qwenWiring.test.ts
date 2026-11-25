@@ -17,8 +17,18 @@ describe('main.ts wiring: qwen fallback meeting scope (T20)', () => {
         const e = lines.findIndex((l) => l === 'this.processingHelper.getLLMHelper().stopWarmthHeartbeat();');
         expect(lines.slice(e + 1, e + 5)).toContain('void qwenMeetingEnd();');
         expect(count(/^void qwenMeetingStart\(\);$/)).toBe(1);
-        expect(count(/^void qwenMeetingEnd\(\);$/)).toBe(1);
+        expect(count(/^void qwenMeetingEnd\(\);$/)).toBe(2);   // endMeeting and before-quit
         expect(count(/await qwenMeeting(Start|End)/)).toBe(0);
+    });
+});
+
+describe('main.ts wiring: release at quit (review 5a)', () => {
+    it('before-quit calls qwenMeetingEnd (a quit with a meeting open never reaches endMeeting)', () => {
+        const q = lines.findIndex((l) => l === 'app.on("before-quit", (event) => {');
+        expect(q).toBeGreaterThan(-1);
+        const end = lines.findIndex((l, i) => i > q && l === '})');
+        expect(lines.slice(q, end)).toContain('void qwenMeetingEnd();');
+        expect(count(/^void qwenMeetingEnd\(\);$/)).toBe(2);
     });
 });
 

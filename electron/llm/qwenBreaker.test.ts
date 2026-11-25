@@ -10,9 +10,10 @@ vi.mock('electron', () => ({
 vi.mock('@google/genai', async () => (await import('./hedgeTestKit')).sdkModule());
 
 import { LLMHelper } from '../LLMHelper';
+import { WhatToAnswerLLM } from './WhatToAnswerLLM';
 import { AnswerTimeoutError } from './AnswerTimeoutError';
 import {
-    qwenBreakerReset, qwenBreakerEntry, qwenBreakerFailure, qwenBreaker31Token, qwenBreakerSnapshot, qwenTried,
+    qwenBreakerReset, qwenBreakerEntry, qwenBreakerFailure, qwenBreaker31Token, qwenBreakerSnapshot, qwenTried, qwenBreakerNoteWin, qwenBreakerWindowAtEnd,
 } from './qwenFallback';
 import {
     plan, resetSdk, sdkModels, captureConsole, ollamaFetch, ollamaPlan, resetOllama, chatCalls, type SdkStep, type OllamaStep,
@@ -144,6 +145,38 @@ describe('T15 unit: transitions happen at hedge entry, on the fake clock', () =>
         qwenBreakerEntry();
         expect(brk()[1]).toMatch(/answers=0 qwen-local=0 gemini=0$/);
     });
+    it('F6a: a window still OPEN when the meeting ends prints its line once (meeting end); a later reset does not repeat it; CLOSED prints none', () => {
+        qwenBreakerWindowAtEnd();
+        expect(brk()).toEqual([]);
+        failN(); qwenBreakerEntry();
+        qwenBreakerNoteWin('qwen-local'); qwenBreakerNoteWin('gemini-3.5-flash-lite');
+        vi.advanceTimersByTime(4 * MIN);
+        cons.lines.length = 0;
+        qwenBreakerWindowAtEnd();
+        expect(brk()).toEqual(['window 2026-11-25T00:00:00.000Z -> 2026-11-25T00:04:00.000Z (meeting end) answers=2 qwen-local=1 gemini=1']);
+        cons.lines.length = 0;
+        qwenBreakerWindowAtEnd();
+        qwenBreakerReset();
+        expect(brk()).toEqual(['reset (meeting start)']);
+    });   // mutation: no line at meeting end / printed twice
+    it('F6a: a reset (the next meeting start) with the window still unprinted prints it before zeroing', () => {
+        failN(); qwenBreakerEntry();
+        qwenBreakerNoteWin('qwen-local');
+        cons.lines.length = 0;
+        qwenBreakerReset();
+        expect(brk()).toEqual(['window 2026-11-25T00:00:00.000Z -> 2026-11-25T00:00:00.000Z (meeting end) answers=1 qwen-local=1 gemini=0', 'reset (meeting start)']);
+    });   // mutation: reset zeroes silently
+    it('F6b: answers= counts ANSWERS: a Qwen win that died followed by the redirect round\'s win is one answer, attributed to its last writer', () => {
+        failN(); qwenBreakerEntry();
+        const sig = new AbortController().signal;
+        qwenBreakerNoteWin('qwen-local', sig);
+        qwenBreakerNoteWin('gemini-3.5-flash-lite', sig);
+        qwenBreakerNoteWin('gemini-3.5-flash-lite', new AbortController().signal);
+        vi.advanceTimersByTime(10 * MIN);
+        cons.lines.length = 0;
+        qwenBreakerEntry();
+        expect(brk()[1]).toMatch(/answers=2 qwen-local=0 gemini=2$/);
+    });   // mutation: one tally per win
     it('N and M come from the environment, refused when malformed', () => {
         process.env.NATIVELY_QWEN_BREAKER_N = '2'; process.env.NATIVELY_QWEN_BREAKER_MIN = '3';
         qwenBreakerFailure('overload'); qwenBreakerFailure('overload');
@@ -156,7 +189,7 @@ describe('T15 unit: transitions happen at hedge entry, on the fake clock', () =>
         failN(); qwenBreakerEntry();
         cons.lines.length = 0;
         qwenBreakerReset();
-        expect(brk()).toEqual(['reset (meeting start)']);
+        expect(brk().at(-1)).toBe('reset (meeting start)');   // an OPEN window prints its line first (F6a)
         expect(qwenBreakerSnapshot()).toMatchObject({ state: 'CLOSED', count: 0 });
     });
 });
@@ -273,6 +306,48 @@ describe('T15 hedge: real legs feed the breaker, and OPEN swaps the back', () =>
         expect(brk()).toEqual([]);
         expect(qwenBreakerSnapshot().count).toBe(0);
     });   // mutation: the count is ungated
+});
+
+describe('review round 1', () => {
+    const openIt = async () => { await open(); await round({ sdk: [ok3(1000)] }); cons.lines.length = 0; };
+
+    // finding 1 (HIGH): the 3.1 back would have 503ed (today: the redirect runs); the Qwen back that fails must reach the redirect too
+    it('F1: OPEN, the front ends EMPTY and the Qwen back is refused: the redirect runs and rescues the answer; no Ollama text anywhere', async () => {
+        await openIt();
+        plan.length = 0; resetSdk(); resetOllama();
+        plan.push('empty', 'error', ['Rescued.']);
+        ollamaPlan.push('refused');
+        const ctl = new AbortController();
+        const gen = new WhatToAnswerLLM(new LLMHelper('fake-gemini-key')).generateStream(MSG, undefined, { intent: 'general', confidence: 0.9, answerShape: '' } as any, undefined, false, undefined, undefined, undefined, undefined, ctl.signal);
+        const chunks: string[] = [];
+        const done = (async () => { for await (const c of gen) chunks.push(c); })();
+        await vi.advanceTimersByTimeAsync(12000);
+        await done;
+        const text = chunks.join('');
+        expect(text.replace(/__model_source:[^_]*__/g, '').trim()).toBe('Rescued.');
+        expect(text).not.toMatch(/ECONNREFUSED|fetch failed/);
+        expect(sdkModels().length).toBe(3);   // the front, then the redirect round's two legs
+        expect(cons.lines.filter((l) => /redirecting to/.test(l)).join('\n')).not.toMatch(/ECONNREFUSED|fetch failed/);
+    });   // mutation: the neutral throw removed (the answer is lost, as before the fix)
+
+    it('F1/4b: the thrown error is a neutral Gemini-side one, never the Qwen back\'s own', async () => {
+        await openIt();
+        const r = await round({ sdk: ['empty'], ollama: ['refused'] });
+        expect(r.error?.message).toMatch(/ended empty and the breaker back gave no answer/);
+        expect(r.error?.message).not.toMatch(/ECONNREFUSED|fetch failed/);
+    });   // mutation: the Qwen back's error thrown (throw b.err)
+
+    // finding 2: one leg, one count
+    it('F2: a 3.1 leg that stalled at S and then 503s is counted once (the stall), not twice', async () => {
+        await round({ sdk: ['stall', { delay: 9500, failWith: 'got status: 503 late' }], ollama: ['refused'], advance: 31000 });   // the front never answers: the cap ends the round
+        expect(brk()).toEqual(['3.1-lite failure 1/3 (stall)']);
+    });   // mutation: the leg is counted again by its own error
+
+    it('F2b: a stalled-then-served 3.1 leg still resets the count with its token (counting does not hide a token)', async () => {
+        qwenBreakerFailure('overload'); qwenBreakerFailure('overload');
+        await round({ sdk: ['stall', { delay: 9500, chunks: ['3.1 answered late.'] }], ollama: [{ delay: 20000, pieces: ['x'] }], advance: 14000 });
+        expect(qwenBreakerSnapshot().count).toBe(0);
+    });
 });
 
 describe('T17: the gates hold while OPEN', () => {
