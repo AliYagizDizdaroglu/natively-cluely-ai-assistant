@@ -51,6 +51,15 @@ export function qwenFallbackModel(env: NodeJS.ProcessEnv = process.env): string 
     return env[QWEN_FALLBACK_MODEL_ENV]?.trim() || QWEN_SHADOW_DEFAULT_MODEL;
 }
 
+/**
+ * Ollama reloads a loaded model when a request's runner options (num_ctx, num_batch) differ, and an aborted request cancels the load
+ * (proven live 2026-11-25). Every other request to the fallback model (the app's own callOllama, warm-up) sends the legs' values;
+ * any other model gets nothing, so its request body is unchanged.
+ */
+export function qwenRunnerOptionsFor(model: string, env: NodeJS.ProcessEnv = process.env): { num_ctx?: number; num_batch?: number } {
+    return model === qwenFallbackModel(env) ? { num_ctx: OPTIONS.num_ctx, num_batch: OPTIONS.num_batch } : {};
+}
+
 function positiveInt(env: NodeJS.ProcessEnv, name: string, dflt: number): number {
     const raw = env[name]?.trim();
     if (!raw) return dflt;
