@@ -42,13 +42,26 @@ describe('interview60 model gate: 3.5-lite is required, 3.1-lite only warns', ()
     it('3.5 fails on the 3rd call -> not ready (all five must be 200)', async () => {
         const h = harness({ 'gemini-3.5-flash-lite': [200, 200, 500], 'gemini-3.1-flash-lite': [200] });
         const r = await run(h);
-        expect(r.ready).toBe(false);
+        expect(r).toEqual({ ready: false, reason: 'gemini-3.5-flash-lite HTTP 500' });
         expect(h.calls.filter((m) => m === 'gemini-3.5-flash-lite')).toHaveLength(3);
+        expect(h.calls).not.toContain('gemini-3.1-flash-lite');
     });
     it('3.1 ok + 3.5 ok -> ready, no WARN', async () => {
         const h = harness({ 'gemini-3.5-flash-lite': [200], 'gemini-3.1-flash-lite': [200] });
         expect(await run(h)).toEqual({ ready: true });
         expect(h.logs.some((l) => l.startsWith('WARN'))).toBe(false);
+    });
+    it('3.1 429 is a WARN, never a quota stop', async () => {
+        const h = harness({ 'gemini-3.5-flash-lite': [200], 'gemini-3.1-flash-lite': [429] });
+        expect(await run(h)).toEqual({ ready: true });
+        expect(h.logs).toContain('WARN  gemini-3.1-flash-lite HTTP 429 (not required)');
+    });
+    it('spaces the five 3.5 calls 15 s apart by default: four sleeps of 15000, none after the fifth or the 3.1 call', async () => {
+        const h = harness({ 'gemini-3.5-flash-lite': [200], 'gemini-3.1-flash-lite': [503] });
+        const slept: number[] = [];
+        const r = await probeModels({ alive: h.alive, sleep: async (ms: number) => { slept.push(ms); }, log: h.log });
+        expect(r).toEqual({ ready: true });
+        expect(slept).toEqual([15000, 15000, 15000, 15000]);
     });
     it('3.1 network error is a warning, not a failure', async () => {
         const h = harness({ 'gemini-3.5-flash-lite': [200], 'gemini-3.1-flash-lite': ['ERR fetch failed'] });
@@ -62,6 +75,11 @@ describe('interview60 preflight model rows', () => {
         const r = modelRows(503, 200);
         expect(r.required).toEqual({ label: 'gemini-3.5-flash-lite answering', good: true, detail: 'HTTP 200' });
         expect(r.warn).toBe('gemini-3.1-flash-lite HTTP 503 (not required)');
+    });
+    it('3.1 429 -> warn, required row still passes', () => {
+        const r = modelRows(429, 200);
+        expect(r.required.good).toBe(true);
+        expect(r.warn).toBe('gemini-3.1-flash-lite HTTP 429 (not required)');
     });
     it('3.5 503 -> required row fails', () => {
         const r = modelRows(200, 503);
