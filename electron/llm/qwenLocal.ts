@@ -1,11 +1,19 @@
 import { OLLAMA_CHAT, OPTIONS } from './qwenShadow';
-import { QWEN_FIRST_TOKEN_MS } from './qwenFallback';
+import { QWEN_FIRST_TOKEN_MS, QWEN_TOTAL_MS } from './qwenFallback';
 
 /** The leg got no non-empty piece within its first-token deadline; its request was aborted. */
 export class QwenDeadlineError extends Error {
     constructor(public readonly ms: number) {
         super(`no first token in ${ms}ms`);
         this.name = 'QwenDeadlineError';
+    }
+}
+
+/** The whole request outlived QWEN_TOTAL_MS (the stream hung after, or without, its first pieces); its request was aborted. */
+export class QwenTotalTimeoutError extends Error {
+    constructor(public readonly ms: number) {
+        super(`no end of stream in ${ms}ms`);
+        this.name = 'QwenTotalTimeoutError';
     }
 }
 
@@ -37,6 +45,9 @@ export async function* ollamaChatStream(a: OllamaChatArgs): AsyncGenerator<strin
     let sawFirst = false;
     let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => { deadlineHit = true; ctl.abort(); }, firstTokenMs);
     const clearDeadline = () => { if (timer) { clearTimeout(timer); timer = null; } };
+    // The overall bound (the shadow's 60 s): a stream that hangs after its first piece is cut here, cleared in finally.
+    let totalHit = false;
+    const totalTimer = setTimeout(() => { totalHit = true; ctl.abort(); }, QWEN_TOTAL_MS);
     const onStop = () => ctl.abort();
     if (a.signal) { if (a.signal.aborted) ctl.abort(); else a.signal.addEventListener('abort', onStop, { once: true }); }
     try {
@@ -72,8 +83,10 @@ export async function* ollamaChatStream(a: OllamaChatArgs): AsyncGenerator<strin
         }
     } catch (e) {
         if (deadlineHit && !sawFirst) throw new QwenDeadlineError(firstTokenMs);
+        if (totalHit) throw new QwenTotalTimeoutError(QWEN_TOTAL_MS);
         throw e;
     } finally {
+        clearTimeout(totalTimer);
         clearDeadline();
         a.signal?.removeEventListener('abort', onStop);
         ctl.abort();

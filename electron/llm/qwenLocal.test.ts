@@ -1,7 +1,7 @@
 // ollamaChatStream (Task 1): the request, T16 (never yields ''), and the unit level of T6/T7/T8 (deadline armed, cleared at the first
 // piece, fetch aborted in finally).
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { ollamaChatStream, QwenDeadlineError } from './qwenLocal';
+import { ollamaChatStream, QwenDeadlineError, QwenTotalTimeoutError } from './qwenLocal';
 import { OPTIONS, OLLAMA_CHAT } from './qwenShadow';
 import { ollamaFetch, ollamaPlan, ollamaCalls, resetOllama, chatCalls } from './hedgeTestKit';
 
@@ -72,6 +72,27 @@ describe('first-token deadline (unit level of T6/T7)', () => {
         await done;
         expect(got).toEqual(['a', 'b', 'c', 'd', 'e']);
     });
+});
+
+describe('total bound (review 3): the shadow\'s 60 s', () => {
+    it('pieces at 0 ms then silence: the fetch signal is aborted at 60 000 ms (not at 59 999) and the stream throws QwenTotalTimeoutError', async () => {
+        ollamaPlan.push({ pieces: ['a'], neverEnds: true });
+        const gen = run();
+        expect((await gen.next()).value).toBe('a');
+        const pending = gen.next().then((): unknown => null, (e: unknown): unknown => e);
+        await vi.advanceTimersByTimeAsync(59999);
+        expect(chatCalls()[0].signal!.aborted).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(chatCalls()[0].signal!.aborted).toBe(true);
+        const err = await pending;
+        expect(err).toBeInstanceOf(QwenTotalTimeoutError);
+        expect((err as Error).message).toMatch(/60000ms/);
+    });   // mutation: no total timer
+    it('a stream that ends in time clears the timer (nothing pending after the end)', async () => {
+        ollamaPlan.push({ pieces: ['a'] });
+        await collect(run());
+        expect(vi.getTimerCount()).toBe(0);
+    });   // mutation: the total timer is not cleared in finally
 });
 
 describe('abort in finally (unit level of T8)', () => {
