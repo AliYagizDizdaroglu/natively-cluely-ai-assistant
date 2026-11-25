@@ -22,6 +22,16 @@ describe('main.ts wiring: qwen fallback meeting scope (T20)', () => {
     });
 });
 
+describe('main.ts wiring: Gemini-fail drill (T18)', () => {
+    it('armed once in startMeeting (not inside the live-mode block), with the packaged / harness / fallback-flag gates; cleared at endMeeting', () => {
+        expect(count(/^armGeminiFailDrill\(process\.env\.NATIVELY_DRILL_GEMINI_FAIL, \{ packaged: app\.isPackaged, harness: process\.env\.NATIVELY_AUTOSTART_MEETING === '1', qwenOn: qwenFallbackEnabled\(\), breakerN: qwenBreakerN\(\) \}\);$/)).toBe(1);
+        const s = lines.findIndex((l) => l === 'void qwenMeetingStart();');
+        expect(lines[s + 1]).toBe('// NATIVELY_DRILL_GEMINI_FAIL (harness only; refused unless the fallback is on): armed for every live mode, ordinal back to 0.');
+        expect(lines[s + 2]).toBe('if (process.env.NATIVELY_DRILL_GEMINI_FAIL) {');
+        expect(count(/^clearGeminiFailDrill\(\);$/)).toBe(1);
+    });
+});
+
 describe('main.ts wiring: qwen fallback startup (T21)', () => {
     it('the startup lines are logged inside the refusing try, right after the hedge line', () => {
         const i = lines.findIndex((l) => l === 'console.log(describeVerbalHedgeAtStartup())');

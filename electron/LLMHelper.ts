@@ -29,6 +29,7 @@ import {
   qwenFallbackEnabled, qwenFallbackModel, qwenStallMs, qwenTried, stallFire,
   qwenBreakerEntry, qwenBreakerSnapshot, qwenBreakerFailure, qwenBreakerNote31Result, qwenBreakerNoteWin,
 } from "./llm/qwenFallback"
+import { geminiFailDrillEnter, drilledLeg } from "./services/faultDrill"
 import { ollamaChatStream, QwenDeadlineError } from "./llm/qwenLocal"
 import { deepVariableReplacer, getByPath, injectImageIntoMessages } from './utils/curlUtils';
 import curl2Json from "@bany/curl-to-json";
@@ -3624,6 +3625,10 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     const qwenGate = (): 'images' | 'no-signal' | 'tried' | null => imagePaths?.length ? 'images' : !answerSignal ? 'no-signal' : qwenTried.has(answerSignal) ? 'tried' : null;
     // The breaker (spec section 2) is evaluated here, at round-1 hedge entry and never on a timer. While OPEN, a hedge whose back would be 3.1-lite
     // starts the Qwen leg as its back, if the gates hold. A round whose FRONT is 3.1-lite has a 3.5 back: the breaker leaves it alone.
+    // The Gemini-fail drill (NATIVELY_DRILL_GEMINI_FAIL, harness only; armed only with the fallback on). Its b31 entry record is made BEFORE the
+    // breaker is evaluated, so the answer that reaches N already has qwen-local as its own back.
+    const drill = qwenOn && answerSignal ? geminiFailDrillEnter(answerSignal, round) : null;
+    if (drill?.b31Record) qwenBreakerFailure('drill');
     let backIsQwen = false;
     if (qwenOn && BACK === GEMINI_FLASH_MODEL) {
       const open = round === 'first' ? qwenBreakerEntry().backIsQwen : qwenBreakerSnapshot().state === 'OPEN';
@@ -3658,15 +3663,17 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       // Explicit levels, whatever NATIVELY_GEMINI_THINKING_LEVEL says: 3.5-lite HIGH, 3.1-lite LOW — the measured
       // pairing. Keyed on the model, not the race position: the redirect round puts 3.1-lite in front
       // (2026-10-23, review of 56d113b7).
-      const gen = make ? make(stop.signal) : this.streamWithGeminiModel(userMessage, model, imagePaths, systemInstruction, stop.signal, model === GEMINI_FLASH_FALLBACK_MODEL ? 'HIGH' : 'LOW');
+      // A drilled Gemini leg never reaches the SDK (and is never counted by the breaker: see `drilled` below).
+      const drilledGen = !make && drill ? drilledLeg(drill.kind, model === GEMINI_FLASH_MODEL, stop.signal) : null;
+      const gen = make ? make(stop.signal) : drilledGen ?? this.streamWithGeminiModel(userMessage, model, imagePaths, systemInstruction, stop.signal, model === GEMINI_FLASH_FALLBACK_MODEL ? 'HIGH' : 'LOW');
       // startedAt / ended serve the Qwen leg's log lines only: `ended` = its terminal line is written (aborted / failed), once.
-      const leg ={ model, gen, stop, startedAt: Date.now(), ended: false, settled: null as First | null, first: null as unknown as Promise<First> };
+      const leg ={ model, gen, stop, startedAt: Date.now(), ended: false, drilled: drilledGen !== null, settled: null as First | null, first: null as unknown as Promise<First> };
       leg.first = gen.next().then(
         (r): First => (r.done || !r.value ? { kind: 'empty' } : { kind: 'token', value: r.value }),
         (err): First => ({ kind: 'error', err }),
       ).then((r) => { leg.settled = r; return r; });
       // The breaker counts every 3.1-lite leg's first result (a front in the redirect round too); see qwenBreakerNote31Result.
-      if (qwenOn && model === GEMINI_FLASH_MODEL) void leg.first.then((r) => qwenBreakerNote31Result(r));
+      if (qwenOn && model === GEMINI_FLASH_MODEL && !leg.drilled) void leg.first.then((r) => qwenBreakerNote31Result(r));
       return leg;
     };
     type Leg = ReturnType<typeof start>;
@@ -3798,7 +3805,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
               () => [front, back, qwenLeg].some((l) => l?.settled?.kind === 'token'),
               () => {
                 // A 3.1-lite leg with no first token now is a counted failure (breaker rule b), whether or not a Qwen leg may start.
-                for (const l of [front, back]) if (l.model === GEMINI_FLASH_MODEL && l.settled === null) qwenBreakerFailure('stall');
+                for (const l of [front, back]) if (l.model === GEMINI_FLASH_MODEL && !l.drilled && l.settled === null) qwenBreakerFailure('stall');
                 const q = startQwen('stall'); if (q) watch(q);
               },
             ), Math.max(0, qwenStallMs() - since()));
