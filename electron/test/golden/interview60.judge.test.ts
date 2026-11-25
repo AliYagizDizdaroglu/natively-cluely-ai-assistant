@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { RUBRIC, graderPromptVersion, keepClaimed, mergeVerdicts, pairAnswers, pairsFromAnswers, questionForGrader, summarizeVerdicts, verdictOf } from './interview60.judge.mjs';
+import { RUBRIC, exportParts, graderPromptVersion, keepClaimed, mergeVerdicts, pairAnswers, pairsFromAnswers, questionForGrader, summarizeVerdicts, verdictOf } from './interview60.judge.mjs';
 import { summarizeJudge } from './interview60.metrics.mjs';
 
 const t = (s: string) => Date.parse(`2026-09-04T08:00:${s}Z`);
@@ -417,5 +417,131 @@ describe('pairAnswers with the answer queue (a queued turn waits for the one in 
     it('without any queue line the pairing is the old one (a full after the next dispatch goes to the next)', () => {
         const log = [D1, D2, l('2026-09-04T08:00:46.000Z', '[Answer] full: "only"')].join('\n');
         expect(pairAnswers(log, timeline).map((p) => [p.id, p.answer])).toEqual([['W01', null], ['W02', 'only']]);
+    });
+});
+
+describe('answeredBy (SPEC-qwen-fallback 4.3; T22 judge part, T23)', () => {
+    const l = (iso: string, rest: string) => `${iso} [LOG] ${rest}`;
+    const D = (iso: string, anchor: string) => l(iso, `[Main] dispatch: answer source=whisper anchor="${anchor}" verdict=match`);
+    const HEAD = (iso: string, m = 'gemini-3.5-flash-lite') => l(iso, `[Main] answer source: ${m}`);
+    const SRC = (iso: string, m: string, kind: 'hedge' | 'fallback' = 'hedge') => l(iso, `[Main] answer source: ${m} (${kind})`);
+    const FULL = (iso: string, text: string) => l(iso, `[Answer] full: ${JSON.stringify(text)}`);
+    const W01 = 'What is the difference between a docker image and a container?';
+    const by = (log: string[]) => pairAnswers(log.join('\n'), timeline).map((p: any) => [p.id, p.answeredBy ?? null, p.answeredByExtended ?? null]);
+
+    it('plain pair: the (hedge) writer, never the head label', () => {
+        expect(by([
+            D('2026-09-04T08:00:16.000Z', W01), HEAD('2026-09-04T08:00:16.100Z'),
+            SRC('2026-09-04T08:00:18.000Z', 'gemini-3.1-flash-lite'), FULL('2026-09-04T08:00:19.500Z', 'An image is a blueprint.'),
+        ])).toEqual([['W01', 'gemini-3.1-flash-lite', null]]);
+        expect(by([
+            D('2026-09-04T08:00:16.000Z', W01), HEAD('2026-09-04T08:00:16.100Z'),
+            SRC('2026-09-04T08:00:18.000Z', 'qwen-local'), FULL('2026-09-04T08:00:19.500Z', 'An image is a blueprint.'),
+        ])).toEqual([['W01', 'qwen-local', null]]);
+    });
+
+    it('a head label alone gives null, and a line before the dispatch or after the full is not read', () => {
+        expect(by([
+            SRC('2026-09-04T08:00:10.000Z', 'gemini-3.1-flash-lite'),
+            D('2026-09-04T08:00:16.000Z', W01), HEAD('2026-09-04T08:00:16.100Z'),
+            FULL('2026-09-04T08:00:19.500Z', 'An image is a blueprint.'),
+            SRC('2026-09-04T08:00:20.000Z', 'qwen-local'),
+        ])).toEqual([['W01', null, null]]);
+    });
+
+    it('mid-answer re-ask: the (fallback) line after the (hedge) one is the writer (Q3)', () => {
+        expect(by([
+            D('2026-09-04T08:00:16.000Z', W01), HEAD('2026-09-04T08:00:16.100Z'),
+            SRC('2026-09-04T08:00:17.000Z', 'gemini-3.5-flash-lite'),
+            SRC('2026-09-04T08:00:18.000Z', 'gemini-3.1-flash-lite', 'fallback'),
+            FULL('2026-09-04T08:00:19.500Z', 'An image is a blueprint.'),
+        ])).toEqual([['W01', 'gemini-3.1-flash-lite', null]]);
+    });
+
+    it('a redirect that fails after its (fallback) line ends in the no-answer sentinel: null', () => {
+        expect(by([
+            D('2026-09-04T08:00:16.000Z', W01), HEAD('2026-09-04T08:00:16.100Z'),
+            SRC('2026-09-04T08:00:17.000Z', 'gemini-3.1-flash-lite', 'fallback'),
+            FULL('2026-09-04T08:00:19.500Z', '[No answer — the model did not answer]'),
+        ])).toEqual([['W01', null, null]]);
+    });
+
+    it('the engine placeholder answer gives null, even after a (hedge) line', () => {
+        expect(by([
+            D('2026-09-04T08:00:16.000Z', W01), HEAD('2026-09-04T08:00:16.100Z'),
+            SRC('2026-09-04T08:00:17.000Z', 'gemini-3.5-flash-lite'),
+            FULL('2026-09-04T08:00:19.500Z', 'Could you repeat that? I want to make sure I address your question properly.'),
+        ])).toEqual([['W01', null, null]]);
+    });
+
+    it('superseded pair: the last line after the supersede dispatch and before the superseding full line', () => {
+        expect(by([
+            D('2026-09-04T08:00:16.000Z', W01), HEAD('2026-09-04T08:00:16.100Z'),
+            SRC('2026-09-04T08:00:17.000Z', 'gemini-3.5-flash-lite'),
+            FULL('2026-09-04T08:00:19.500Z', 'An image is the read-only blueprint.'),
+            l('2026-09-04T08:00:22.000Z', '[Main] dispatch: supersede source=whisper anchor="What is the difference between a docker image and a container, and when does it matter?" verdict=match replaces="What is the difference between a docker image" question="What is the difference between a docker image and a container, and when does it matter?"'),
+            HEAD('2026-09-04T08:00:22.100Z'),
+            SRC('2026-09-04T08:00:23.000Z', 'qwen-local'),
+            FULL('2026-09-04T08:00:25.000Z', 'A container is a running instance.'),
+        ])).toEqual([['W01', 'qwen-local', null]]);
+        // The superseding answer wrote nothing visible (no line after the dispatch): null, not the head's writer.
+        expect(by([
+            D('2026-09-04T08:00:16.000Z', W01), HEAD('2026-09-04T08:00:16.100Z'),
+            SRC('2026-09-04T08:00:17.000Z', 'gemini-3.5-flash-lite'),
+            FULL('2026-09-04T08:00:19.500Z', 'An image is the read-only blueprint.'),
+            l('2026-09-04T08:00:22.000Z', '[Main] dispatch: supersede source=whisper anchor="What is the difference between a docker image and a container, and when does it matter?" verdict=match replaces="What is the difference between a docker image" question="What is the difference between a docker image and a container, and when does it matter?"'),
+            FULL('2026-09-04T08:00:25.000Z', 'A container is a running instance.'),
+        ])).toEqual([['W01', null, null]]);
+    });
+
+    it('extended pair: the head keeps its writer; answeredByExtended is the line after the extend dispatch only (a lower bound)', () => {
+        const EXT = l('2026-09-04T08:00:18.400Z', '[Main] dispatch: extend source=live anchor="What is the difference between a docker image and a container, and when does it matter?" verdict=match extends="What is the difference between a docker image" question="What is the difference between a docker image and a container, and when does it matter?"');
+        expect(by([
+            D('2026-09-04T08:00:16.000Z', W01), HEAD('2026-09-04T08:00:16.100Z'),
+            SRC('2026-09-04T08:00:17.000Z', 'gemini-3.5-flash-lite'),
+            EXT,
+            FULL('2026-09-04T08:00:19.500Z', 'An image is the read-only blueprint.'),
+            SRC('2026-09-04T08:00:20.000Z', 'qwen-local'),
+            FULL('2026-09-04T08:00:22.000Z', 'A container is a running instance.'),
+        ])).toEqual([['W01', 'gemini-3.5-flash-lite', 'qwen-local']]);
+        // An extend whose own answer logged no source line gets null, never the head's line.
+        expect(by([
+            D('2026-09-04T08:00:16.000Z', W01), HEAD('2026-09-04T08:00:16.100Z'),
+            SRC('2026-09-04T08:00:17.000Z', 'gemini-3.5-flash-lite'),
+            EXT,
+            FULL('2026-09-04T08:00:19.500Z', 'An image is the read-only blueprint.'),
+            FULL('2026-09-04T08:00:22.000Z', 'A container is a running instance.'),
+        ])).toEqual([['W01', 'gemini-3.5-flash-lite', null]]);
+    });
+
+    it('blindness: --export items carry no answeredBy/answeredByExtended; the sidecar has them per key; the merged judge file has them (T23)', () => {
+        const log = [
+            D('2026-09-04T08:00:16.000Z', W01), HEAD('2026-09-04T08:00:16.100Z'),
+            SRC('2026-09-04T08:00:17.000Z', 'qwen-local'), FULL('2026-09-04T08:00:19.500Z', 'An image is a blueprint.'),
+            D('2026-09-04T08:00:45.000Z', 'Why do docker layers matter for build times?'), // never delivered
+            D('2026-09-04T08:01:00.000Z', 'Difference between a docker image and a container'), HEAD('2026-09-04T08:01:00.100Z'),
+            SRC('2026-09-04T08:01:01.000Z', 'gemini-3.1-flash-lite'), FULL('2026-09-04T08:01:03.000Z', 'Images are templates.'),
+        ].join('\n');
+        const pairs = pairAnswers(log, timeline);
+        const { toGrade, sidecar } = exportParts(pairs);
+        expect(toGrade.map((x: any) => x.key)).toEqual(['W01', 'W01#2']);
+        for (const g of toGrade) {
+            expect('answeredBy' in g).toBe(false);
+            expect('answeredByExtended' in g).toBe(false);
+            expect(JSON.stringify(g)).not.toContain('qwen-local');
+            expect(JSON.stringify(g)).not.toContain('gemini-3.1-flash-lite');
+        }
+        expect(sidecar).toEqual({
+            W01: { answeredBy: 'qwen-local', answeredByExtended: null },
+            W02: { answeredBy: null, answeredByExtended: null },
+            'W01#2': { answeredBy: 'gemini-3.1-flash-lite', answeredByExtended: null },
+        });
+        const merged = mergeVerdicts(pairs, {
+            W01: { correctness: 2, on_topic: 2, delivery: 2, reason: 'ok' },
+            'W01#2': { correctness: 2, on_topic: 2, delivery: 2, reason: 'ok' },
+        }, 'claude-opus-5');
+        expect(merged.items.W01).toMatchObject({ answeredBy: 'qwen-local', answeredByExtended: null });
+        expect(merged.items['W01#2']).toMatchObject({ answeredBy: 'gemini-3.1-flash-lite' });
+        expect(merged.items.W02).toMatchObject({ verdict: 'wrong', answeredBy: null });
     });
 });

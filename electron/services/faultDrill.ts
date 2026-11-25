@@ -11,7 +11,7 @@
  */
 import { QWEN_BREAKER_N } from '../llm/qwenFallback';
 
-export type DrillKind ='router-drop' | 'ear-mute';
+export type DrillKind = 'router-drop' | 'ear-mute';
 export interface DrillFault { kind: DrillKind; atSec: number }
 /** ok: `faults` is set. Refused: `reason` is set, and `token` too for 'parse'. (A flat shape: the electron tsconfig is not strict, so a discriminated union would not narrow.) */
 export interface DrillParse {
