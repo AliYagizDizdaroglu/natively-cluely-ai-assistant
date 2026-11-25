@@ -1,10 +1,13 @@
 // SPEC-qwen-fallback T20 (and T1's meeting-scope part): at startMeeting the flag-on app resets the breaker and fires ONE warm request;
 // at endMeeting it fires ONE unload; with the flag off it does nothing at all: no fetch, no breaker line, no warm line.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
     qwenMeetingStart, qwenMeetingEnd, qwenBreakerFailure, qwenBreakerEntry, qwenBreakerSnapshot, qwenBreakerReset, QWEN_WARMUP_TIMEOUT_MS,
 } from './qwenFallback';
-import { QWEN_SHADOW_DEFAULT_MODEL } from './qwenShadow';
+import { QWEN_SHADOW_DEFAULT_MODEL, OPTIONS } from './qwenShadow';
+import { ollamaChatStream } from './qwenLocal';
 import { captureConsole } from './hedgeTestKit';
 
 let cons: ReturnType<typeof captureConsole>;
@@ -46,7 +49,10 @@ describe('T20: meeting scope', () => {
         const gens = calls.filter((c) => c.url.endsWith('/api/generate'));
         expect(gens.length).toBe(1);
         expect(gens[0].method).toBe('POST');
-        expect(gens[0].body).toEqual({ model: MODEL, keep_alive: -1 });   // no prompt: it loads the model and says nothing
+        // no prompt: it loads the model and says nothing. The runner options are the legs' own (same object): Ollama RELOADS the model when a
+        // request's runner options (num_ctx, num_batch) differ from the loaded runner's, and an aborted leg then cancels that reload, forever
+        // (the 2026-11-25 drill smoke: every leg hit its deadline).
+        expect(gens[0].body).toEqual({ model: MODEL, keep_alive: -1, options: OPTIONS });
         expect(calls.filter((c) => c.url.endsWith('/api/ps')).length).toBe(1);
         expect(lines()[0]).toMatch(/^\[LLMHelper\] qwen breaker: window \S+ -> \S+ \(meeting end\) answers=0 qwen-local=0 gemini=0$/);   // the breaker was OPEN: reported before the reset
         expect(lines().slice(1)).toEqual([
@@ -54,6 +60,16 @@ describe('T20: meeting scope', () => {
             `[LLMHelper] qwen warm: ok 0ms vram=${Math.round(14131511950 / 1048576)}`,
         ]);
     });   // mutation: warm-up missing / the reset missing
+    it('the warm-up\'s runner options deep-equal the options a leg actually sends (so the runner is not reloaded on the first leg)', async () => {
+        await qwenMeetingStart(ON, fetchStub);
+        const warmOptions = calls.find((c) => c.url.endsWith('/api/generate'))!.body.options;
+        const legCalls: any[] = [];
+        const legFetch = (async (u: string, i?: RequestInit) => { legCalls.push(JSON.parse(String(i!.body))); return new Response('{"done":true}\n', { status: 200 }); }) as unknown as typeof fetch;
+        for await (const _ of ollamaChatStream({ model: MODEL, systemInstruction: 's', userMessage: 'u', fetchImpl: legFetch })) { /* nothing yielded */ }
+        expect(legCalls[0].options).toEqual(warmOptions);
+        expect(warmOptions).toEqual(OPTIONS);   // and they are the shadow's exported object (the source passes it, not a copy that can drift)
+        expect(fs.readFileSync(path.join(__dirname, 'qwenFallback.ts'), 'utf8')).toMatch(/keep_alive: -1, options: OPTIONS \}/);
+    });   // mutation: the warm-up drops the options
     it('end, flag on: exactly one unload (keep_alive 0) and one line', async () => {
         await qwenMeetingEnd(ON, fetchStub);
         expect(calls.length).toBe(1);
