@@ -82,6 +82,25 @@ export function keepClaimed(pairs, log = console.error) {
     return pairs.filter((p) => p.id !== '?');
 }
 
+/** The app's own placeholder for an answer nobody wrote (IntelligenceEngine placeholderFailure). */
+const PLACEHOLDER_ANSWER = 'Could you repeat that? I want to make sure I address your question properly.';
+/** WhatToAnswerLLM NO_ANSWER_SENTINEL: a redirect that failed ends the answer with this. */
+const NO_ANSWER_PREFIX = '[No answer \u2014 ';
+const isPlaceholderAnswer = (text) => typeof text === 'string' && (text.startsWith(NO_ANSWER_PREFIX) || text.trim() === PLACEHOLDER_ANSWER);
+
+/**
+ * Who wrote an answer (SPEC-qwen-fallback 4.3): the model of the LAST
+ * `[Main] answer source: <m> (hedge|fallback)` line strictly inside (loIdx, hiIdx) of the log.
+ * The head label (no suffix) names only the primary model and is never read. A placeholder or
+ * no-answer text, or a window with no such line, gives null.
+ */
+export function answeredByIn(sources, loIdx, hiIdx, text) {
+    if (isPlaceholderAnswer(text)) return null;
+    let by = null;
+    for (const s of sources) if (s.idx > loIdx && s.idx < hiIdx) by = s.model;
+    return by;
+}
+
 /**
  * Pair every answer dispatch in the debug log with the full answer text that
  * follows it (before the next dispatch, within 60 s) and claim it to the
@@ -121,6 +140,7 @@ export function pairAnswers(debugLog, timeline) {
     // already answered from its head) then takes the first full line after it
     // that no answer claimed, and its text is appended to the head's answer —
     // the candidate says both, so the judge sees both.
+    const sources = [...debugLog.matchAll(/^(\S+) \[LOG\] \[Main\] answer source: (\S+) \((?:hedge|fallback)\)$/gm)].map((m) => ({ idx: m.index, model: m[2] }));
     const taken = new Set();
     const windowPending = [];
     const claim = (pair, item, attribution) => {
@@ -164,6 +184,7 @@ export function pairAnswers(debugLog, timeline) {
             question: null, heard: d.anchor, source: d.source, verdict: d.verdict,
             dispatchedAt: new Date(d.at).toISOString(), answer: full?.text ?? null,
             extended: false, heardExtended: null, superseded: false, heardSuperseded: null,
+            answeredBy: full ? answeredByIn(sources, d.effIdx, full.idx, full.text) : null, answeredByExtended: null,
         };
         if (best && bestOv >= 0.25) { item = best; attribution = 'words'; }
         else if (contentWords(d.anchor).length === 0) { item = byTime; attribution = byTime ? 'time' : null; }
@@ -187,6 +208,7 @@ export function pairAnswers(debugLog, timeline) {
         head.answer = head.answer ? `${head.answer}\n\n${full.text}` : full.text;
         head.extended = true;
         head.heardExtended = e.anchor;
+        head.answeredByExtended = answeredByIn(sources, e.idx, full.idx, full.text);
     }
     // A supersede is a continuation that REPLACES the answer already given (main.ts
     // dispatch: supersede), not a fuller sentence appended beside it (that's extend,
@@ -200,6 +222,7 @@ export function pairAnswers(debugLog, timeline) {
         head.answer = full.text;
         head.superseded = true;
         head.heardSuperseded = e.anchor;
+        head.answeredBy = answeredByIn(sources, e.idx, full.idx, full.text);
     }
     return pairs;
 }
@@ -242,7 +265,8 @@ export function keyPairs(pairs) {
 // id and level ride along so a merged file can be split by roster level: the long
 // design questions and the follow-ups are reported beside the base roster, never
 // inside it (interview60.metrics.mjs summarizeJudge).
-const baseOf = (pair) => ({ id: pair.id, kind: pair.kind, level: pair.level ?? null, question: pair.question, heard: pair.heard, source: pair.source, dispatchedAt: pair.dispatchedAt, answer: pair.answer });
+// answeredBy/answeredByExtended ride into the MERGED file only (never into --export, which the graders read).
+const baseOf = (pair) => ({ id: pair.id, kind: pair.kind, level: pair.level ?? null, question: pair.question, heard: pair.heard, source: pair.source, dispatchedAt: pair.dispatchedAt, answer: pair.answer, ...('answeredBy' in pair ? { answeredBy: pair.answeredBy, answeredByExtended: pair.answeredByExtended ?? null } : {}) });
 const undelivered = (pair) => ({ ...baseOf(pair), correctness: 0, on_topic: 0, delivery: 0, verdict: 'wrong', reason: 'no answer was delivered' });
 
 /**
@@ -272,6 +296,21 @@ export function mergeVerdicts(pairs, verdicts, graderModel, graderPrompt = null)
     // (after8's identical answers: 50 under one, 46 under another), so a file without a
     // matching stamp must not be read as a trend against one that has it.
     return { model: graderModel, graderModel, effort: null, graderPrompt, items, usage: { input: 0, output: 0 } };
+}
+
+/**
+ * The blind export (SPEC-qwen-fallback 4.3, R1): the items the graders read carry NO answeredBy /
+ * answeredByExtended; the writer rides in a sidecar keyed like the judge file (W01, W01#2), covering
+ * every pair (an undelivered one is null) so the tally can join by key.
+ */
+export function exportParts(pairs) {
+    const keyed = keyPairs(pairs);
+    const toGrade = keyed.filter(({ pair }) => pair.answer).map(({ key, pair }) => {
+        const { answeredBy, answeredByExtended, ...blind } = pair; // eslint-disable-line no-unused-vars
+        return { key, ...blind };
+    });
+    const sidecar = Object.fromEntries(keyed.map(({ key, pair }) => [key, { answeredBy: pair.answeredBy ?? null, answeredByExtended: pair.answeredByExtended ?? null }]));
+    return { toGrade, sidecar };
 }
 
 /** The frozen grader prompt's path, and the first 12 hex of its SHA-256 (null if missing). */
@@ -379,10 +418,13 @@ async function main() {
     const out = path.join(dir, `interview60.judge${tag}.json`);
     if (exportOnly) {
         const pairsOut = path.join(dir, `interview60.judge.pairs${tag}.json`);
-        const toGrade = keyPairs(pairs).filter(({ pair }) => pair.answer).map(({ key, pair }) => ({ key, ...pair }));
+        const { toGrade, sidecar } = exportParts(pairs);
+        const sidecarOut = path.join(dir, `interview60.judge.answeredBy${tag}.json`);
         fs.writeFileSync(pairsOut, JSON.stringify({ model: JUDGE_MODEL, rubric: RUBRIC, items: toGrade }, null, 1));
+        fs.writeFileSync(sidecarOut, JSON.stringify(sidecar, null, 1));
         console.log(`EXPORT  ${path.basename(dir)}  ${tag ? 'arm ' + tag.slice(1) + '   ' : ''}${toGrade.length} delivered answers to grade; ${pairs.length - toGrade.length} undelivered will be scored wrong at merge`);
         console.log(`written ${pairsOut}`);
+        console.log(`written ${sidecarOut} (answeredBy per key; graders never read it)`);
         console.log(`next: hand ${GRADER_PROMPT_PATH} to the grading agent verbatim, with <PAIRS_FILE>=${pairsOut} and <VERDICTS_FILE>=${path.join(dir, `interview60.judge.verdicts${tag}.json`)}, then rerun with --verdicts <that file> --model <the exact model id the grading agent ran on, from its transcript>. Instrument version ${graderPromptVersion()} — do not reword the prompt per run.`);
         return;
     }
