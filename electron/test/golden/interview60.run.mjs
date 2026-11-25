@@ -32,6 +32,7 @@ import { logSize as libLogSize, logSince as libLogSince, waitForLogLines, snapsh
 import { computeRun, computeRunFromFiles, evaluateGate } from './interview60.metrics.mjs';
 import { parseProbeOffset, waitProbeSettled } from './probeWait.mjs';
 import { buildCaptureFiles, routerPreflight } from './routerCapture.mjs';
+import { probeModels, modelRows } from './interview60.gate.mjs';
 
 // The router session, its gates and its capture files (live-router plan Task 13). Matches the app: on unless NATIVELY_LIVE_ROUTER=0.
 const ROUTER_ON = process.env.NATIVELY_LIVE_ROUTER !== '0';
@@ -349,7 +350,7 @@ async function waitForPortFree(port, timeoutMs) {
 }
 
 /**
- * Five consecutive flash-lite 200s, 15s apart, then the Live preflight. Any
+ * Five consecutive gemini-3.5-flash-lite 200s, 15s apart (gemini-3.1-flash-lite only warns), then the Live preflight. Any
  * non-200 fails this attempt immediately (the caller's retry loop starts the
  * count over on the next attempt).
  *
@@ -358,15 +359,13 @@ async function waitForPortFree(port, timeoutMs) {
  * two 200s on a leaky-bucket burst right after being idle, so a single 200 is
  * not proof of headroom. The free tier is 500 requests/model/day — five 200s
  * 15s apart is not a burst.
+ *
+ * 2026-11-24: both flights were VOID on a 3.1-lite 503 while 3.5-lite answered 3/3,
+ * so 3.5-lite is the required model and 3.1-lite is a WARN (logic in interview60.gate.mjs).
  */
 async function probe() {
-    for (let k = 1; k <= 5; k++) {
-        const s = await modelAlive('gemini-3.1-flash-lite');
-        console.log(`PROBE  gemini-3.1-flash-lite HTTP ${s} (${k}/5)`);
-        if (s === 429) return { ready: false, reason: 'flash-lite quota (429)' };
-        if (s !== 200) return { ready: false, reason: `flash-lite HTTP ${s}` };
-        if (k < 5) await sleep(15000);
-    }
+    const g = await probeModels({ alive: modelAlive, sleep });
+    if (!g.ready) return g;
     const out = runPreflight();
     console.log(out);
     lastProbeOffset = parseProbeOffset(out);
@@ -386,9 +385,10 @@ async function preflight() {
     ok('all clips present', clips === INTERVIEW.length, `${clips}/${INTERVIEW.length}`);
 
     const s1 = await modelAlive('gemini-3.1-flash-lite');
-    ok('gemini-3.1-flash-lite answering', s1 === 200, `HTTP ${s1}`);
     const s2 = await modelAlive('gemini-3.5-flash-lite');
-    ok('gemini-3.5-flash-lite fallback', s2 === 200, `HTTP ${s2}`);
+    const rows = modelRows(s1, s2);
+    ok(rows.required.label, rows.required.good, rows.required.detail);
+    if (rows.warn) console.log(`  WARN  ${rows.warn}`);
 
     ok('Electron app running', electronRunning());
 
