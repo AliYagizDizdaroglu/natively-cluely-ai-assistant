@@ -26,7 +26,7 @@ import { answerStallMs, DEFAULT_ANSWER_STALL_MS } from "./services/turnFeed"
 import { haikuShadowEnabled, runHaikuShadow, noteHaikuShadowSkipped, shadowKey } from "./llm/haikuShadow"
 import { qwenShadowEnabled, runQwenShadow, noteQwenShadowSkipped } from "./llm/qwenShadow"
 import {
-  qwenFallbackEnabled, qwenFallbackModel, qwenStallMs, qwenTried, stallFire,
+  qwenFallbackEnabled, qwenFallbackModel, qwenRunnerOptionsFor, qwenStallMs, qwenTried, stallFire,
   qwenBreakerEntry, qwenBreakerSnapshot, qwenBreakerFailure, qwenBreakerNote31Result, qwenBreakerNoteWin,
 } from "./llm/qwenFallback"
 import { geminiFailDrillEnter, drilledLeg } from "./services/faultDrill"
@@ -439,7 +439,8 @@ export class LLMHelper {
     fetch(`${this.ollamaUrl}/api/generate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: modelName, keep_alive: 300 }),
+      // The fallback model's runner options must match the Qwen legs' or Ollama reloads it (qwenRunnerOptionsFor); others: {} = unchanged.
+      body: JSON.stringify({ model: modelName, keep_alive: 300, ...(Object.keys(qwenRunnerOptionsFor(modelName)).length ? { options: qwenRunnerOptionsFor(modelName) } : {}) }),
     }).catch(() => {});
 
     // Poll /api/ps until the model appears — this matches what `ollama ps` shows
@@ -504,6 +505,7 @@ export class LLMHelper {
           options: {
             temperature: 0.7,
             top_p: 0.9,
+            ...qwenRunnerOptionsFor(this.ollamaModel),
           }
         }),
       })
@@ -593,6 +595,12 @@ export class LLMHelper {
     })();
   }
 
+  /** Auto-select: the first listed model, except that with the Qwen fallback on its model wins when listed (a "Hello" to any other model evicts the pinned Qwen from VRAM). */
+  private preferredOllamaModel(available: string[]): string {
+    const qwen = qwenFallbackModel();
+    return qwenFallbackEnabled() && available.includes(qwen) ? qwen : available[0];
+  }
+
   private async initializeOllamaModel(): Promise<void> {
     try {
       const availableModels = await this.getOllamaModels()
@@ -603,7 +611,7 @@ export class LLMHelper {
 
       // Check if current model exists, if not use the first available
       if (!availableModels.includes(this.ollamaModel)) {
-        this.ollamaModel = availableModels[0]
+        this.ollamaModel = this.preferredOllamaModel(availableModels)
         // console.log(`[LLMHelper] Auto-selected first available model: ${this.ollamaModel}`)
       }
 
@@ -616,7 +624,7 @@ export class LLMHelper {
       try {
         const models = await this.getOllamaModels()
         if (models.length > 0) {
-          this.ollamaModel = models[0]
+          this.ollamaModel = this.preferredOllamaModel(models)
           // console.log(`[LLMHelper] Fallback to: ${this.ollamaModel}`)
         }
       } catch (fallbackError: any) {
