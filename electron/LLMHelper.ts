@@ -3702,6 +3702,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     // The Qwen leg (SPEC-qwen-fallback section 1): at most one per answer (qwenTried), joins the race as a third leg (stall, both-failed) or
     // is the back while the breaker is OPEN; never awaited by the Gemini legs. A gate that declines it logs why, once.
     let qwenLeg = null as Leg | null;   // assigned inside closures: the cast keeps TS from narrowing it to null
+    let realBack = null as Leg | null;   // the real 3.1 back, started late when the breaker's Qwen back dies first (see `watch`)
     const startQwen = (want: 'stall' | 'both-failed' | 'breaker-back'): Leg | null => {
       const gate = qwenGate();
       if (gate) { qwenNote(`skipped reason=${gate} want=${want}`); return null; }
@@ -3794,7 +3795,21 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       winnerOrAbort = await Promise.race([
         new Promise<{ leg: Leg; value: string } | null>((resolve) => {
           let alive = 0;
-          const watch = (leg: Leg) => { alive++; leg.first.then((r) => { if (r.kind === 'token') resolve({ leg, value: r.value }); else if (--alive === 0) allDead(); }); };
+          const watch = (leg: Leg) => {
+            alive++;
+            leg.first.then((r) => {
+              if (r.kind === 'token') { resolve({ leg, value: r.value }); return; }
+              // The breaker's Qwen back died (error, deadline, empty) before its first token while the 3.5 front is still pending: the real
+              // 3.1-lite back that f6ebf1c4 would have raced starts NOW, threaded through the abort / no-winner / loser code like a normal back
+              // (final review 1). Not after the answer was stopped (its own abort rejects the leg too).
+              if (leg === qwenLeg && backIsQwen && front.settled === null && !realBack && !answerSignal?.aborted) {
+                console.log(`[LLMHelper] verbal hedge: back started at ${since()}ms reason=qwen-back-dead`);
+                realBack = start(BACK);
+                watch(realBack);
+              }
+              if (--alive === 0) allDead();
+            });
+          };
           // E: every started Gemini leg settled without a token. In the redirect round that is the end of the line; in round 1 only when
           // both ended EMPTY (nothing is thrown, so no redirect would follow). A round-1 error keeps today's throw: the redirect gets its turn.
           const allDead = () => {
@@ -3824,19 +3839,20 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       if (stallTimer) clearTimeout(stallTimer);
     }
     ab.dispose();
-    if (winnerOrAbort === 'abort') { endOnAbort(front, back, qwenLeg); return; }
+    if (winnerOrAbort === 'abort') { endOnAbort(front, back, qwenLeg, realBack); return; }
     const winner = winnerOrAbort;
     if (!winner) {
-      const f = front.settled!, b = back.settled!;
+      const gBack = realBack ?? back;   // the back that is a Gemini leg, when there is one
+      const f = front.settled!, b = gBack.settled!;
       console.warn(`[LLMHelper] verbal hedge: no answer - front ${f.kind}, back ${b.kind}`);
       if (f.kind === 'error') throw f.err;
       // The breaker's Qwen back stands in for a 3.1 back that would likely have 503ed, which today throws into the redirect. So an empty front
       // plus a Qwen back that gave nothing must reach the redirect too (review 1): a neutral error, never Qwen's own text (spec 1c).
-      if (back === qwenLeg && f.kind === 'empty') throw new Error(`verbal hedge: ${FRONT} ended empty and the breaker back gave no answer`);
-      if (b.kind === 'error' && back !== qwenLeg) throw b.err;
+      if (gBack === qwenLeg && f.kind === 'empty') throw new Error(`verbal hedge: ${FRONT} ended empty and the breaker back gave no answer`);
+      if (b.kind === 'error' && gBack !== qwenLeg) throw b.err;
       return;   // both empty: nothing to say, as in the stall race (NATIVELY_VERBAL_HEDGE=0)
     }
-    const loser = winner.leg === front ? back : front;
+    const loser = winner.leg === front ? (realBack ?? back) : front;
     // A leg the loser never got to finish — still pending, OR it also produced a token in the
     // same tick the winner did (h40c review M1: two sockets can both deliver before either
     // .then() runs) — is aborted and labelled 'aborted', not 'empty': only a leg that is
@@ -3845,7 +3861,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     if (loser.settled?.kind !== 'error' && loser.settled?.kind !== 'empty') abortLeg(loser, 'lost');   // its pending next() rejects into `first` (already caught): no unhandled rejection
     // The third leg, when it is neither the winner nor `loser` (a Gemini winner with a Qwen leg still running; a Qwen winner and the back):
     // every unsettled non-winner is aborted. A Qwen loser says so on its `qwen leg:` line.
-    for (const l of [front, back, qwenLeg]) {
+    for (const l of [front, back, qwenLeg, realBack]) {
       if (l && l !== winner.leg && l !== loser && l.settled?.kind !== 'error' && l.settled?.kind !== 'empty') abortLeg(l, 'lost');
     }
     // fix-1119 B: a loser that failed after the trigger was recorded only as `other=failed` (8 of 10 on 2026-11-17 had no reason).

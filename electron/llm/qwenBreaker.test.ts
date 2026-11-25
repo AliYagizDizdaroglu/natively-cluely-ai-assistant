@@ -16,7 +16,7 @@ import {
     qwenBreakerReset, qwenBreakerEntry, qwenBreakerFailure, qwenBreaker31Token, qwenBreakerSnapshot, qwenTried, qwenBreakerNoteWin, qwenBreakerWindowAtEnd,
 } from './qwenFallback';
 import {
-    plan, resetSdk, sdkModels, captureConsole, ollamaFetch, ollamaPlan, resetOllama, chatCalls, type SdkStep, type OllamaStep,
+    plan, resetSdk, sdkModels, generateContentStream, captureConsole, ollamaFetch, ollamaPlan, resetOllama, chatCalls, type SdkStep, type OllamaStep,
 } from './hedgeTestKit';
 
 const MIN = 60_000;
@@ -196,6 +196,8 @@ describe('T15 unit: transitions happen at hedge entry, on the fake clock', () =>
 
 // ---------- hedge level ----------
 const MSG = 'How would you shard this?';
+/** Per SDK call of the last round: was its request aborted. */
+const generateContentStreamSignals = () => generateContentStream.mock.calls.map((c) => c[0].config?.abortSignal?.aborted);
 type Round = { sdk: SdkStep[]; ollama?: OllamaStep[]; images?: string[]; signal?: boolean; advance?: number; primaryFirst?: boolean };
 /** One hedge round with the answer's cap; resolves when the stream ended. */
 async function round(o: Round) {
@@ -348,6 +350,62 @@ describe('review round 1', () => {
         await round({ sdk: ['stall', { delay: 9500, chunks: ['3.1 answered late.'] }], ollama: [{ delay: 20000, pieces: ['x'] }], advance: 14000 });
         expect(qwenBreakerSnapshot().count).toBe(0);
     });
+});
+
+describe('final review 1: the Qwen back dies before its first token while the front is pending', () => {
+    const openIt = async () => { await open(); await round({ sdk: [ok3(1000)] }); cons.lines.length = 0; };
+    const answerOnce = async (sdk: SdkStep[], ollama: OllamaStep[], advance: number) => {
+        plan.length = 0; resetSdk(); resetOllama();
+        plan.push(...sdk); ollamaPlan.push(...ollama);
+        const ctl = new AbortController();
+        const cap = setTimeout(() => ctl.abort(new AnswerTimeoutError(30000)), 30000);
+        const gen = new WhatToAnswerLLM(new LLMHelper('fake-gemini-key')).generateStream(MSG, undefined, { intent: 'general', confidence: 0.9, answerShape: '' } as any, undefined, false, undefined, undefined, undefined, undefined, ctl.signal);
+        const chunks: string[] = []; const st = { done: false };
+        const done = (async () => { try { for await (const c of gen) chunks.push(c); } catch { /* read the chunks */ } st.done = true; clearTimeout(cap); })();
+        await vi.advanceTimersByTimeAsync(advance);
+        return { chunks, st, done };
+    };
+
+    it('FR1: OPEN, 3.5 stalls, the Qwen back is refused: the real 3.1 back starts at once and answers, long before the cap', async () => {
+        await openIt();
+        const a = await answerOnce(['stall', ['Rescued by 3.1.']], ['refused'], 5000);
+        expect(a.st.done).toBe(true);   // before the 30 s cap
+        await a.done;
+        expect(a.chunks.join('').replace(/__model_source:[^_]*__/g, '').trim()).toBe('Rescued by 3.1.');
+        expect(sdkModels()).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
+        expect(has(/verbal hedge: back started at 2500ms reason=qwen-back-dead$/)).toBe(true);
+        expect(has(/verbal hedge: won by gemini-3\.1-flash-lite at 2500ms; other=aborted$/)).toBe(true);
+    });   // mutation: the real back is not started when the Qwen back dies
+
+    it('FR1b: the Qwen back misses its first-token deadline: the real 3.1 starts then (at 2500 + 8333 ms)', async () => {
+        await openIt();
+        const a = await answerOnce(['stall', ['Rescued late.']], [{ delay: 20000, pieces: ['too late'] }], 12000);
+        await a.done;
+        expect(has(/qwen leg: aborted reason=deadline 8333ms$/)).toBe(true);
+        expect(has(/verbal hedge: back started at 10833ms reason=qwen-back-dead$/)).toBe(true);
+        expect(a.chunks.join('')).toContain('Rescued late.');
+    });
+
+    it('FR1c: the front then wins while the real back is pending: other= names the real back (aborted) and its request is aborted', async () => {
+        await openIt();
+        const h = await round({ sdk: [ok3(6000), { delay: 20000, chunks: ['3.1 too slow'] }], ollama: ['refused'], advance: 8000 });
+        void h;
+        expect(has(/verbal hedge: won by gemini-3\.5-flash-lite at 6000ms; other=aborted$/)).toBe(true);
+        expect(generateContentStreamSignals()[1]).toBe(true);
+    });   // mutation: loser/abort loop without the real back (other=failed, request left running)
+
+    it('FR1d: the cap aborts the real back too', async () => {
+        await openIt();
+        const h = await round({ sdk: ['stall', 'stall'], ollama: ['refused'], advance: 31000 });
+        expect(h.error).toBeInstanceOf(AnswerTimeoutError);
+        expect(generateContentStreamSignals()).toEqual([true, true]);
+    });   // mutation: endOnAbort without the real back
+
+    it('FR1e: no winner: the front ends empty at 5 s and the REAL back (started when Qwen died) had errored: its Gemini error is thrown (not the neutral Qwen one)', async () => {
+        await openIt();
+        const h = await round({ sdk: [{ delay: 5000, chunks: [] }, { failWith: 'got status: 503 real back' }], ollama: ['refused'], advance: 8000 });
+        expect(h.error?.message).toBe('got status: 503 real back');
+    });   // mutation: the no-winner branch reads the Qwen back instead of the real one
 });
 
 describe('T17: the gates hold while OPEN', () => {
