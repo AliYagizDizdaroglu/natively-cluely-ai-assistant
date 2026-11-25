@@ -46,6 +46,16 @@ export function dropDuplicatedAssistantLines(transcripts: any[], interactions: a
     return { kept, dropped: transcripts.length - kept.length };
 }
 
+// ` by <model>` when the raw metadata_json is an object naming the model that wrote the answer; an array (items), null, a non-JSON value
+// or an object without it: nothing (these rows are read raw, so the JSON is parsed here).
+function answeredByNote(metadataJson: unknown): string {
+    if (typeof metadataJson !== 'string') return '';
+    try {
+        const p = JSON.parse(metadataJson);
+        return p && typeof p === 'object' && !Array.isArray(p) && typeof p.answeredBy === 'string' && p.answeredBy ? ` by ${p.answeredBy}` : '';
+    } catch { return ''; }
+}
+
 export function buildTimeline(meeting: any, transcripts: any[], interactions: any[]): string[] {
     const items = [
         ...transcripts.map((t: any, i: number) => ({ t: t.timestamp_ms, order: 0, seq: i, kind: 't', row: t })),
@@ -61,7 +71,7 @@ export function buildTimeline(meeting: any, transcripts: any[], interactions: an
         const a = it.row;
         const q = a.user_query ? ` (question: ${a.user_query})` : '';
         const body = a.ai_response ?? a.metadata_json ?? '';
-        return `[${off}] ANSWER [${a.type}]${q}\n${body}`;
+        return `[${off}] ANSWER [${a.type}]${answeredByNote(a.metadata_json)}${q}\n${body}`;
     });
 }
 
