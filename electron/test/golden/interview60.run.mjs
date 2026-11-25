@@ -237,6 +237,18 @@ function appStop() {
         }
         fs.unlinkSync(CUES_PID);
     }
+    // The tree kill gives the app no chance to release the local Qwen model it held for the meeting (13.5 GB of VRAM). Empty request +
+    // keep_alive 0 expires the runner without loading anything. Synchronous (this is also an 'exit' listener); Ollama down must not throw.
+    if (process.env.NATIVELY_QWEN_FALLBACK === '1') {
+        const model = process.env.NATIVELY_QWEN_FALLBACK_MODEL?.trim() || 'qwen3.8-27b:ud-q3_k_xl';   // = QWEN_SHADOW_DEFAULT_MODEL
+        let ok = false;
+        try {
+            execFileSync('curl.exe', ['-sS', '-f', '--max-time', '5', '-X', 'POST', '-H', 'Content-Type: application/json',
+                '--data-binary', JSON.stringify({ model, keep_alive: 0 }), 'http://127.0.0.1:11434/api/generate'], { timeout: 5000, stdio: 'pipe' });
+            ok = true;
+        } catch { /* Ollama down, or the request failed: logged below */ }
+        console.log(`APP STOP  qwen release model=${model} ${ok ? 'ok' : 'failed'}`);
+    }
 }
 
 /**
