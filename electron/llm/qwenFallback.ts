@@ -236,3 +236,22 @@ export function qwenMeetingEnd(env: NodeJS.ProcessEnv = process.env, fetchImpl?:
     qwenBreakerWindowAtEnd();
     return releaseQwen(env, fetchImpl);
 }
+
+/** Cap on the quit-time release: Ollama down or slow must not hold the app open longer than this. */
+export const QWEN_QUIT_RELEASE_CAP_MS = 3000;
+let quitReleaseStarted = false;
+/**
+ * before-quit: the process exits before a fire-and-forget release lands, so hold the first quit while it does (capped), then quit
+ * again. Returns true if it held the quit; false (nothing done) with the flag off or on the second before-quit, so it cannot loop.
+ */
+export function qwenQuitRelease(event: { preventDefault(): void }, quit: () => void, env: NodeJS.ProcessEnv = process.env, fetchImpl?: typeof fetch): boolean {
+    if (quitReleaseStarted) return false;
+    const release = qwenMeetingEnd(env, fetchImpl);
+    if (!release) return false;
+    quitReleaseStarted = true;
+    event.preventDefault();
+    let timer: ReturnType<typeof setTimeout>;
+    void Promise.race([release, new Promise<void>((resolve) => { timer = setTimeout(resolve, QWEN_QUIT_RELEASE_CAP_MS); })])
+        .finally(() => { clearTimeout(timer); quit(); });
+    return true;
+}

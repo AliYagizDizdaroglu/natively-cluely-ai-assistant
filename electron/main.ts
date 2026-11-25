@@ -280,7 +280,7 @@ import {
   sealedLine, staleDrop, answerStart, commitAnswer, commitSupersede, type CommitDeps,
 } from './services/turnFeed'
 import { describeVerbalHedgeAtStartup } from './llm/verbalHedge'
-import { describeQwenFallbackAtStartup, qwenMeetingStart, qwenMeetingEnd, qwenFallbackEnabled, qwenBreakerN } from './llm/qwenFallback'
+import { describeQwenFallbackAtStartup, qwenMeetingStart, qwenMeetingEnd, qwenQuitRelease, qwenFallbackEnabled, qwenBreakerN } from './llm/qwenFallback'
 import { describeFollowUpParentAtStartup } from './llm/followUpParent'
 import { describeEarlierQuestionAtStartup } from './llm/earlierQuestion'
 import { InterviewArchive } from './archive/InterviewArchive'
@@ -4096,6 +4096,9 @@ async function initializeApp() {
 
   // Scrub API keys from memory on quit to minimize exposure window
   app.on("before-quit", (event) => {
+    // First: a quit with a meeting open never reaches endMeeting, and the process exits before a fire-and-forget Qwen release lands.
+    // Holds the quit up to 3 s for the release, then quits again; this handler then runs once more and carries on (flag-gated inside).
+    if (qwenQuitRelease(event, () => app.quit())) return;
     console.log("App is quitting, cleaning up resources...");
     appState.setQuitting(true);
 
@@ -4111,9 +4114,6 @@ async function initializeApp() {
     if (appState?.cropperWindowHelper) {
       appState.cropperWindowHelper.dispose();
     }
-
-    // A quit with a meeting open never reaches endMeeting: release the local Qwen model held for the meeting (flag-gated inside; best effort).
-    void qwenMeetingEnd();
 
     // Kill Ollama if we started it
     OllamaManager.getInstance().stop();
