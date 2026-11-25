@@ -280,7 +280,7 @@ import {
   sealedLine, staleDrop, answerStart, commitAnswer, commitSupersede, type CommitDeps,
 } from './services/turnFeed'
 import { describeVerbalHedgeAtStartup } from './llm/verbalHedge'
-import { describeQwenFallbackAtStartup } from './llm/qwenFallback'
+import { describeQwenFallbackAtStartup, qwenMeetingStart, qwenMeetingEnd } from './llm/qwenFallback'
 import { describeFollowUpParentAtStartup } from './llm/followUpParent'
 import { describeEarlierQuestionAtStartup } from './llm/earlierQuestion'
 import { InterviewArchive } from './archive/InterviewArchive'
@@ -2121,6 +2121,10 @@ export class AppState {
     // scale-to-zero cold start, then re-pings periodically. Stopped in endMeeting().
     this.processingHelper.getLLMHelper().startWarmthHeartbeat();
 
+    // NATIVELY_QWEN_FALLBACK=1 only (a no-op with the flag off): reset the breaker and load + hold the local model. Fire-and-forget:
+    // Gemini never waits on it, and it never throws.
+    void qwenMeetingStart();
+
     if (metadata) {
       this.intelligenceManager.setMeetingMetadata(metadata);
     }
@@ -2612,6 +2616,8 @@ export class AppState {
 
     // Stop keeping the models warm — no meeting, no need to hold the GPUs hot.
     this.processingHelper.getLLMHelper().stopWarmthHeartbeat();
+    // NATIVELY_QWEN_FALLBACK=1 only (a no-op with the flag off): release the local model held for the meeting. Fire-and-forget.
+    void qwenMeetingEnd();
 
     // Reset Mouse Passthrough so the next meeting overlay starts fresh and focusable
     if (this.overlayMousePassthrough) {

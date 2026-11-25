@@ -1,0 +1,88 @@
+// SPEC-qwen-fallback T20 (and T1's meeting-scope part): at startMeeting the flag-on app resets the breaker and fires ONE warm request;
+// at endMeeting it fires ONE unload; with the flag off it does nothing at all: no fetch, no breaker line, no warm line.
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import {
+    qwenMeetingStart, qwenMeetingEnd, qwenBreakerFailure, qwenBreakerEntry, qwenBreakerSnapshot, qwenBreakerReset, QWEN_WARMUP_TIMEOUT_MS,
+} from './qwenFallback';
+import { QWEN_SHADOW_DEFAULT_MODEL } from './qwenShadow';
+import { captureConsole } from './hedgeTestKit';
+
+let cons: ReturnType<typeof captureConsole>;
+type Call = { url: string; method: string; body: any; signal?: AbortSignal };
+const calls: Call[] = [];
+const MODEL = QWEN_SHADOW_DEFAULT_MODEL;
+let mode: 'ok' | 'down' | 'hang' = 'ok';
+const fetchStub = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+    const u = String(url);
+    calls.push({ url: u, method: init?.method ?? 'GET', body: init?.body ? JSON.parse(String(init.body)) : undefined, signal: init?.signal as AbortSignal | undefined });
+    if (mode === 'down') throw new Error('fetch failed: ECONNREFUSED');
+    if (mode === 'hang') return new Promise<Response>((_, reject) => init?.signal?.addEventListener('abort', () => reject(new Error('The operation was aborted')), { once: true }));
+    if (u.endsWith('/api/ps')) return new Response(JSON.stringify({ models: [{ name: MODEL, size: 14131511950, size_vram: 14131511950 }] }), { status: 200 });
+    return new Response('{"done":true}', { status: 200 });
+}) as unknown as typeof fetch;
+
+beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-25T00:00:00Z'));
+    calls.length = 0; mode = 'ok'; (fetchStub as unknown as ReturnType<typeof vi.fn>).mockClear();
+    cons = captureConsole();
+});
+afterEach(() => { cons.restore(); vi.useRealTimers(); });
+
+const ON = { NATIVELY_QWEN_FALLBACK: '1' };
+const OFF = {};
+const lines = () => cons.lines;
+const openIt = () => { for (let i = 0; i < 3; i++) qwenBreakerFailure('overload'); qwenBreakerEntry(); };
+
+describe('T20: meeting scope', () => {
+    it('start, flag on: the breaker is reset and exactly one warm request holds the model; then /api/ps; one ok line with the VRAM', async () => {
+        qwenBreakerReset(); openIt();
+        expect(qwenBreakerSnapshot().state).toBe('OPEN');
+        cons.lines.length = 0;
+        await qwenMeetingStart(ON, fetchStub);
+        expect(qwenBreakerSnapshot()).toMatchObject({ state: 'CLOSED', count: 0 });
+        const gens = calls.filter((c) => c.url.endsWith('/api/generate'));
+        expect(gens.length).toBe(1);
+        expect(gens[0].method).toBe('POST');
+        expect(gens[0].body).toEqual({ model: MODEL, keep_alive: -1 });   // no prompt: it loads the model and says nothing
+        expect(calls.filter((c) => c.url.endsWith('/api/ps')).length).toBe(1);
+        expect(lines()).toEqual([
+            '[LLMHelper] qwen breaker: reset (meeting start)',
+            `[LLMHelper] qwen warm: ok 0ms vram=${Math.round(14131511950 / 1048576)}`,
+        ]);
+    });   // mutation: warm-up missing / the reset missing
+    it('end, flag on: exactly one unload (keep_alive 0) and one line', async () => {
+        await qwenMeetingEnd(ON, fetchStub);
+        expect(calls.length).toBe(1);
+        expect(calls[0].url).toMatch(/\/api\/generate$/);
+        expect(calls[0].body).toEqual({ model: MODEL, keep_alive: 0 });
+        expect(lines()).toEqual(['[LLMHelper] qwen warm: released']);
+    });   // mutation: unload missing
+    it('flag off (unset or empty): 0 fetches at start and at end, no qwen breaker/warm line, the breaker is left alone', async () => {
+        qwenBreakerReset(); openIt();
+        cons.lines.length = 0;
+        for (const env of [OFF, { NATIVELY_QWEN_FALLBACK: '' }]) {
+            await qwenMeetingStart(env, fetchStub);
+            await qwenMeetingEnd(env, fetchStub);
+        }
+        expect(fetchStub).not.toHaveBeenCalled();
+        expect(lines()).toEqual([]);
+        expect(qwenBreakerSnapshot().state).toBe('OPEN');
+    });   // mutation: warm-up/unload/reset ungated
+    it('a failed warm-up is one line and never throws', async () => {
+        mode = 'down';
+        await expect(qwenMeetingStart(ON, fetchStub)).resolves.toBeUndefined();
+        expect(lines().some((l) => /qwen warm: failed .*ECONNREFUSED/.test(l))).toBe(true);
+    });
+    it('the warm-up has its own timeout, the constant from the spike (an uncached cold load took 228 s)', async () => {
+        expect(QWEN_WARMUP_TIMEOUT_MS).toBe(240000);
+        mode = 'hang';
+        const p = qwenMeetingStart(ON, fetchStub);
+        await vi.advanceTimersByTimeAsync(QWEN_WARMUP_TIMEOUT_MS - 1);
+        expect(calls[0].signal!.aborted).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        await p;
+        expect(calls[0].signal!.aborted).toBe(true);
+        expect(lines().some((l) => /qwen warm: failed/.test(l))).toBe(true);
+    });   // mutation: the 120 s timeout of the first spec text
+});

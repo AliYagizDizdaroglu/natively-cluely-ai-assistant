@@ -1,4 +1,4 @@
-import { QWEN_SHADOW_DEFAULT_MODEL } from './qwenShadow';
+import { QWEN_SHADOW_DEFAULT_MODEL, OLLAMA_CHAT } from './qwenShadow';
 
 /**
  * The local-Qwen fallback leg (NATIVELY_QWEN_FALLBACK): flag, constants, the once-per-answer allowance, and the startup description.
@@ -70,4 +70,128 @@ export function describeQwenFallbackAtStartup(env: NodeJS.ProcessEnv = process.e
         `[Main] qwen fallback: on model=${qwenFallbackModel(env)} stall=${qwenStallMs(env)} first-token=${QWEN_FIRST_TOKEN_MS} breaker=${qwenBreakerN(env)}/${qwenBreakerMin(env)}min`,
         `[Main] qwen shadow: disabled (${QWEN_FALLBACK_ENV}=1)`,
     ];
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// Circuit breaker (spec section 2). Module state, one meeting at a time. Transitions are made ONLY at round-1 hedge entry
+// (qwenBreakerEntry), never on a timer and never when a failure is recorded: a failure counted mid-answer is acted on at the next entry.
+// ---------------------------------------------------------------------------------------------------------------------------
+type BreakerState = 'CLOSED' | 'OPEN' | 'HALF-OPEN';
+const br = { state: 'CLOSED' as BreakerState, count: 0, openAt: 0, answers: 0, qwen: 0, gemini: 0 };
+const blog = (msg: string) => console.log(`[LLMHelper] qwen breaker: ${msg}`);
+const iso = (t: number) => new Date(t).toISOString();
+/** A counted failure: a 503-class error. 429, auth, 4xx and an aborted request are not (they say nothing about 3.1-lite being down). */
+const OVERLOAD = /503|unavailable|overloaded|high demand/i;
+
+/** Meeting start (flag on only): count 0, CLOSED. */
+export function qwenBreakerReset(): void {
+    br.state = 'CLOSED'; br.count = 0; br.openAt = 0; br.answers = 0; br.qwen = 0; br.gemini = 0;
+    blog('reset (meeting start)');
+}
+export function qwenBreakerSnapshot(): { state: BreakerState; count: number; openAt: number } {
+    return { state: br.state, count: br.count, openAt: br.openAt };
+}
+
+/** A 3.1-lite failure was seen (rule a: an overload error; rule b: no first token when S fired). While OPEN nothing is counted. */
+export function qwenBreakerFailure(kind: 'overload' | 'stall' | 'drill'): void {
+    if (br.state === 'OPEN') { blog(`3.1-lite failure (${kind}) (not counted: OPEN)`); return; }
+    br.count++;
+    blog(`3.1-lite failure ${br.count}/${qwenBreakerN()} (${kind})`);
+}
+
+/**
+ * A 3.1-lite first token: the count goes to 0 and HALF-OPEN closes. While OPEN it does NOTHING: the breaker is open because 3.1-lite
+ * was failing, and a single token (the redirect round's 3.1 front can produce one while OPEN) is no reason to close it.
+ */
+export function qwenBreaker31Token(): void {
+    if (br.state === 'OPEN') return;
+    if (br.state === 'HALF-OPEN') { br.state = 'CLOSED'; blog('CLOSED'); }
+    br.count = 0;
+}
+
+/** What a 3.1-lite leg's first result means to the breaker. aborted, 429 and the like change nothing. */
+export function qwenBreakerNote31Result(r: { kind: 'token' } | { kind: 'empty' } | { kind: 'error'; err: unknown }): void {
+    if (r.kind === 'token') qwenBreaker31Token();
+    else if (r.kind === 'error' && OVERLOAD.test((r.err as Error)?.message ?? String(r.err))) qwenBreakerFailure('overload');
+}
+
+/** An answer was won (by `model`) while OPEN: the window line's tally. */
+export function qwenBreakerNoteWin(model: string): void {
+    if (br.state !== 'OPEN') return;
+    br.answers++;
+    if (model === 'qwen-local') br.qwen++; else br.gemini++;
+}
+
+/**
+ * Round-1 hedge entry, in this order: (1) OPEN and OPEN + M passed -> HALF-OPEN, with the window line; (2) the threshold: CLOSED with N counted
+ * failures -> OPEN; HALF-OPEN with 1 -> re-OPEN; OPEN does nothing (no second OPEN, M not restarted); (3) the back: Qwen iff OPEN.
+ * Entering OPEN sets the count to 0; HALF-OPEN keeps it at 0.
+ */
+export function qwenBreakerEntry(now: number = Date.now(), env: NodeJS.ProcessEnv = process.env): { backIsQwen: boolean } {
+    const n = qwenBreakerN(env), m = qwenBreakerMin(env);
+    if (br.state === 'OPEN' && now >= br.openAt + m * 60_000) {
+        br.state = 'HALF-OPEN';
+        blog('HALF-OPEN');
+        blog(`window ${iso(br.openAt)} -> ${iso(now)} answers=${br.answers} qwen-local=${br.qwen} gemini=${br.gemini}`);
+        br.answers = br.qwen = br.gemini = 0;
+    }
+    const reopen = br.state === 'HALF-OPEN' && br.count >= 1;
+    if ((br.state === 'CLOSED' && br.count >= n) || reopen) {
+        br.state = 'OPEN'; br.count = 0; br.openAt = now; br.answers = br.qwen = br.gemini = 0;
+        blog(`${reopen ? 're-OPEN' : 'OPEN'} ${m}min`);
+    }
+    return { backIsQwen: br.state === 'OPEN' };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// Meeting scope (spec section 5), flag on only: warm and hold the model, reset the breaker, release at the end. Fire-and-forget:
+// the caller never awaits these and they never throw.
+// ---------------------------------------------------------------------------------------------------------------------------
+const OLLAMA_BASE = OLLAMA_CHAT.replace(/\/api\/chat$/, '');
+const globalFetch: typeof fetch = (...a) => globalThis.fetch(...a);   // looked up at call time, so a stubbed global is honoured
+
+async function ollamaPost(path: string, body: unknown, timeoutMs: number, fetchImpl: typeof fetch): Promise<Response> {
+    const stop = new AbortController();
+    const timer = setTimeout(() => stop.abort(), timeoutMs);
+    try {
+        const res = await fetchImpl(`${OLLAMA_BASE}${path}`, { method: 'POST', signal: stop.signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res;
+    } finally { clearTimeout(timer); }
+}
+
+/** Load the model and keep it (keep_alive -1; no prompt), then read its VRAM from /api/ps. One line: `qwen warm: ok <ms> vram=<MB>` or `failed <msg>`. */
+export async function warmQwen(env: NodeJS.ProcessEnv = process.env, fetchImpl: typeof fetch = globalFetch): Promise<void> {
+    const model = qwenFallbackModel(env), t0 = Date.now();
+    try {
+        await (await ollamaPost('/api/generate', { model, keep_alive: -1 }, QWEN_WARMUP_TIMEOUT_MS, fetchImpl)).text();
+        const ps = await fetchImpl(`${OLLAMA_BASE}/api/ps`);
+        const info = ps.ok ? (await ps.json() as { models?: Array<{ name?: string; model?: string; size_vram?: number }> }).models?.find((x) => x.name === model || x.model === model) : undefined;
+        const vram = info?.size_vram ? `${Math.round(info.size_vram / 1048576)}` : 'unknown';
+        console.log(`[LLMHelper] qwen warm: ok ${Date.now() - t0}ms vram=${vram}`);
+    } catch (e) {
+        console.warn(`[LLMHelper] qwen warm: failed ${((e as Error)?.message ?? String(e)).slice(0, 160)}`);
+    }
+}
+
+/** Unload the model (keep_alive 0) at the end of the meeting. */
+export async function releaseQwen(env: NodeJS.ProcessEnv = process.env, fetchImpl: typeof fetch = globalFetch): Promise<void> {
+    try {
+        await (await ollamaPost('/api/generate', { model: qwenFallbackModel(env), keep_alive: 0 }, 30_000, fetchImpl)).text();
+        console.log('[LLMHelper] qwen warm: released');
+    } catch (e) {
+        console.warn(`[LLMHelper] qwen warm: release failed ${((e as Error)?.message ?? String(e)).slice(0, 160)}`);
+    }
+}
+
+/** startMeeting: with the flag off, nothing at all (no fetch, no line). */
+export function qwenMeetingStart(env: NodeJS.ProcessEnv = process.env, fetchImpl?: typeof fetch): Promise<void> | void {
+    if (!qwenFallbackEnabled(env)) return;
+    qwenBreakerReset();
+    return warmQwen(env, fetchImpl);
+}
+/** endMeeting: with the flag off, nothing at all. */
+export function qwenMeetingEnd(env: NodeJS.ProcessEnv = process.env, fetchImpl?: typeof fetch): Promise<void> | void {
+    if (!qwenFallbackEnabled(env)) return;
+    return releaseQwen(env, fetchImpl);
 }
