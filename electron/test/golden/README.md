@@ -198,16 +198,19 @@ without spending the hour if it is not green.
 
 ### The probe requires five consecutive 200s, not one
 
-A single `modelAlive('gemini-3.1-flash-lite')` 200 is not proof of headroom: on
+A single `modelAlive('gemini-3.5-flash-lite')` 200 is not proof of headroom: on
 2026-09-03 the probe saw HTTP 200 at 04:09:40 UTC, and the free tier (500
 requests/model/day) walled every subsequent call with a 429 fifteen seconds
 later — a key that is genuinely exhausted for the day can still return one or
 two 200s on a leaky-bucket burst right after being idle. `probe()` now
 requires **five** consecutive 200s, 15 s apart, logging one
-`PROBE  gemini-3.1-flash-lite HTTP <status> (<k>/5)` line per attempt; any
+`PROBE  gemini-3.5-flash-lite HTTP <status> (<k>/5)` line per attempt; any
 non-200 fails that attempt outright (the `auto` retry loop tries again in 2
-min, restarting the count from 1). Only once all five land does the existing
-end-to-end preflight run.
+min, restarting the count from 1). gemini-3.5-flash-lite is the required
+model; gemini-3.1-flash-lite gets one call after the five and only warns
+(`WARN  gemini-3.1-flash-lite HTTP <status> (not required)`), in the probe and
+in the preflight, never failing the attempt (gate logic: `interview60.gate.mjs`).
+Only once all five land does the existing end-to-end preflight run.
 
 ### `app:stop` only ever touches this checkout's own electron.exe
 
