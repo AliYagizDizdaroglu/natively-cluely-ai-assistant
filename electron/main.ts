@@ -280,6 +280,7 @@ import {
   sealedLine, staleDrop, answerStart, commitAnswer, commitSupersede, type CommitDeps,
 } from './services/turnFeed'
 import { describeVerbalHedgeAtStartup } from './llm/verbalHedge'
+import { describeQwenFallbackAtStartup } from './llm/qwenFallback'
 import { describeFollowUpParentAtStartup } from './llm/followUpParent'
 import { describeEarlierQuestionAtStartup } from './llm/earlierQuestion'
 import { InterviewArchive } from './archive/InterviewArchive'
@@ -3814,6 +3815,7 @@ async function initializeApp() {
   // inside every hands-free answer, mid-interview, instead of refusing to start.
   try {
     console.log(describeVerbalHedgeAtStartup())
+    for (const line of describeQwenFallbackAtStartup()) console.log(line)
     console.log(`[Main] ${describeFollowUpParentAtStartup()}`)
     console.log(`[Main] ${describeEarlierQuestionAtStartup()}`)
     console.log(describeTurnReviveAtStartup())
