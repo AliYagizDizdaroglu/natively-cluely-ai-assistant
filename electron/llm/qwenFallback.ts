@@ -244,6 +244,8 @@ let quitSeenDuringHold = false;   // a second before-quit went through while the
 /**
  * before-quit: the process exits before a fire-and-forget release lands, so hold the first quit while it does (capped), then quit
  * again. Returns true if it held the quit; false (nothing done) with the flag off or on the second before-quit, so it cannot loop.
+ * A second quit that arrives DURING the hold goes through at once (this returns false) and the app exits, so the pending callback
+ * skips its quit() (quitSeenDuringHold) rather than run the cleanup a second time.
  */
 export function qwenQuitRelease(event: { preventDefault(): void }, quit: () => void, env: NodeJS.ProcessEnv = process.env, fetchImpl?: typeof fetch): boolean {
     if (quitReleaseStarted) { quitSeenDuringHold = true; return false; }
