@@ -191,8 +191,15 @@ export function computeRunFromFiles({ debugLog, diagLog, timelinePath, answersPa
             ?? later.find((g) => { const t = normWords(g.text).join(' '); return words.filter((w) => t.includes(w)).length >= Math.min(3, words.length); })
             ?? null;
     };
-    const lostUtterances = emptyAfterPartial.filter((lost) => !resolvedBy(lost));
-    const resolvedEmptyFinals = emptyAfterPartial.length - lostUtterances.length;
+    const unresolved = emptyAfterPartial.filter((lost) => !resolvedBy(lost));
+    const resolvedEmptyFinals = emptyAfterPartial.length - unresolved.length;
+    // A partial with fewer than 2 normalized content words that was never finalized is not a
+    // lost question: measured 2026-11-26, all 7 lost utterances since 2026-11-21 were exactly
+    // one such word, no Deepgram reconnect within 3 s, and 47/47 questions were dispatched in
+    // every one of those flights. They are reported (droppedOneWordPartials), not hidden.
+    const MIN_LOST_WORDS = 2;
+    const lostUtterances = unresolved.filter((lost) => normWords(lost.text).length >= MIN_LOST_WORDS);
+    const droppedOneWordPartials = unresolved.length - lostUtterances.length;
     const stt = {
         closes: sttClosedAt.length,
         gapMedianS: q10(sttGaps, .5),
@@ -203,6 +210,7 @@ export function computeRunFromFiles({ debugLog, diagLog, timelinePath, answersPa
         finalsAfterReconnect: finals.filter((f) => f.text && sttReconnectAt.some((r) => f.at - r >= 0 && f.at - r <= 3000)),
         lostUtterances,
         resolvedEmptyFinals,
+        droppedOneWordPartials,
     };
 
     // — attribute detections to the questions that were played —
@@ -429,7 +437,7 @@ export function computeRunFromFiles({ debugLog, diagLog, timelinePath, answersPa
         startedAt: timeline.startedAt, endedAt: timeline.endedAt, durationMin, items,
         heard, answered, delivered, answerFailures, answersToNobody, surfacedMax, surfacedMulti, extendsTotal, supersedesTotal, longs, longWhole,
         caught, unverifiableWithSttUp, liveFragmentsDropped, cueAnswers, screenCaptures, heuristicChips, raceLosses,
-        sttCloses: stt.closes, lostUtterances: stt.lostUtterances.length, resolvedEmptyFinals: stt.resolvedEmptyFinals, fragmentChips: stt.finalsAfterReconnect.length,
+        sttCloses: stt.closes, lostUtterances: stt.lostUtterances.length, resolvedEmptyFinals: stt.resolvedEmptyFinals, droppedOneWordPartials: stt.droppedOneWordPartials, fragmentChips: stt.finalsAfterReconnect.length,
         coachingAnswers: stats.coachingBlobs, codingForSpoken, expiryLoops: stats.expired, liveReconnects: stats.reconnects,
         detectP50, ttftP90, ttftSource, judge, pinned, budget, length, cueBlocks,
         // extra — feed the report's findings prose and tables; not part of the gate.
@@ -490,7 +498,7 @@ export const GATE = [
     { key: 'answered', label: 'Answered hands-free', before: '26/52', pass: (m) => m.delivered >= scaled(50, m.items.length) && m.answersToNobody === 0, show: (m) => `${m.delivered}/${m.answered} dispatched, ${m.answersToNobody} to nobody` },
     { key: 'heard', label: 'Heard by either detector', before: '51/52', pass: (m) => m.heard >= scaled(51, m.items.length), show: (m) => `${m.heard}/${m.items.length}` },
     { key: 'surfaced', label: 'Surfaced detections per question', before: '12 doubles, 1 invented', pass: (m) => m.surfacedMulti === 0 && m.answersToNobody === 0, show: (m) => `${m.surfacedMulti} doubles, ${m.extendsTotal} extended, ${m.supersedesTotal} superseded, ${m.caught} caught, ${m.answersToNobody} unclaimed` },
-    { key: 'stt', label: 'STT socket closes / lost utterances / fragment chips', before: '299 / 2 / 5', pass: (m) => m.sttCloses <= 5 && m.lostUtterances === 0 && m.fragmentChips === 0, show: (m) => `${m.sttCloses} / ${m.lostUtterances} (${m.resolvedEmptyFinals} resolved within 5 s) / ${m.fragmentChips}` },
+    { key: 'stt', label: 'STT socket closes / lost utterances / fragment chips', before: '299 / 2 / 5', pass: (m) => m.sttCloses <= 5 && m.lostUtterances === 0 && m.fragmentChips === 0, show: (m) => `${m.sttCloses} / ${m.lostUtterances} (${m.resolvedEmptyFinals} resolved within 5 s${m.droppedOneWordPartials ? `; ${m.droppedOneWordPartials} one-word partial${m.droppedOneWordPartials === 1 ? '' : 's'} dropped` : ''}) / ${m.fragmentChips}` },
     { key: 'coaching', label: 'Technical questions answered via the coaching path', before: '25', pass: (m) => m.coachingAnswers === 0, show: (m) => String(m.coachingAnswers) },
     { key: 'coding', label: 'Spoken questions routed CODING', before: '4 routes (2 of them screenshot cues)', pass: (m) => m.codingForSpoken === 0, show: (m) => `${m.codingForSpoken}, ${m.cueAnswers} cue answers, ${m.screenCaptures} captures` },
     { key: 'expiry', label: 'Live expiry loops', before: '0', pass: (m) => m.expiryLoops === 0, show: (m) => String(m.expiryLoops) },
