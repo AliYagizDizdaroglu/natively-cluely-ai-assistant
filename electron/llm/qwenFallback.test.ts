@@ -6,16 +6,19 @@ import {
 } from './qwenFallback';
 import { qwenShadowEnabled, QWEN_SHADOW_DEFAULT_MODEL, QWEN_SHADOW_ENV } from './qwenShadow';
 
-describe('qwenFallbackEnabled (T21)', () => {
-    it("is on only for exactly '1'; unset and empty are off", () => {
-        expect(qwenFallbackEnabled({})).toBe(false);
-        expect(qwenFallbackEnabled({ [QWEN_FALLBACK_ENV]: '' })).toBe(false);
-        expect(qwenFallbackEnabled({ [QWEN_FALLBACK_ENV]: '  ' })).toBe(false);
+describe('qwenFallbackEnabled (T21, default ON 2026-11-30)', () => {
+    it("is on for unset, empty, whitespace and '1'; off only for exactly '0'", () => {
+        expect(qwenFallbackEnabled({})).toBe(true);
+        expect(qwenFallbackEnabled({ [QWEN_FALLBACK_ENV]: '' })).toBe(true);
+        expect(qwenFallbackEnabled({ [QWEN_FALLBACK_ENV]: '  ' })).toBe(true);
         expect(qwenFallbackEnabled({ [QWEN_FALLBACK_ENV]: '1' })).toBe(true);
+        expect(qwenFallbackEnabled({ [QWEN_FALLBACK_ENV]: ' 1 ' })).toBe(true);
+        expect(qwenFallbackEnabled({ [QWEN_FALLBACK_ENV]: '0' })).toBe(false);
+        expect(qwenFallbackEnabled({ [QWEN_FALLBACK_ENV]: ' 0 ' })).toBe(false);
     });
-    it('refuses anything else, naming the variable', () => {
-        for (const bad of ['yes', '0', 'true', '2', 'on']) {
-            expect(() => qwenFallbackEnabled({ [QWEN_FALLBACK_ENV]: bad })).toThrow(/NATIVELY_QWEN_FALLBACK/);
+    it('refuses anything else, naming the variable and the two valid spellings', () => {
+        for (const bad of ['yes', 'true', '2', 'on', 'off', 'false']) {
+            expect(() => qwenFallbackEnabled({ [QWEN_FALLBACK_ENV]: bad })).toThrow(/NATIVELY_QWEN_FALLBACK.*"1".*"0"/);
         }
     });
     it('the env name is the one the shadow file spells out (the two modules do not import each other)', () => {
@@ -24,21 +27,35 @@ describe('qwenFallbackEnabled (T21)', () => {
 });
 
 describe('the shadow rule (T21)', () => {
-    it('qwenShadowEnabled is false when the fallback flag is 1, even with the shadow flag on', () => {
-        expect(qwenShadowEnabled({ [QWEN_SHADOW_ENV]: '1' })).toBe(true);
+    it('qwenShadowEnabled runs only with the fallback explicitly off', () => {
+        expect(qwenShadowEnabled({ [QWEN_SHADOW_ENV]: '1', NATIVELY_QWEN_FALLBACK: '0' })).toBe(true);
+        expect(qwenShadowEnabled({ [QWEN_SHADOW_ENV]: '1' })).toBe(false);
+        expect(qwenShadowEnabled({ [QWEN_SHADOW_ENV]: '1', NATIVELY_QWEN_FALLBACK: '' })).toBe(false);
         expect(qwenShadowEnabled({ [QWEN_SHADOW_ENV]: '1', NATIVELY_QWEN_FALLBACK: '1' })).toBe(false);
-        expect(qwenShadowEnabled({ NATIVELY_QWEN_FALLBACK: '1' })).toBe(false);
-    });
-    it('the shadow stays as it was with the fallback unset or empty', () => {
-        expect(qwenShadowEnabled({ [QWEN_SHADOW_ENV]: '1', NATIVELY_QWEN_FALLBACK: '' })).toBe(true);
+        expect(qwenShadowEnabled({ NATIVELY_QWEN_FALLBACK: '0' })).toBe(false);
         expect(qwenShadowEnabled({})).toBe(false);
+    });
+    it('a bad fallback value does not throw in the shadow check (startup validation throws elsewhere)', () => {
+        expect(() => qwenShadowEnabled({ [QWEN_SHADOW_ENV]: '1', NATIVELY_QWEN_FALLBACK: 'yes' })).not.toThrow();
+        expect(qwenShadowEnabled({ [QWEN_SHADOW_ENV]: '1', NATIVELY_QWEN_FALLBACK: 'yes' })).toBe(false);
+    });
+    it('the two modules agree: shadow is the exact complement of the fallback for unset, empty, 1, 0', () => {
+        for (const v of [undefined, '', '1', '0']) {
+            const env: NodeJS.ProcessEnv = { [QWEN_SHADOW_ENV]: '1' };
+            if (v !== undefined) env[QWEN_FALLBACK_ENV] = v;
+            expect(qwenShadowEnabled(env)).toBe(!qwenFallbackEnabled(env));
+        }
     });
 });
 
 describe('describeQwenFallbackAtStartup (T21)', () => {
-    it('off: one line', () => {
-        expect(describeQwenFallbackAtStartup({})).toEqual(['[Main] qwen fallback: off']);
-        expect(describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: '' })).toEqual(['[Main] qwen fallback: off']);
+    it("off ('0'): one line", () => {
+        expect(describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: '0' })).toEqual(['[Main] qwen fallback: off']);
+    });
+    it('unset or empty is on, same lines as 1', () => {
+        const on = describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: '1' });
+        expect(describeQwenFallbackAtStartup({})).toEqual(on);
+        expect(describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: '' })).toEqual(on);
     });
     it('on: the line with every constant, then the shadow-disabled line (also when the shadow flag is empty)', () => {
         const lines = describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: '1' });
@@ -58,7 +75,7 @@ describe('describeQwenFallbackAtStartup (T21)', () => {
     it("a bad flag throws (the caller refuses to start); a junk override is read only when the flag is on", () => {
         expect(() => describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: 'yes' })).toThrow(/NATIVELY_QWEN_FALLBACK/);
         expect(() => describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: '1', NATIVELY_QWEN_STALL_MS: 'soon' })).toThrow(/NATIVELY_QWEN_STALL_MS/);
-        expect(describeQwenFallbackAtStartup({ NATIVELY_QWEN_STALL_MS: 'soon' })).toEqual(['[Main] qwen fallback: off']);
+        expect(describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: '0', NATIVELY_QWEN_STALL_MS: 'soon' })).toEqual(['[Main] qwen fallback: off']);
     });
 });
 

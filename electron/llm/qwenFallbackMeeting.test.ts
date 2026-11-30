@@ -35,7 +35,7 @@ beforeEach(() => {
 afterEach(() => { cons.restore(); vi.useRealTimers(); });
 
 const ON = { NATIVELY_QWEN_FALLBACK: '1' };
-const OFF = {};
+const OFF = { NATIVELY_QWEN_FALLBACK: '0' };
 const lines = () => cons.lines;
 const openIt = () => { for (let i = 0; i < 3; i++) qwenBreakerFailure('overload'); qwenBreakerEntry(); };
 
@@ -77,10 +77,10 @@ describe('T20: meeting scope', () => {
         expect(calls[0].body).toEqual({ model: MODEL, keep_alive: 0 });
         expect(lines()).toEqual(['[LLMHelper] qwen warm: released']);
     });   // mutation: unload missing
-    it('flag off (unset or empty): 0 fetches at start and at end, no qwen breaker/warm line, the breaker is left alone', async () => {
+    it('flag off (value 0): 0 fetches at start and at end, no qwen breaker/warm line, the breaker is left alone', async () => {
         qwenBreakerReset(); openIt();
         cons.lines.length = 0;
-        for (const env of [OFF, { NATIVELY_QWEN_FALLBACK: '' }]) {
+        for (const env of [OFF, { NATIVELY_QWEN_FALLBACK: ' 0 ' }]) {
             await qwenMeetingStart(env, fetchStub);
             await qwenMeetingEnd(env, fetchStub);
         }
@@ -114,6 +114,15 @@ describe('T20: meeting scope', () => {
         mode = 'down';
         await expect(qwenMeetingStart(ON, fetchStub)).resolves.toBeUndefined();
         expect(lines().some((l) => /qwen warm: failed .*ECONNREFUSED/.test(l))).toBe(true);
+    });
+    it('default ON, no Ollama (flag unset): the warm-up does not throw, resets the breaker and logs one failed line', async () => {
+        mode = 'down';
+        qwenBreakerReset(); openIt();
+        cons.lines.length = 0;
+        await expect(qwenMeetingStart({}, fetchStub)).resolves.toBeUndefined();
+        expect(qwenBreakerSnapshot()).toMatchObject({ state: 'CLOSED', count: 0 });
+        expect(lines().some((l) => /qwen warm: failed .*ECONNREFUSED/.test(l))).toBe(true);
+        await expect(qwenMeetingEnd({}, fetchStub)).resolves.toBeUndefined();
     });
     it('the warm-up has its own timeout, the constant from the spike (an uncached cold load took 228 s)', async () => {
         expect(QWEN_WARMUP_TIMEOUT_MS).toBe(240000);

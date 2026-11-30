@@ -59,6 +59,7 @@ beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-11-25T00:00:00Z'));
     for (const k of ENV) delete process.env[k];
+    process.env.NATIVELY_QWEN_FALLBACK = '0';   // off is explicit now that the fallback is on by default
     resetSdk(); resetOllama();
     vi.stubGlobal('fetch', ollamaFetch);
 });

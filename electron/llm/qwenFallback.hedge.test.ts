@@ -179,6 +179,14 @@ describe('T9-T12: Qwen never costs Gemini anything', () => {
         expect(spoken(h.chunks)).toBe('Gemini at twelve.');
         expect(has(/qwen leg: failed: .*ECONNREFUSED/)).toBe(true);
     });   // mutation: a Qwen error awaited or thrown (treated as the end of the race)
+    it('default ON, no Ollama (flag unset): a stalled Gemini leg still answers from Gemini at 12 s; the refused Qwen leg is one failed line', async () => {
+        delete process.env.NATIVELY_QWEN_FALLBACK;
+        const h = await runHedge({ sdk: ['stall', { delay: 9500, chunks: ['Gemini at twelve.'] }], ollama: ['refused'] }, 20000);
+        expect(h.state.error).toBeNull();
+        expect(has(/verbal hedge: won by gemini-3\.1-flash-lite at 12000ms; other=aborted$/)).toBe(true);
+        expect(spoken(h.chunks)).toBe('Gemini at twelve.');
+        expect(has(/qwen leg: failed: .*ECONNREFUSED/)).toBe(true);
+    });
     it('review 4a: Qwen (started by S) still pending when Gemini wins at 12 s: its request is aborted and it logs aborted reason=lost once', async () => {
         const h = await runHedge({ sdk: ['stall', { delay: 9500, chunks: ['Gemini at twelve.'] }], ollama: [{ delay: 5000, pieces: ['late'] }] }, 20000);
         expect(has(/verbal hedge: won by gemini-3\.1-flash-lite at 12000ms; other=aborted$/)).toBe(true);
@@ -277,7 +285,7 @@ describe('gates', () => {
 
 describe('flag off: nothing runs', () => {
     it('both stall until the cap: no Qwen request, no qwen line (the baseline T1 pins the rest)', async () => {
-        process.env.NATIVELY_QWEN_FALLBACK = '';
+        process.env.NATIVELY_QWEN_FALLBACK = '0';
         const h = await runHedge({ sdk: ['stall', 'stall'], ollama: [{ pieces: ['must not run'] }] });
         expect(h.state.error).toBeInstanceOf(AnswerTimeoutError);
         expect(ollamaFetch).not.toHaveBeenCalled();

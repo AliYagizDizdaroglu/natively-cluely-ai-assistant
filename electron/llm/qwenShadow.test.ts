@@ -9,11 +9,13 @@ const ndjson = (lines: object[]) => new Response(new ReadableStream({ start(c) {
 describe('qwen shadow', () => {
     beforeEach(() => { resetQwenShadowForTest(); vi.restoreAllMocks(); });
 
-    it('is off unless exactly 1', () => {
-        expect(qwenShadowEnabled({})).toBe(false);
-        expect(qwenShadowEnabled({ NATIVELY_QWEN_SHADOW: '0' })).toBe(false);
-        expect(qwenShadowEnabled({ NATIVELY_QWEN_SHADOW: 'yes' })).toBe(false);
-        expect(qwenShadowEnabled({ NATIVELY_QWEN_SHADOW: '1' })).toBe(true);
+    it('is off unless exactly 1 (and the fallback explicitly off: the fallback is on by default)', () => {
+        const OFFFB = { NATIVELY_QWEN_FALLBACK: '0' };
+        expect(qwenShadowEnabled({ ...OFFFB })).toBe(false);
+        expect(qwenShadowEnabled({ ...OFFFB, NATIVELY_QWEN_SHADOW: '0' })).toBe(false);
+        expect(qwenShadowEnabled({ ...OFFFB, NATIVELY_QWEN_SHADOW: 'yes' })).toBe(false);
+        expect(qwenShadowEnabled({ ...OFFFB, NATIVELY_QWEN_SHADOW: '1' })).toBe(true);
+        expect(qwenShadowEnabled({ NATIVELY_QWEN_SHADOW: '1' })).toBe(false);
     });
 
     it('defaults to the spike model and honours the override', () => {

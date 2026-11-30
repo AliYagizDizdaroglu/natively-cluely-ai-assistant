@@ -21,9 +21,12 @@ export const OPTIONS = { temperature: 0.7, top_p: 0.8, top_k: 20, presence_penal
 // reads the default model from this file). qwenFallback.test.ts pins that the two spellings agree.
 const QWEN_FALLBACK_FLAG_ENV = 'NATIVELY_QWEN_FALLBACK';
 
-/** Off with the fallback on: the fallback leg and the shadow would share one GPU (SPEC-qwen-fallback section 6). */
+/**
+ * Off with the fallback on: the fallback leg and the shadow would share one GPU (SPEC-qwen-fallback section 6). The fallback is on
+ * unless its flag is '0', so the shadow runs only then. A bad fallback value is not judged here (startup validation throws elsewhere).
+ */
 export function qwenShadowEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-    if (env[QWEN_FALLBACK_FLAG_ENV]?.trim() === '1') return false;
+    if (env[QWEN_FALLBACK_FLAG_ENV]?.trim() !== '0') return false;
     return env[QWEN_SHADOW_ENV]?.trim() === '1';
 }
 export function qwenShadowModel(env: NodeJS.ProcessEnv = process.env): string {

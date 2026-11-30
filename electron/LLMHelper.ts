@@ -3605,7 +3605,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
    * bug class (783991a, 47def85). `frontModel` is 3.5-lite except on the verbal redirect, whose round
    * starts with the model the redirect names (2026-09-30); the back is always the other Flash Lite.
    *
-   * NATIVELY_QWEN_FALLBACK=1 (SPEC-qwen-fallback, natively-lab/sp/fix-1125): a local Qwen leg (`qwen-local`, model 'qwen-local') can join
+   * NATIVELY_QWEN_FALLBACK on (the default since 2026-11-30; '0' is off) (SPEC-qwen-fallback, natively-lab/sp/fix-1125): a local Qwen leg (`qwen-local`, model 'qwen-local') can join
    * as a THIRD leg, once per answer, only for engine answers (an answerSignal) without images. S: QWEN_STALL_MS after the round's start
    * with no token from any leg. E: every started Gemini leg ended without a token, in the redirect round, or in round 1 when both ended
    * EMPTY (a round-1 error keeps today's throw, so the redirect gets its turn). The first token still wins; a no-winner round still throws
@@ -3625,7 +3625,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     const triggerMs = verbalHedgeTriggerMs();
     const t0 = Date.now();
     const since = () => Date.now() - t0;
-    // NATIVELY_QWEN_FALLBACK (SPEC-qwen-fallback): with the flag off, nothing below that mentions Qwen or the breaker runs, logs or fetches.
+    // NATIVELY_QWEN_FALLBACK (SPEC-qwen-fallback): with the flag '0', nothing below that mentions Qwen or the breaker runs, logs or fetches.
     const qwenOn = qwenFallbackEnabled();
     const QWEN_LEG = 'qwen-local';
     const qwenNote = (msg: string) => console.log(`[LLMHelper] qwen leg: ${msg}`);
