@@ -229,16 +229,6 @@ describe('T15 hedge: real legs feed the breaker, and OPEN swaps the back', () =>
         expect(brk()[0]).toBe('OPEN 10min');
         expect(has(/verbal hedge: front=gemini-3\.5-flash-lite back=qwen-local trigger=2500ms$/)).toBe(true);
     });   // mutation: failures not counted / threshold broken / the hedge line keeps the 3.1 name
-    it('default ON, no Ollama (flag unset): three 3.1 overloads open the breaker; the next answer, with Qwen refused, still comes from Gemini', async () => {
-        delete process.env.NATIVELY_QWEN_FALLBACK;
-        await open();
-        expect(brk()).toEqual(['3.1-lite failure 1/3 (overload)', '3.1-lite failure 2/3 (overload)', '3.1-lite failure 3/3 (overload)']);
-        cons.lines.length = 0;
-        const r = await round({ sdk: [ok3(1000)], ollama: ['refused'] });
-        expect(brk()[0]).toBe('OPEN 10min');
-        expect(r.error).toBeNull();
-        expect(r.chunks.join('')).toContain('Front answered.');
-    });
     it('OPEN, the 3.5 front wins BEFORE the trigger: other=not-started and no Qwen leg', async () => {
         await open();
         await round({ sdk: [ok3(1000)] });
@@ -376,7 +366,8 @@ describe('final review 1: the Qwen back dies before its first token while the fr
         return { chunks, st, done };
     };
 
-    it('FR1: OPEN, 3.5 stalls, the Qwen back is refused: the real 3.1 back starts at once and answers, long before the cap', async () => {
+    it.each([['1'], [undefined]])('FR1 (NATIVELY_QWEN_FALLBACK=%s; unset = default ON): OPEN, 3.5 stalls, the Qwen back is refused: the real 3.1 back starts at once and answers, long before the cap', async (flag) => {
+        if (flag === undefined) delete process.env.NATIVELY_QWEN_FALLBACK; else process.env.NATIVELY_QWEN_FALLBACK = flag;
         await openIt();
         const a = await answerOnce(['stall', ['Rescued by 3.1.']], ['refused'], 5000);
         expect(a.st.done).toBe(true);   // before the 30 s cap

@@ -78,9 +78,10 @@ export const qwenBreakerMin = (env: NodeJS.ProcessEnv = process.env): number => 
  */
 export function describeQwenFallbackAtStartup(env: NodeJS.ProcessEnv = process.env): string[] {
     if (!qwenFallbackEnabled(env)) return ['[Main] qwen fallback: off'];
+    const how = env[QWEN_FALLBACK_ENV]?.trim() === '1' ? { on: 'on', flag: `${QWEN_FALLBACK_ENV}=1` } : { on: 'on (default)', flag: `${QWEN_FALLBACK_ENV} (default)` };
     return [
-        `[Main] qwen fallback: on model=${qwenFallbackModel(env)} stall=${qwenStallMs(env)} first-token=${QWEN_FIRST_TOKEN_MS} breaker=${qwenBreakerN(env)}/${qwenBreakerMin(env)}min`,
-        `[Main] qwen shadow: disabled (${QWEN_FALLBACK_ENV}=1)`,
+        `[Main] qwen fallback: ${how.on} model=${qwenFallbackModel(env)} stall=${qwenStallMs(env)} first-token=${QWEN_FIRST_TOKEN_MS} breaker=${qwenBreakerN(env)}/${qwenBreakerMin(env)}min`,
+        `[Main] qwen shadow: disabled (${how.flag})`,
     ];
 }
 
