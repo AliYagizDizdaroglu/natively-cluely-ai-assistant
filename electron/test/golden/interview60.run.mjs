@@ -241,7 +241,7 @@ function appStop(opts) {
     // keep_alive 0 expires the runner without loading anything. Synchronous (this is also an 'exit' listener); Ollama down must not throw.
     // Not at the opening stop of auto(): a Qwen pre-warmed for the flight (qwen-warm.cjs) must survive it.
     // (opts is an object; the 'exit' listener is `appStop` itself and gets the exit code, a number with no releaseQwen field: it releases.)
-    if (opts?.releaseQwen !== false && process.env.NATIVELY_QWEN_FALLBACK === '1') {
+    if (opts?.releaseQwen !== false && process.env.NATIVELY_QWEN_FALLBACK?.trim() !== '0') {
         const model = process.env.NATIVELY_QWEN_FALLBACK_MODEL?.trim() || 'qwen3.8-27b:ud-q3_k_xl';   // = QWEN_SHADOW_DEFAULT_MODEL
         let ok = false;
         try {

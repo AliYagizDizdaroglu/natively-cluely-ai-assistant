@@ -41,7 +41,7 @@ const tagsResponse = () => ({ ok: true, json: async () => ({ models: tags.map((n
 
 beforeEach(() => {
     // The shell's own settings must not change what the code under test reads from process.env.
-    vi.stubEnv('NATIVELY_QWEN_FALLBACK', '');
+    vi.stubEnv('NATIVELY_QWEN_FALLBACK', '0');
     vi.stubEnv('NATIVELY_QWEN_FALLBACK_MODEL', '');
     calls = [];
     tags = [];
@@ -94,7 +94,7 @@ describe('start-up "Hello" does not evict Qwen (review follow-up B)', () => {
         expect(generates()[0].body.options).toMatchObject({ num_ctx: OPTIONS.num_ctx, num_batch: OPTIONS.num_batch });
     });
     it('flag off: the first listed model, as today', async () => {
-        vi.stubEnv('NATIVELY_QWEN_FALLBACK', '');
+        vi.stubEnv('NATIVELY_QWEN_FALLBACK', '0');
         tags = [INKLING, QWEN];
         new LLMHelper(undefined, true, 'missing:1');
         await vi.waitFor(() => expect(generates().length).toBeGreaterThan(0));

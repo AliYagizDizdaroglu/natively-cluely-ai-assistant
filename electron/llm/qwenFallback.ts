@@ -3,7 +3,8 @@ import { QWEN_SHADOW_DEFAULT_MODEL, OLLAMA_CHAT, OPTIONS } from './qwenShadow';
 /**
  * The local-Qwen fallback leg (NATIVELY_QWEN_FALLBACK): flag, constants, the once-per-answer allowance, and the startup description.
  * Spec: natively-lab/sp/fix-1125/SPEC-qwen-fallback.md. The hedge (LLMHelper.streamGeminiWithHedge) starts the leg; qwenLocal.ts talks
- * to Ollama. Off unless exactly '1', and with it off nothing here runs: no fetch, no log line, no breaker count.
+ * to Ollama. On by default (user ruling 2026-11-30): unset, empty or '1' is on, exactly '0' is off, and with it off nothing here runs:
+ * no fetch, no log line, no breaker count.
  */
 export const QWEN_FALLBACK_ENV = 'NATIVELY_QWEN_FALLBACK';
 export const QWEN_FALLBACK_MODEL_ENV = 'NATIVELY_QWEN_FALLBACK_MODEL';
@@ -39,12 +40,12 @@ export function stallFire(hasToken: () => boolean, start: () => void): void {
     start();
 }
 
-/** Exactly '1' is on; unset or empty is off; anything else is refused (a typo must not fly silently, on or off). */
+/** Unset, empty or '1' is on; exactly '0' is off; anything else is refused (a typo must not fly silently, on or off). */
 export function qwenFallbackEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
     const raw = env[QWEN_FALLBACK_ENV]?.trim();
-    if (!raw) return false;
-    if (raw === '1') return true;
-    throw new Error(`${QWEN_FALLBACK_ENV}="${raw}" is not "1" (on) or unset/empty (off); a typo must not fly silently on or off`);
+    if (!raw || raw === '1') return true;
+    if (raw === '0') return false;
+    throw new Error(`${QWEN_FALLBACK_ENV}="${raw}" is not "1"/unset (on) or "0" (off); a typo must not fly silently on or off`);
 }
 
 export function qwenFallbackModel(env: NodeJS.ProcessEnv = process.env): string {
@@ -72,7 +73,7 @@ export const qwenBreakerMin = (env: NodeJS.ProcessEnv = process.env): number => 
 
 /**
  * The startup-time validate-and-describe step, like describeVerbalHedgeAtStartup: the lines to log, or a throw on a bad value so the
- * caller can refuse to start. Overrides are read only with the flag on. With the flag on the Qwen shadow is disabled (it would share
+ * caller can refuse to start. Overrides are read only with the fallback on. With the fallback on the Qwen shadow is disabled (it would share
  * the GPU), and the line saying so is logged even when the shadow flag is empty.
  */
 export function describeQwenFallbackAtStartup(env: NodeJS.ProcessEnv = process.env): string[] {
@@ -223,13 +224,13 @@ export async function releaseQwen(env: NodeJS.ProcessEnv = process.env, fetchImp
     }
 }
 
-/** startMeeting: with the flag off, nothing at all (no fetch, no line). */
+/** startMeeting: with the fallback off ('0'), nothing at all (no fetch, no line). */
 export function qwenMeetingStart(env: NodeJS.ProcessEnv = process.env, fetchImpl?: typeof fetch): Promise<void> | void {
     if (!qwenFallbackEnabled(env)) return;
     qwenBreakerReset();
     return warmQwen(env, fetchImpl);
 }
-/** endMeeting: with the flag off, nothing at all. */
+/** endMeeting: with the fallback off ('0'), nothing at all. */
 export function qwenMeetingEnd(env: NodeJS.ProcessEnv = process.env, fetchImpl?: typeof fetch): Promise<void> | void {
     if (!qwenFallbackEnabled(env)) return;
     warmCtl?.abort();   // before the release: a warm-up still loading must not outlive it

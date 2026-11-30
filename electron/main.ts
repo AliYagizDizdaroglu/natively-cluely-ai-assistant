@@ -2121,7 +2121,7 @@ export class AppState {
     // scale-to-zero cold start, then re-pings periodically. Stopped in endMeeting().
     this.processingHelper.getLLMHelper().startWarmthHeartbeat();
 
-    // NATIVELY_QWEN_FALLBACK=1 only (a no-op with the flag off): reset the breaker and load + hold the local model. Fire-and-forget:
+    // NATIVELY_QWEN_FALLBACK on by default (a no-op with it '0'): reset the breaker and load + hold the local model. Fire-and-forget:
     // Gemini never waits on it, and it never throws.
     void qwenMeetingStart();
     // NATIVELY_DRILL_GEMINI_FAIL (harness only; refused unless the fallback is on): armed for every live mode, ordinal back to 0.
@@ -2620,7 +2620,7 @@ export class AppState {
 
     // Stop keeping the models warm — no meeting, no need to hold the GPUs hot.
     this.processingHelper.getLLMHelper().stopWarmthHeartbeat();
-    // NATIVELY_QWEN_FALLBACK=1 only (a no-op with the flag off): release the local model held for the meeting. Fire-and-forget.
+    // NATIVELY_QWEN_FALLBACK on by default (a no-op with it '0'): release the local model held for the meeting. Fire-and-forget.
     void qwenMeetingEnd();
     clearGeminiFailDrill();
 

@@ -229,6 +229,16 @@ describe('T15 hedge: real legs feed the breaker, and OPEN swaps the back', () =>
         expect(brk()[0]).toBe('OPEN 10min');
         expect(has(/verbal hedge: front=gemini-3\.5-flash-lite back=qwen-local trigger=2500ms$/)).toBe(true);
     });   // mutation: failures not counted / threshold broken / the hedge line keeps the 3.1 name
+    it('default ON, no Ollama (flag unset): three 3.1 overloads open the breaker; the next answer, with Qwen refused, still comes from Gemini', async () => {
+        delete process.env.NATIVELY_QWEN_FALLBACK;
+        await open();
+        expect(brk()).toEqual(['3.1-lite failure 1/3 (overload)', '3.1-lite failure 2/3 (overload)', '3.1-lite failure 3/3 (overload)']);
+        cons.lines.length = 0;
+        const r = await round({ sdk: [ok3(1000)], ollama: ['refused'] });
+        expect(brk()[0]).toBe('OPEN 10min');
+        expect(r.error).toBeNull();
+        expect(r.chunks.join('')).toContain('Front answered.');
+    });
     it('OPEN, the 3.5 front wins BEFORE the trigger: other=not-started and no Qwen leg', async () => {
         await open();
         await round({ sdk: [ok3(1000)] });
@@ -303,7 +313,7 @@ describe('T15 hedge: real legs feed the breaker, and OPEN swaps the back', () =>
         expect(brk()).toEqual(['3.1-lite failure 1/3 (stall)']);
     });   // mutation: the S stall not counted
     it('flag off: nothing is counted, no breaker line', async () => {
-        process.env.NATIVELY_QWEN_FALLBACK = '';
+        process.env.NATIVELY_QWEN_FALLBACK = '0';
         for (let i = 0; i < 5; i++) await round({ sdk: [ok3(3000), 'error'] });
         expect(brk()).toEqual([]);
         expect(qwenBreakerSnapshot().count).toBe(0);

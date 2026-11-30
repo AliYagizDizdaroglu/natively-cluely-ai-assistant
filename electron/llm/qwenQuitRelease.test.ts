@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const ON = { NATIVELY_QWEN_FALLBACK: '1' } as NodeJS.ProcessEnv;
-const OFF = {} as NodeJS.ProcessEnv;
+const OFF = { NATIVELY_QWEN_FALLBACK: '0' } as NodeJS.ProcessEnv;
 
 // The helper keeps one module-level 'already released' flag; each test gets a fresh module.
 let qwenQuitRelease: typeof import('./qwenFallback').qwenQuitRelease;
