@@ -52,10 +52,15 @@ describe('describeQwenFallbackAtStartup (T21)', () => {
     it("off ('0'): one line", () => {
         expect(describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: '0' })).toEqual(['[Main] qwen fallback: off']);
     });
-    it('unset or empty is on, same lines as 1', () => {
+    it('unset or empty is on, and the lines say (default) instead of claiming =1', () => {
         const on = describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: '1' });
-        expect(describeQwenFallbackAtStartup({})).toEqual(on);
-        expect(describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: '' })).toEqual(on);
+        const dflt = [
+            `[Main] qwen fallback: on (default) model=${QWEN_SHADOW_DEFAULT_MODEL} stall=10000 first-token=8333 breaker=3/10min`,
+            '[Main] qwen shadow: disabled (NATIVELY_QWEN_FALLBACK (default))',
+        ];
+        expect(describeQwenFallbackAtStartup({})).toEqual(dflt);
+        expect(describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: '' })).toEqual(dflt);
+        expect(on.join(' ')).not.toMatch(/default/);   // an explicit '1' keeps today's text
     });
     it('on: the line with every constant, then the shadow-disabled line (also when the shadow flag is empty)', () => {
         const lines = describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: '1' });

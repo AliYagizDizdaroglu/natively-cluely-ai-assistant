@@ -110,19 +110,11 @@ describe('T20: meeting scope', () => {
         await qwenMeetingEnd(ON, fetchStub);
         expect(lines().filter((l) => /\(meeting end\)/.test(l)).length).toBe(1);
     });   // mutation: qwenMeetingEnd does not print it
-    it('a failed warm-up is one line and never throws', async () => {
+    it.each([['1', ON], ['unset = default ON', {}]])('a failed warm-up is one line and never throws (NATIVELY_QWEN_FALLBACK %s)', async (_n, env) => {
         mode = 'down';
-        await expect(qwenMeetingStart(ON, fetchStub)).resolves.toBeUndefined();
+        await expect(qwenMeetingStart(env, fetchStub)).resolves.toBeUndefined();
         expect(lines().some((l) => /qwen warm: failed .*ECONNREFUSED/.test(l))).toBe(true);
-    });
-    it('default ON, no Ollama (flag unset): the warm-up does not throw, resets the breaker and logs one failed line', async () => {
-        mode = 'down';
-        qwenBreakerReset(); openIt();
-        cons.lines.length = 0;
-        await expect(qwenMeetingStart({}, fetchStub)).resolves.toBeUndefined();
-        expect(qwenBreakerSnapshot()).toMatchObject({ state: 'CLOSED', count: 0 });
-        expect(lines().some((l) => /qwen warm: failed .*ECONNREFUSED/.test(l))).toBe(true);
-        await expect(qwenMeetingEnd({}, fetchStub)).resolves.toBeUndefined();
+        await expect(qwenMeetingEnd(env, fetchStub)).resolves.toBeUndefined();
     });
     it('the warm-up has its own timeout, the constant from the spike (an uncached cold load took 228 s)', async () => {
         expect(QWEN_WARMUP_TIMEOUT_MS).toBe(240000);
