@@ -3682,7 +3682,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       ).then((r) => { leg.settled = r; return r; });
       // The breaker counts every 3.1-lite leg's first result (a front in the redirect round too); see qwenBreakerNote31Result.
       if (qwenOn && model === GEMINI_FLASH_MODEL && !leg.drilled) void leg.first.then((r) => {
-        // One leg, one counted failure: a leg already counted as a stall at S is not counted again by its own late 503 (a token still resets).
+        // One leg, one counted failure: a leg already counted as a stall at the mark (QWEN_STALL_MS, not the Qwen start) is not counted again by its own late 503 (a token still resets).
         if (r.kind === 'error' && leg.counted) return;
         if (qwenBreakerNote31Result(r)) leg.counted = true;
       });
