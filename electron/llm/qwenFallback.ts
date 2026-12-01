@@ -20,7 +20,16 @@ export const QWEN_BREAKER_MIN_ENV = 'NATIVELY_QWEN_BREAKER_MIN';
 export const QWEN_FIRST_TOKEN_MS = 8333;
 /** Bound on a whole Qwen request, first token to last. Provenance: the shadow's own TIMEOUT_MS (qwenShadow.ts). A Qwen winner skips the re-ask and the cap is off after its first token, so nothing else would end a hung stream. */
 export const QWEN_TOTAL_MS = 60_000;
-/** The stall trigger: firstTokenTimeoutMs() at the shipped LOW. Override NATIVELY_QWEN_STALL_MS. */
+/**
+ * When the Qwen leg starts, from the round's t0, if no leg has a token. User ruling 2026-12-02; lab fix-1130 stall-sim/qwen-wins over 1,497
+ * logged answers: 6 s cuts the overload-day p95 first token 14.3 -> 10.6 s and Qwen wins 5 -> 8 of 958 healthy-day answers. Override NATIVELY_QWEN_START_MS.
+ */
+export const QWEN_START_ENV = 'NATIVELY_QWEN_START_MS';
+export const QWEN_START_MS = 6_000;
+/**
+ * The breaker's stall mark ONLY (rule b): a 3.1-lite leg with no first token by now counts one failure. firstTokenTimeoutMs() at the shipped LOW.
+ * Not the Qwen start: a 6 s mark would open the breaker in 6-11 of 24 healthy meetings (vs 0-1 at 10 s). Override NATIVELY_QWEN_STALL_MS.
+ */
 export const QWEN_STALL_MS = 10_000;
 /** Warm-up request timeout. Spike SP1: the first cold load of a session, weights not in the OS cache, took 228 s. */
 export const QWEN_WARMUP_TIMEOUT_MS = 240_000;
@@ -67,6 +76,7 @@ function positiveInt(env: NodeJS.ProcessEnv, name: string, dflt: number): number
     if (!/^\d+$/.test(raw) || Number(raw) < 1) throw new Error(`${name}="${raw}" is not a positive whole number; unset it for the default`);
     return Number(raw);
 }
+export const qwenStartMs = (env: NodeJS.ProcessEnv = process.env): number => positiveInt(env, QWEN_START_ENV, QWEN_START_MS);
 export const qwenStallMs = (env: NodeJS.ProcessEnv = process.env): number => positiveInt(env, QWEN_STALL_ENV, QWEN_STALL_MS);
 export const qwenBreakerN = (env: NodeJS.ProcessEnv = process.env): number => positiveInt(env, QWEN_BREAKER_N_ENV, QWEN_BREAKER_N);
 export const qwenBreakerMin = (env: NodeJS.ProcessEnv = process.env): number => positiveInt(env, QWEN_BREAKER_MIN_ENV, QWEN_BREAKER_MIN);
@@ -79,8 +89,9 @@ export const qwenBreakerMin = (env: NodeJS.ProcessEnv = process.env): number => 
 export function describeQwenFallbackAtStartup(env: NodeJS.ProcessEnv = process.env): string[] {
     if (!qwenFallbackEnabled(env)) return ['[Main] qwen fallback: off'];
     const how = env[QWEN_FALLBACK_ENV]?.trim() === '1' ? { on: 'on', flag: `${QWEN_FALLBACK_ENV}=1` } : { on: 'on (default)', flag: `${QWEN_FALLBACK_ENV} (default)` };
+    if (qwenStartMs(env) > qwenStallMs(env)) throw new Error(`${QWEN_START_ENV}=${qwenStartMs(env)} is after ${QWEN_STALL_ENV}=${qwenStallMs(env)}; the backup must not start after the breaker's stall mark`);
     return [
-        `[Main] qwen fallback: ${how.on} model=${qwenFallbackModel(env)} stall=${qwenStallMs(env)} first-token=${QWEN_FIRST_TOKEN_MS} breaker=${qwenBreakerN(env)}/${qwenBreakerMin(env)}min`,
+        `[Main] qwen fallback: ${how.on} model=${qwenFallbackModel(env)} start=${qwenStartMs(env)} stall=${qwenStallMs(env)} first-token=${QWEN_FIRST_TOKEN_MS} breaker=${qwenBreakerN(env)}/${qwenBreakerMin(env)}min`,
         `[Main] qwen shadow: disabled (${how.flag})`,
     ];
 }

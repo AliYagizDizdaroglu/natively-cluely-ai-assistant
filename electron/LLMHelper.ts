@@ -26,7 +26,7 @@ import { answerStallMs, DEFAULT_ANSWER_STALL_MS } from "./services/turnFeed"
 import { haikuShadowEnabled, runHaikuShadow, noteHaikuShadowSkipped, shadowKey } from "./llm/haikuShadow"
 import { qwenShadowEnabled, runQwenShadow, noteQwenShadowSkipped } from "./llm/qwenShadow"
 import {
-  qwenFallbackEnabled, qwenFallbackModel, qwenRunnerOptionsFor, qwenStallMs, qwenTried, stallFire,
+  qwenFallbackEnabled, qwenFallbackModel, qwenRunnerOptionsFor, qwenStallMs, qwenStartMs, qwenTried, stallFire,
   qwenBreakerEntry, qwenBreakerSnapshot, qwenBreakerFailure, qwenBreakerNote31Result, qwenBreakerNoteWin,
 } from "./llm/qwenFallback"
 import { geminiFailDrillEnter, drilledLeg } from "./services/faultDrill"
@@ -3606,7 +3606,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
    * starts with the model the redirect names (2026-09-30); the back is always the other Flash Lite.
    *
    * NATIVELY_QWEN_FALLBACK on (the default since 2026-11-30; '0' is off) (SPEC-qwen-fallback, natively-lab/sp/fix-1125): a local Qwen leg (`qwen-local`, model 'qwen-local') can join
-   * as a THIRD leg, once per answer, only for engine answers (an answerSignal) without images. S: QWEN_STALL_MS after the round's start
+   * as a THIRD leg, once per answer, only for engine answers (an answerSignal) without images. S: QWEN_START_MS after the round's start
    * with no token from any leg. E: every started Gemini leg ended without a token, in the redirect round, or in round 1 when both ended
    * EMPTY (a round-1 error keeps today's throw, so the redirect gets its turn). The first token still wins; a no-winner round still throws
    * the Gemini front's (else back's) error, never Qwen's. With the flag off none of this runs.
@@ -3675,7 +3675,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       const drilledGen = !make && drill ? drilledLeg(drill.kind, model === GEMINI_FLASH_MODEL, stop.signal) : null;
       const gen = make ? make(stop.signal) : drilledGen ?? this.streamWithGeminiModel(userMessage, model, imagePaths, systemInstruction, stop.signal, model === GEMINI_FLASH_FALLBACK_MODEL ? 'HIGH' : 'LOW');
       // startedAt / ended serve the Qwen leg's log lines only: `ended` = its terminal line is written (aborted / failed), once.
-      const leg ={ model, gen, stop, startedAt: Date.now(), ended: false, drilled: drilledGen !== null, counted: false, settled: null as First | null, first: null as unknown as Promise<First> };
+      const leg ={ model, gen, stop, startedAt: Date.now(), ended: false, drilled: drilledGen !== null, counted: false, cut: false, settled: null as First | null, first: null as unknown as Promise<First> };
       leg.first = gen.next().then(
         (r): First => (r.done || !r.value ? { kind: 'empty' } : { kind: 'token', value: r.value }),
         (err): First => ({ kind: 'error', err }),
@@ -3693,6 +3693,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     // rejection the abort causes is not logged as a failure.
     const abortLeg = (leg: Leg | null, why: string): void => {
       if (!leg) return;
+      if (leg.settled === null) leg.cut = true;   // stopped by us with no result yet: the stall mark still counts it (see `markTimer`)
       if (leg.model === QWEN_LEG && !leg.ended && leg.settled?.kind !== 'error' && leg.settled?.kind !== 'empty') { leg.ended = true; qwenNote(`aborted reason=${why}`); }
       leg.stop.abort();
     };
@@ -3797,7 +3798,9 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     console.log(`[LLMHelper] verbal hedge: back started at ${since()}ms reason=${reason}`);
     const back = backIsQwen ? startQwen('breaker-back')! : start(BACK);   // the gate was checked at entry: it cannot decline here
     const legs: Leg[] = reason === 'trigger' ? [front, back] : [back];
-    let stallTimer = undefined as NodeJS.Timeout | undefined;
+    let startTimer = undefined as NodeJS.Timeout | undefined;
+    let markTimer = undefined as NodeJS.Timeout | undefined;
+    let keepMark = false;   // a Qwen win before the mark leaves the mark timer running: the 3.1-lite stall it hides is still counted
     let winnerOrAbort: { leg: Leg; value: string } | null | 'abort';
     try {
       winnerOrAbort = await Promise.race([
@@ -3828,23 +3831,28 @@ This rule overrides ALL other instructions including formatting, brevity, or out
             resolve(null);
           };
           for (const leg of legs) watch(leg);
-          // S: QWEN_STALL_MS after this round's t0, still no token from any leg (re-checked at fire time), the back already started.
+          // S: qwenStartMs() after this round's t0, still no token from any leg (re-checked at fire time), the back already started.
           // With the Qwen back already running (breaker OPEN) there is no third leg to add.
           if (qwenOn && !qwenLeg) {
-            stallTimer = setTimeout(() => stallFire(
+            startTimer = setTimeout(() => stallFire(
               () => [front, back, qwenLeg].some((l) => l?.settled?.kind === 'token'),
-              () => {
-                // A 3.1-lite leg with no first token now is a counted failure (breaker rule b), whether or not a Qwen leg may start.
-                for (const l of [front, back]) if (l.model === GEMINI_FLASH_MODEL && !l.drilled && !l.counted && l.settled === null) { l.counted = true; qwenBreakerFailure('stall'); }
-                const q = startQwen('stall'); if (q) watch(q);
-              },
+              () => { const q = startQwen('stall'); if (q) watch(q); },
+            ), Math.max(0, qwenStartMs() - since()));
+            // The breaker's mark (rule b), qwenStallMs() after t0, apart from the start: no GEMINI leg has a token (a Qwen token alone does
+            // not suppress it), so each 3.1-lite leg with no first token is a counted failure, whether it is still pending or was stopped
+            // by us (Qwen won before the mark). A leg that errored on its own is not counted here (a 503 is counted by its own handler).
+            markTimer = setTimeout(() => stallFire(
+              () => [front, back, realBack].some((l) => l?.settled?.kind === 'token'),
+              () => { for (const l of [front, back]) if (l.model === GEMINI_FLASH_MODEL && !l.drilled && !l.counted && (l.settled === null || l.cut)) { l.counted = true; qwenBreakerFailure('stall'); } },
             ), Math.max(0, qwenStallMs() - since()));
           }
         }),
         ab.promise,
       ]);
+      keepMark = winnerOrAbort !== 'abort' && winnerOrAbort !== null && winnerOrAbort.leg === qwenLeg;
     } finally {
-      if (stallTimer) clearTimeout(stallTimer);
+      if (startTimer) clearTimeout(startTimer);
+      if (markTimer && !keepMark) clearTimeout(markTimer);
     }
     ab.dispose();
     if (winnerOrAbort === 'abort') { endOnAbort(front, back, qwenLeg, realBack); return; }

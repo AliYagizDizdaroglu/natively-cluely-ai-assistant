@@ -21,7 +21,7 @@ import {
 
 const TECHNICAL = { intent: 'general', confidence: 0.9, answerShape: '' } as any;
 const MSG = 'How would you shard this?';
-const ENV = ['NATIVELY_VERBAL_HEDGE', 'NATIVELY_VERBAL_HEDGE_TRIGGER_MS', 'NATIVELY_QWEN_FALLBACK', 'NATIVELY_QWEN_SHADOW', 'NATIVELY_QWEN_STALL_MS', 'NATIVELY_GEMINI_THINKING_LEVEL', 'NATIVELY_VERBAL_PRIMARY_MODEL'];
+const ENV = ['NATIVELY_VERBAL_HEDGE', 'NATIVELY_VERBAL_HEDGE_TRIGGER_MS', 'NATIVELY_QWEN_FALLBACK', 'NATIVELY_QWEN_SHADOW', 'NATIVELY_QWEN_START_MS', 'NATIVELY_QWEN_STALL_MS', 'NATIVELY_GEMINI_THINKING_LEVEL', 'NATIVELY_VERBAL_PRIMARY_MODEL'];
 const saved = Object.fromEntries(ENV.map((k) => [k, process.env[k]]));
 let cons: ReturnType<typeof captureConsole>;
 
@@ -30,6 +30,9 @@ beforeEach(() => {
     vi.setSystemTime(new Date('2026-11-25T00:00:00Z'));
     for (const k of ENV) delete process.env[k];
     process.env.NATIVELY_QWEN_FALLBACK = '1';
+    // fix-1202: Qwen's default start moved to 6 s. The tests below that are about something else keep the 10 s start (= the mark); the
+    // 'start 6 s, mark 10 s' describe at the end of the file removes this pin.
+    process.env.NATIVELY_QWEN_START_MS = '10000';
     resetSdk(); resetOllama();
     vi.stubGlobal('fetch', ollamaFetch);
     cons = captureConsole();
@@ -96,8 +99,9 @@ describe('T2: S, both Gemini legs stall', () => {
         expect(chatCalls().length).toBe(1);
         expect(has(/qwen leg: first token at 10000ms \(leg 0ms\)$/)).toBe(true);
     });   // mutation: no S timer, or Qwen not added to the race
-    it('the stall time is the constant, and NATIVELY_QWEN_STALL_MS moves it', async () => {
+    it('the start time is the constant, and NATIVELY_QWEN_START_MS moves it (the mark, NATIVELY_QWEN_STALL_MS, only counts)', async () => {
         expect(QWEN_STALL_MS).toBe(10000);
+        process.env.NATIVELY_QWEN_START_MS = '4000';
         process.env.NATIVELY_QWEN_STALL_MS = '4000';
         const h = await runHedge({ sdk: ['stall', 'stall'], ollama: [{ pieces: ['Qwen answered.'] }] });
         expect(has(/qwen leg: start reason=stall round=first model=\S+ at 4000ms$/)).toBe(true);
@@ -273,6 +277,85 @@ describe('gates', () => {
         expect(chatCalls().length).toBe(0);
         expect(lines().filter((l) => /qwen leg: skipped reason=images want=stall$/.test(l)).length).toBe(1);
         expect(spoken(h.chunks)).toBe('Gemini at twelve.');
+    });
+});
+
+// fix-1202 (user ruling 2026-12-02): Qwen starts at 6 s; the breaker's stall mark stays at 10 s. Defaults: no START override here.
+describe('start 6 s, mark 10 s', () => {
+    const MARK = /qwen breaker: 3\.1-lite failure \d+\/3 \(stall\)$/;
+    const marks = () => lines().filter((l) => MARK.test(l)).length;
+    beforeEach(() => { delete process.env.NATIVELY_QWEN_START_MS; });
+
+    it('(a) no token by 6 s: Qwen starts at 6000 (not at 5999) and no breaker failure is counted before 10 s', async () => {
+        const h = hedge({ sdk: ['stall', 'stall'], ollama: [{ delay: 60000, pieces: ['never'] }], capMs: 60000 });
+        await h.advance(5999);
+        expect(chatCalls().length).toBe(0);
+        expect(has(/qwen leg: start/)).toBe(false);
+        await h.advance(1);
+        expect(chatCalls().length).toBe(1);
+        expect(has(/qwen leg: start reason=stall round=first model=\S+ at 6000ms$/)).toBe(true);
+        await h.advance(3999);
+        expect(marks()).toBe(0);
+        await h.advance(1);
+        expect(marks()).toBe(1);
+        await h.advance(60000);
+        await h.finished;
+    });   // mutation: the start timer still at 10 s (chatCalls at 6000), or a failure counted in the 6 s callback (marks at 6000..9999)
+    it('(b) a 3.1-lite token at 7 s: Qwen started at 6 s and was aborted like a losing leg; no failure is ever counted', async () => {
+        const h = await runHedge({ sdk: ['stall', { delay: 4500, chunks: ['Back at seven.'] }], ollama: [{ delay: 60000, pieces: ['never'] }] }, 20000);
+        expect(has(/qwen leg: start reason=stall round=first model=\S+ at 6000ms$/)).toBe(true);
+        expect(has(/qwen leg: aborted reason=lost$/)).toBe(true);
+        expect(chatCalls()[0].signal!.aborted).toBe(true);
+        expect(has(/verbal hedge: won by gemini-3\.1-flash-lite at 7000ms; other=aborted$/)).toBe(true);
+        expect(spoken(h.chunks)).toBe('Back at seven.');
+        expect(marks()).toBe(0);
+        expect(has(/3\.1-lite failure/)).toBe(false);
+    });   // mutation: a failure counted when Qwen starts at 6 s
+    it('(c) Qwen wins at 9 s with no Gemini token: the 3.1-lite stall is still counted, once, at 10 s', async () => {
+        const h = hedge({ sdk: ['stall', 'stall'], ollama: [{ delay: 3000, pieces: ['Qwen at nine.'] }], capMs: 60000 });
+        await h.advance(9000);
+        expect(has(/verbal hedge: won by qwen-local at 9000ms; other=aborted$/)).toBe(true);
+        expect(marks()).toBe(0);
+        await h.advance(999);
+        expect(marks()).toBe(0);
+        await h.advance(1);
+        expect(marks()).toBe(1);
+        await h.advance(30000);
+        await h.finished;
+        expect(marks()).toBe(1);
+        expect(spoken(h.chunks)).toBe('Qwen at nine.');
+    });   // mutation: the mark timer cleared when Qwen wins (0 failures), or counted at 6 s (failure before 10 s)
+    it('(c2) a 3.1-lite leg that produced a token is not counted when Qwen wins earlier; a Qwen win at once (6 s) still counts the stalled one', async () => {
+        const h = await runHedge({ sdk: ['stall', 'stall'], ollama: [{ pieces: ['Qwen at six.'] }] }, 20000);
+        expect(has(/verbal hedge: won by qwen-local at 6000ms; other=aborted$/)).toBe(true);
+        expect(marks()).toBe(1);
+        expect(spoken(h.chunks)).toBe('Qwen at six.');
+    });
+    it('(d) no token from anyone until 10 s: exactly the one failure today counts (the 3.1 back; the 3.5 front is not counted)', async () => {
+        const h = await runHedge({ sdk: ['stall', 'stall'], ollama: [{ delay: 60000, pieces: ['never'] }], capMs: 20000 }, 21000);
+        expect(h.state.error).toBeInstanceOf(AnswerTimeoutError);
+        expect(marks()).toBe(1);
+        expect(has(/3\.1-lite failure 1\/3 \(stall\)$/)).toBe(true);
+    });
+    it('(d2) a Gemini token at 8 s from the 3.5 front (Qwen already started at 6 s): no failure', async () => {
+        const a = await runHedge({ sdk: [{ delay: 8000, chunks: ['Front at eight.'] }, 'stall'], ollama: [{ delay: 60000, pieces: ['never'] }] }, 20000);
+        expect(spoken(a.chunks)).toBe('Front at eight.');
+        expect(marks()).toBe(0);
+    });
+    it('(e) NATIVELY_QWEN_START_MS=10000 reproduces today: start and mark both at 10 s, one Qwen leg, one failure', async () => {
+        process.env.NATIVELY_QWEN_START_MS = '10000';
+        const h = hedge({ sdk: ['stall', 'stall'], ollama: [{ delay: 60000, pieces: ['never'] }], capMs: 60000 });
+        await h.advance(9999);
+        expect(chatCalls().length).toBe(0);
+        expect(marks()).toBe(0);
+        await h.advance(1);
+        expect(chatCalls().length).toBe(1);
+        expect(has(/qwen leg: start reason=stall round=first model=\S+ at 10000ms$/)).toBe(true);
+        expect(marks()).toBe(1);
+        await h.advance(60000);
+        await h.finished;
+        expect(chatCalls().length).toBe(1);
+        expect(marks()).toBe(1);
     });
 });
 
