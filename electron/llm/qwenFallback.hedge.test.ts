@@ -332,10 +332,25 @@ describe('start 6 s, mark 10 s', () => {
         expect(spoken(h.chunks)).toBe('Qwen at six.');
     });
     it('(d) no token from anyone until 10 s: exactly the one failure today counts (the 3.1 back; the 3.5 front is not counted)', async () => {
-        const h = await runHedge({ sdk: ['stall', 'stall'], ollama: [{ delay: 60000, pieces: ['never'] }], capMs: 20000 }, 21000);
+        const h = hedge({ sdk: ['stall', 'stall'], ollama: [{ delay: 60000, pieces: ['never'] }], capMs: 20000 });
+        await h.advance(9999);
+        expect(marks()).toBe(0);
+        await h.advance(1);
+        expect(marks()).toBe(1);
+        await h.advance(11000);
+        await h.finished;
         expect(h.state.error).toBeInstanceOf(AnswerTimeoutError);
         expect(marks()).toBe(1);
         expect(has(/3\.1-lite failure 1\/3 \(stall\)$/)).toBe(true);
+    });
+    it('(f) no token and the whole answer aborted at 8 s, no Qwen winner: no failure is counted at or after 10 s', async () => {
+        const h = hedge({ sdk: ['stall', 'stall'], ollama: [{ delay: 60000, pieces: ['never'] }], capMs: 60000 });
+        await h.advance(8000);
+        h.ctl.abort();
+        await h.advance(20000);
+        await h.finished;
+        expect(marks()).toBe(0);
+        expect(has(/3\.1-lite failure/)).toBe(false);
     });
     it('(d2) a Gemini token at 8 s from the 3.5 front (Qwen already started at 6 s): no failure', async () => {
         const a = await runHedge({ sdk: [{ delay: 8000, chunks: ['Front at eight.'] }, 'stall'], ollama: [{ delay: 60000, pieces: ['never'] }] }, 20000);

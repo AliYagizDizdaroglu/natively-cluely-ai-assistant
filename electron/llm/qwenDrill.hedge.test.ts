@@ -18,7 +18,7 @@ import { plan, resetSdk, sdkModels, generateContentStream, captureConsole, ollam
 
 const TECHNICAL = { intent: 'general', confidence: 0.9, answerShape: '' } as any;
 const MSG = 'How would you shard this?';
-const ENV = ['NATIVELY_VERBAL_HEDGE', 'NATIVELY_VERBAL_HEDGE_TRIGGER_MS', 'NATIVELY_QWEN_FALLBACK', 'NATIVELY_QWEN_SHADOW', 'NATIVELY_QWEN_BREAKER_N', 'NATIVELY_QWEN_BREAKER_MIN', 'NATIVELY_QWEN_STALL_MS', 'NATIVELY_GEMINI_THINKING_LEVEL', 'NATIVELY_VERBAL_PRIMARY_MODEL'];
+const ENV = ['NATIVELY_VERBAL_HEDGE', 'NATIVELY_VERBAL_HEDGE_TRIGGER_MS', 'NATIVELY_QWEN_FALLBACK', 'NATIVELY_QWEN_SHADOW', 'NATIVELY_QWEN_BREAKER_N', 'NATIVELY_QWEN_BREAKER_MIN', 'NATIVELY_QWEN_START_MS', 'NATIVELY_QWEN_STALL_MS', 'NATIVELY_GEMINI_THINKING_LEVEL', 'NATIVELY_VERBAL_PRIMARY_MODEL'];
 const saved = Object.fromEntries(ENV.map((k) => [k, process.env[k]]));
 let cons: ReturnType<typeof captureConsole>;
 beforeEach(() => {
