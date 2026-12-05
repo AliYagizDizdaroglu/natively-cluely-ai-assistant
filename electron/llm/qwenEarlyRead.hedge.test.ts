@@ -293,6 +293,13 @@ describe('(g) fire-time skips: each logs its reason and sends no early read', ()
         expect(skips()).toEqual(['won']);
         expect(earlyCalls().length).toBe(0);
     });   // mutation: the won check dropped
+    it('won (the race winner): the front fails at 100 and the back wins at 500, before the 1000 ms timer', async () => {
+        const h = await runHedge({ sdk: [{ delay: 100, failWith: '503' }, { delay: 400, chunks: ['Back.'] }], ollama: [READ] }, 2000);
+        expect(spoken(h.chunks)).toBe('Back.');
+        expect(has(/verbal hedge: won by \S+ at 500ms/)).toBe(true);
+        expect(skips()).toEqual(['won']);
+        expect(earlyCalls().length).toBe(0);
+    });   // mutation: delete the roundOutcome = 'won' line after the race
     it('round-failed: both legs fail at 300 (the front at 300, the back at ~600), so the round ends before 1000', async () => {
         const h = await runHedge({ sdk: [{ delay: 300, failWith: 'x' }, { delay: 300, failWith: 'x' }], ollama: [READ] }, 2000);
         expect(h.state.error).not.toBeNull();
