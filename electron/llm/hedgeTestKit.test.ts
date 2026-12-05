@@ -22,7 +22,7 @@ describe('sdkCallTimes', () => {
     it('(b) holds the fake time of each SDK call, taken when the call is made (also for a delayed failing step); resetSdk() empties it', async () => {
         plan.push({ delay: 100, failWith: 'boom' }, ['ok']);
         vi.setSystemTime(T);
-        const first = generateContentStream({ model: 'm' }).catch(() => undefined);
+        const first = generateContentStream({ model: 'm' }).catch((): void => { /* the planned failure */ });
         await vi.advanceTimersByTimeAsync(250);
         await first;
         await generateContentStream({ model: 'm' });

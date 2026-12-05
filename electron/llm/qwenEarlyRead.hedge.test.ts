@@ -148,7 +148,7 @@ describe('(b) byte identity in situ (stall-stall, flag on)', () => {
 describe('(c) never abort', () => {
     // The read is sent at 1000 and planned delay 3000, so it is done at 4000.
     const READ3 = (): OllamaStep => ({ delay: 3000, pieces: ['x'] });
-    const never = async (h: { advance: (ms: number) => Promise<void> }, elapsed = 1500, doneAt = 4000) => {
+    const never = async (h: { advance: (ms: number) => Promise<unknown> }, elapsed = 1500, doneAt = 4000) => {
         await h.advance(doneAt - elapsed - 1);   // callers have already advanced `elapsed` (default 1500)
         expect(has(/qwen early-read: done/)).toBe(false);
         await h.advance(1);
