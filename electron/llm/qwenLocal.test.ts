@@ -1,7 +1,7 @@
 // ollamaChatStream (Task 1): the request, T16 (never yields ''), and the unit level of T6/T7/T8 (deadline armed, cleared at the first
 // piece, fetch aborted in finally).
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { ollamaChatStream, QwenDeadlineError, QwenTotalTimeoutError } from './qwenLocal';
+import { ollamaChatStream, qwenChatBody, QwenDeadlineError, QwenTotalTimeoutError } from './qwenLocal';
 import { OPTIONS, OLLAMA_CHAT } from './qwenShadow';
 import { ollamaFetch, ollamaPlan, ollamaCalls, resetOllama, chatCalls } from './hedgeTestKit';
 
@@ -22,6 +22,26 @@ describe('ollamaChatStream request', () => {
             model: 'm:tag', stream: true, think: false, keep_alive: -1, options: OPTIONS,
             messages: [{ role: 'system', content: 'SYS' }, { role: 'user', content: 'USER' }],
         });
+    });
+});
+
+// er-1205 Task 1: ONE body builder, shared by the leg and the early read. numPredict is the only thing a caller may change.
+describe('qwenChatBody', () => {
+    const REQ = { model: 'm:tag', systemInstruction: 'SYS', userMessage: 'USER' };
+    it("(a) is today's exact string, in today's key order", () => {
+        expect(qwenChatBody(REQ)).toBe(
+            '{"model":"m:tag","stream":true,"think":false,"keep_alive":-1,"options":{"temperature":0.7,"top_p":0.8,"top_k":20,"presence_penalty":1.5,"num_ctx":16384,"num_batch":2048,"num_predict":1024},"messages":[{"role":"system","content":"SYS"},{"role":"user","content":"USER"}]}');
+    });   // mutation: num_predict moved last, or keep_alive changed
+    it('(b) with numPredict 1 differs from the full body only in that one value, which occurs once', () => {
+        const full = qwenChatBody(REQ);
+        expect(full.split('"num_predict":1024').length - 1).toBe(1);
+        expect(qwenChatBody(REQ, 1)).toBe(full.replace('"num_predict":1024', '"num_predict":1'));
+        expect(qwenChatBody(REQ, 1)).not.toBe(full);
+    });
+    it('(c) ollamaChatStream posts exactly qwenChatBody(args), byte for byte', async () => {
+        ollamaPlan.push({ pieces: ['Hi'] });
+        await collect(run());
+        expect(chatCalls()[0].raw).toBe(qwenChatBody(ARGS));
     });
 });
 

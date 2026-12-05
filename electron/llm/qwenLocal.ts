@@ -30,6 +30,16 @@ export type OllamaChatArgs = {
     fetchImpl?: typeof fetch;
 };
 
+export type QwenChatReq = { model: string; systemInstruction: string; userMessage: string };
+
+/** The exact body of every Qwen /api/chat request the hedge sends (the leg and the early read). numPredict is the ONLY thing a caller may change. */
+export function qwenChatBody(r: QwenChatReq, numPredict: number = OPTIONS.num_predict): string {
+    return JSON.stringify({
+        model: r.model, stream: true, think: false, keep_alive: -1, options: { ...OPTIONS, num_predict: numPredict },
+        messages: [{ role: 'system', content: r.systemInstruction }, { role: 'user', content: r.userMessage }],
+    });
+}
+
 /**
  * One streamed Ollama chat on the hedge's two strings: the shadow's endpoint and sampling, thinking off, the model held for the meeting
  * (keep_alive -1). Yields only non-empty pieces (the done line carries empty content). The first-token deadline is cleared at the
@@ -53,10 +63,7 @@ export async function* ollamaChatStream(a: OllamaChatArgs): AsyncGenerator<strin
     try {
         const res = await fetchImpl(OLLAMA_CHAT, {
             method: 'POST', signal: ctl.signal, headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-                model: a.model, stream: true, think: false, keep_alive: -1, options: OPTIONS,
-                messages: [{ role: 'system', content: a.systemInstruction }, { role: 'user', content: a.userMessage }],
-            }),
+            body: qwenChatBody(a),
         });
         if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
         const reader = res.body.getReader(), dec = new TextDecoder();
