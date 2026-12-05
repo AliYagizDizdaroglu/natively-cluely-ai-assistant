@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { OLLAMA_CHAT } from './qwenShadow';
-import { QWEN_EARLY_READ_TIMEOUT_MS } from './qwenFallback';
+import { QWEN_EARLY_READ_TIMEOUT_MS, qwenMeetingEpoch } from './qwenFallback';
 import { qwenChatBody, type QwenChatReq } from './qwenLocal';
 
 /**
@@ -15,7 +15,7 @@ const globalFetch: typeof fetch = (...a) => globalThis.fetch(...a);   // looked 
 const elog = (msg: string) => console.log(`[LLMHelper] qwen early-read: ${msg}`);
 
 let busy = false;
-let last: { sig: string; state: 'pending' | 'hit' | 'none' } | null = null;
+let last: { sig: string; state: 'pending' | 'hit' | 'none'; epoch: number } | null = null;
 let activeTimer: ReturnType<typeof setTimeout> | null = null;
 
 /** The first 12 hex of sha256 of the read's exact body. Equal for a read and the leg that follows it iff their model and both strings are equal. */
@@ -27,7 +27,7 @@ export function noteQwenEarlyReadSkipped(reason: string): void {
 
 /** hit: the last read has this sig and finished ok; pending: it has this sig and is in flight; none: anything else. */
 export function qwenEarlyReadStatus(sig: string): 'hit' | 'pending' | 'none' {
-    return last && last.sig === sig ? last.state : 'none';
+    return last && last.sig === sig && last.epoch === qwenMeetingEpoch() ? last.state : 'none';
 }
 
 export function resetQwenEarlyReadForTest(): void {
@@ -39,7 +39,8 @@ export async function sendQwenEarlyRead(r: QwenChatReq, round: string, sinceMs: 
     if (busy) { noteQwenEarlyReadSkipped('busy'); return; }
     busy = true;
     const sig = qwenEarlyReadSig(r);
-    last = { sig, state: 'pending' };
+    const epoch = qwenMeetingEpoch();
+    last = { sig, state: 'pending', epoch };
     elog(`sent sig=${sig} round=${round} at ${sinceMs}ms`);
     const t0 = Date.now();
     const ctl = new AbortController();   // private: linked to nothing; only the timer below aborts it
@@ -79,7 +80,7 @@ export async function sendQwenEarlyRead(r: QwenChatReq, round: string, sinceMs: 
         clearTimeout(timer);
         if (activeTimer === timer) activeTimer = null;
         busy = false;
-        last = { sig, state: ok ? 'hit' : 'none' };
+        last = { sig, state: ok ? 'hit' : 'none', epoch };
     }
     const line = `done ms=${Date.now() - t0} ok=${ok}${ok ? figures : ''}${err ? ` err=${err.slice(0, 160)}` : ''}`;
     if (ok) elog(line); else console.warn(`[LLMHelper] qwen early-read: ${line}`);

@@ -4,7 +4,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createHash } from 'node:crypto';
 import { sendQwenEarlyRead, noteQwenEarlyReadSkipped, qwenEarlyReadSig, qwenEarlyReadStatus, resetQwenEarlyReadForTest } from './qwenEarlyRead';
 import { qwenChatBody } from './qwenLocal';
-import { QWEN_EARLY_READ_TIMEOUT_MS } from './qwenFallback';
+import { QWEN_EARLY_READ_TIMEOUT_MS, qwenMeetingStart, qwenMeetingEnd } from './qwenFallback';
 import { ollamaFetch, ollamaPlan, resetOllama, chatCalls, captureConsole } from './hedgeTestKit';
 
 const REQ = { model: 'm:tag', systemInstruction: 'SECRET-SYSTEM-TEXT', userMessage: 'SECRET-USER-TEXT' };
@@ -93,6 +93,21 @@ describe('(c) failures: read to the end, never throw, never abort', () => {
         await send();
         expect(chatCalls().length).toBe(2);
     });   // mutation: throw inside the loop and abort() in finally (a copy of ollamaChatStream)
+});
+
+describe('(a2) the status does not outlive its meeting', () => {
+    const ON = { NATIVELY_QWEN_FALLBACK: '1' };
+    it('a hit is none after qwenMeetingEnd (the model was released), and after a new qwenMeetingStart', async () => {
+        ollamaPlan.push({ pieces: ['x'] }, { pieces: ['y'] });
+        await send();
+        expect(qwenEarlyReadStatus(SIG)).toBe('hit');
+        await qwenMeetingEnd(ON, F);
+        expect(qwenEarlyReadStatus(SIG)).toBe('none');
+        await send();
+        expect(qwenEarlyReadStatus(SIG)).toBe('hit');
+        await qwenMeetingStart(ON, F);
+        expect(qwenEarlyReadStatus(SIG)).toBe('none');
+    });   // mutation: the status ignores the meeting epoch
 });
 
 describe('(c2) a body that ends without a done line is a failure', () => {

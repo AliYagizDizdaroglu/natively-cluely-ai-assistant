@@ -229,6 +229,8 @@ let warmCtl: AbortController | null = null;
 // fallback off ('0') nothing changes. warmOk: the LAST warm-up of this meeting logged `qwen warm: ok`.
 let meetingOpen = false;
 let warmOk = false;
+let meetingEpoch = 0;   // bumped at every meeting start and end: a read's status belongs to the meeting that made it (the end releases the model)
+export const qwenMeetingEpoch = (): number => meetingEpoch;
 /** True between qwenMeetingStart and qwenMeetingEnd (quit goes through qwenMeetingEnd). */
 export const qwenMeetingOpen = (): boolean => meetingOpen;
 /** The meeting-start warm-up is still in flight. */
@@ -273,13 +275,13 @@ export async function releaseQwen(env: NodeJS.ProcessEnv = process.env, fetchImp
 export function qwenMeetingStart(env: NodeJS.ProcessEnv = process.env, fetchImpl?: typeof fetch): Promise<void> | void {
     if (!qwenFallbackEnabled(env)) return;
     qwenBreakerReset();
-    meetingOpen = true; warmOk = false;   // before the warm-up is sent
+    meetingOpen = true; warmOk = false; meetingEpoch++;   // before the warm-up is sent
     return warmQwen(env, fetchImpl);
 }
 /** endMeeting: with the fallback off ('0'), nothing at all. */
 export function qwenMeetingEnd(env: NodeJS.ProcessEnv = process.env, fetchImpl?: typeof fetch): Promise<void> | void {
     if (!qwenFallbackEnabled(env)) return;
-    meetingOpen = false; warmOk = false;
+    meetingOpen = false; warmOk = false; meetingEpoch++;
     warmCtl?.abort();   // before the release: a warm-up still loading must not outlive it
     qwenBreakerWindowAtEnd();
     return releaseQwen(env, fetchImpl);
