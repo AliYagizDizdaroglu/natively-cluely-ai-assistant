@@ -71,6 +71,7 @@ export async function sendQwenEarlyRead(r: QwenChatReq, round: string, sinceMs: 
                 while ((i = buf.indexOf('\n')) >= 0) { line(buf.slice(0, i)); buf = buf.slice(i + 1); }
             }
             line(buf);
+            if (ok && !figures) { ok = false; err = 'no done line'; }   // a clean end always carries the done line; none = a truncated stream
         }
     } catch (e) {
         ok = false; err = (e as Error)?.message ?? String(e);

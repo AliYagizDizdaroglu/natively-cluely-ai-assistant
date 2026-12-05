@@ -95,6 +95,17 @@ describe('(c) failures: read to the end, never throw, never abort', () => {
     });   // mutation: throw inside the loop and abort() in finally (a copy of ollamaChatStream)
 });
 
+describe('(c2) a body that ends without a done line is a failure', () => {
+    it('ok=false err=no done line, status none, resolves, busy cleared', async () => {
+        ollamaPlan.push({ pieces: ['x'], done: false }, { pieces: ['y'] });
+        await expect(send()).resolves.toBeUndefined();
+        expect(has(/done ms=0 ok=false err=no done line$/)).toBe(true);
+        expect(qwenEarlyReadStatus(SIG)).toBe('none');
+        await send();
+        expect(chatCalls().length).toBe(2);
+    });   // mutation: drop the no-done-line check
+});
+
 describe('(d) the safety-net timeout', () => {
     it('a read that never ends is not aborted at 59 999 ms, is aborted at 60 000 ms, logs ok=false, and clears busy', async () => {
         expect(QWEN_EARLY_READ_TIMEOUT_MS).toBe(60_000);
