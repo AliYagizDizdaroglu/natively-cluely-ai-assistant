@@ -19,7 +19,10 @@ export type SdkStep =
     };
 
 export const plan: SdkStep[] = [];
+/** The fake-clock time (Date.now()) of each SDK call, taken as the call is made, before any await. Cleared by resetSdk. */
+export const sdkCallTimes: number[] = [];
 export const generateContentStream = vi.fn(async (params: { model: string; config?: { abortSignal?: AbortSignal; thinkingConfig?: { thinkingLevel?: string } } }) => {
+    sdkCallTimes.push(Date.now());
     const raw = plan[generateContentStream.mock.calls.length - 1] ?? ['unplanned call'];
     const step = raw === 'error' ? { failWith: 'got status: 503 Service Unavailable' } : raw === 'stall' ? { chunks: [], thenStall: true } : raw === 'empty' ? { chunks: [] } : Array.isArray(raw) ? { chunks: raw } : raw;
     const signal = params.config?.abortSignal;
@@ -58,6 +61,7 @@ export const sdkLevels = () => generateContentStream.mock.calls.map((c) => `${c[
 export function resetSdk(): void {
     generateContentStream.mockClear();
     plan.length = 0;
+    sdkCallTimes.length = 0;
 }
 
 // ---- Ollama over a stubbed fetch ----
@@ -65,17 +69,21 @@ export function resetSdk(): void {
 export type OllamaStep =
     | 'refused'                       // fetch rejects (ECONNREFUSED)
     | { status: number }              // non-200
-    | { delay?: number; pieces: string[]; pieceGap?: number; done?: boolean; error?: string; neverEnds?: boolean };
+    | {
+        delay?: number; pieces: string[]; pieceGap?: number; done?: boolean; error?: string; neverEnds?: boolean;
+        /** Lines emitted verbatim (each + '\n') after the pieces and before the done line, without closing: an error line or a malformed line followed by more. */
+        rawLines?: string[];
+    };
 
 export const ollamaPlan: OllamaStep[] = [];
-export type OllamaCall = { url: string; body: any; signal: AbortSignal | undefined; at: number };
+export type OllamaCall = { url: string; body: any; /** the request body string, unparsed */ raw: string | undefined; signal: AbortSignal | undefined; at: number };
 export const ollamaCalls: OllamaCall[] = [];
 
 export const ollamaFetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
     const u = String(url);
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     const signal = (init?.signal ?? undefined) as AbortSignal | undefined;
-    ollamaCalls.push({ url: u, body, signal, at: Date.now() });
+    ollamaCalls.push({ url: u, body, raw: init?.body ? String(init.body) : undefined, signal, at: Date.now() });
     const idx = ollamaCalls.filter((c) => c.url.endsWith('/api/chat')).length - 1;
     if (!u.endsWith('/api/chat')) return new Response('{}', { status: 200 });
     const step = ollamaPlan[idx] ?? { pieces: ['unplanned qwen'] };
@@ -92,6 +100,10 @@ export const ollamaFetch = vi.fn(async (url: string | URL | Request, init?: Requ
                 if (step.delay) await sleep(step.delay);
                 for (const p of step.pieces) {
                     c.enqueue(enc.encode(JSON.stringify({ message: { content: p } }) + '\n'));
+                    if (step.pieceGap) await sleep(step.pieceGap);
+                }
+                for (const l of step.rawLines ?? []) {
+                    c.enqueue(enc.encode(l + '\n'));
                     if (step.pieceGap) await sleep(step.pieceGap);
                 }
                 if (step.error) { c.enqueue(enc.encode(JSON.stringify({ error: step.error }) + '\n')); c.close(); return; }
