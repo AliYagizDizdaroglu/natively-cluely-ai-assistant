@@ -37,6 +37,26 @@ export const QWEN_WARMUP_TIMEOUT_MS = 240_000;
 export const QWEN_BREAKER_N = 3;
 export const QWEN_BREAKER_MIN = 10;
 
+// ---- The early read (NATIVELY_QWEN_EARLY_READ; er-1205 SPEC) ----
+export const QWEN_EARLY_READ_ENV = 'NATIVELY_QWEN_EARLY_READ';
+/**
+ * When, from a round's t0, the early read goes out. A constant, not an env variable (ruling F1). Provenance (er-1205 SPEC 2.1): the read takes
+ * p50 2.9 s cool and 3.2 s under Broadcast load, so one sent at 1 s is done by ~4-4.5 s, before the 6 s stall start; round-1 failures faster
+ * than 1 s (auth errors, early 503s) never send a read for strings the next round will not use; answers Gemini wins inside 1 s cost no GPU;
+ * a breaker-back real leg at 2.5 s then overlaps a read started 1.5 s earlier (the spike's +1 s overlap case still saved ~0.8 s).
+ */
+export const QWEN_EARLY_READ_DELAY_MS = 1000;
+/** The early read's only abort: its safety-net timer. The bound on a whole Qwen request already used by the leg (QWEN_TOTAL_MS). */
+export const QWEN_EARLY_READ_TIMEOUT_MS = QWEN_TOTAL_MS;
+
+/** Unset, empty or '0' is off (DEFAULT OFF); '1' is on; anything else is refused (a typo must not fly silently, on or off). */
+export function qwenEarlyReadEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+    const raw = env[QWEN_EARLY_READ_ENV]?.trim();
+    if (!raw || raw === '0') return false;
+    if (raw === '1') return true;
+    throw new Error(`${QWEN_EARLY_READ_ENV}="${raw}" is not "1" (on) or "0"/unset (off); a typo must not fly silently on or off`);
+}
+
 /** One Qwen leg per answer, of any kind (stall, both-failed, breaker-back); keyed by the answer's own signal. */
 export const qwenTried: WeakSet<AbortSignal> = new WeakSet();
 
@@ -87,12 +107,14 @@ export const qwenBreakerMin = (env: NodeJS.ProcessEnv = process.env): number => 
  * the GPU), and the line saying so is logged even when the shadow flag is empty.
  */
 export function describeQwenFallbackAtStartup(env: NodeJS.ProcessEnv = process.env): string[] {
+    const earlyOn = qwenEarlyReadEnabled(env);   // validated first: a junk value refuses the start even with the fallback off
     if (!qwenFallbackEnabled(env)) return ['[Main] qwen fallback: off'];
     const how = env[QWEN_FALLBACK_ENV]?.trim() === '1' ? { on: 'on', flag: `${QWEN_FALLBACK_ENV}=1` } : { on: 'on (default)', flag: `${QWEN_FALLBACK_ENV} (default)` };
     if (qwenStartMs(env) > qwenStallMs(env)) throw new Error(`${QWEN_START_ENV}=${qwenStartMs(env)} is after ${QWEN_STALL_ENV}=${qwenStallMs(env)}; the backup must not start after the breaker's stall mark`);
     return [
         `[Main] qwen fallback: ${how.on} model=${qwenFallbackModel(env)} start=${qwenStartMs(env)} stall=${qwenStallMs(env)} first-token=${QWEN_FIRST_TOKEN_MS} breaker=${qwenBreakerN(env)}/${qwenBreakerMin(env)}min`,
         `[Main] qwen shadow: disabled (${how.flag})`,
+        `[Main] qwen early read: ${earlyOn ? `on (${QWEN_EARLY_READ_ENV}=1)` : env[QWEN_EARLY_READ_ENV]?.trim() === '0' ? `off (${QWEN_EARLY_READ_ENV}=0)` : 'off (default)'}`,
     ];
 }
 
@@ -203,6 +225,16 @@ async function ollamaPost(path: string, body: unknown, timeoutMs: number, fetchI
 // The warm-up in flight, if any. A cold load takes minutes (spike SP1: 228 s); the meeting may end first, and a release that races a
 // still-loading model would leave it held forever. Aborting a cold load cancels it (spike SP1), so endMeeting aborts this first.
 let warmCtl: AbortController | null = null;
+// Meeting state the early read checks at fire time (er-1205 SPEC 2.7). Set only inside the flag-on meeting calls below, so with the
+// fallback off ('0') nothing changes. warmOk: the LAST warm-up of this meeting logged `qwen warm: ok`.
+let meetingOpen = false;
+let warmOk = false;
+/** True between qwenMeetingStart and qwenMeetingEnd (quit goes through qwenMeetingEnd). */
+export const qwenMeetingOpen = (): boolean => meetingOpen;
+/** The meeting-start warm-up is still in flight. */
+export const qwenWarming = (): boolean => warmCtl !== null;
+/** The last warm-up of the current meeting succeeded: false from the meeting start until its own success, and after a failure, a timeout or an abort. */
+export const qwenWarmOk = (): boolean => warmOk;
 
 /**
  * Ollama RELOADS a loaded model when a request's runner options (num_ctx, num_batch) differ from the runner's, and an aborted leg cancels
@@ -218,6 +250,7 @@ export async function warmQwen(env: NodeJS.ProcessEnv = process.env, fetchImpl: 
         const ps = await fetchImpl(`${OLLAMA_BASE}/api/ps`, { signal: mine.signal });
         const info = ps.ok ? (await ps.json() as { models?: Array<{ name?: string; model?: string; size_vram?: number }> }).models?.find((x) => x.name === model || x.model === model) : undefined;
         const vram = info?.size_vram ? `${Math.round(info.size_vram / 1048576)}` : 'unknown';
+        if (warmCtl === mine && !mine.signal.aborted) warmOk = true;   // a warm-up the meeting end aborted, or a newer meeting superseded, does not count
         console.log(`[LLMHelper] qwen warm: ok ${Date.now() - t0}ms vram=${vram}`);
     } catch (e) {
         console.warn(`[LLMHelper] qwen warm: failed ${((e as Error)?.message ?? String(e)).slice(0, 160)}`);
@@ -240,11 +273,13 @@ export async function releaseQwen(env: NodeJS.ProcessEnv = process.env, fetchImp
 export function qwenMeetingStart(env: NodeJS.ProcessEnv = process.env, fetchImpl?: typeof fetch): Promise<void> | void {
     if (!qwenFallbackEnabled(env)) return;
     qwenBreakerReset();
+    meetingOpen = true; warmOk = false;   // before the warm-up is sent
     return warmQwen(env, fetchImpl);
 }
 /** endMeeting: with the fallback off ('0'), nothing at all. */
 export function qwenMeetingEnd(env: NodeJS.ProcessEnv = process.env, fetchImpl?: typeof fetch): Promise<void> | void {
     if (!qwenFallbackEnabled(env)) return;
+    meetingOpen = false; warmOk = false;
     warmCtl?.abort();   // before the release: a warm-up still loading must not outlive it
     qwenBreakerWindowAtEnd();
     return releaseQwen(env, fetchImpl);

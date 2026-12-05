@@ -1,8 +1,9 @@
 // T21 (SPEC-qwen-fallback): the flag parser, the startup lines, the shadow rule, and the constants with their provenance.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
     QWEN_FALLBACK_ENV, QWEN_FIRST_TOKEN_MS, QWEN_START_MS, QWEN_STALL_MS, QWEN_WARMUP_TIMEOUT_MS,
     qwenFallbackEnabled, qwenFallbackModel, qwenStartMs, qwenStallMs, qwenBreakerN, qwenBreakerMin, describeQwenFallbackAtStartup, qwenTried,
+    QWEN_EARLY_READ_ENV, QWEN_EARLY_READ_DELAY_MS, QWEN_EARLY_READ_TIMEOUT_MS, QWEN_TOTAL_MS, qwenEarlyReadEnabled,
 } from './qwenFallback';
 import { qwenShadowEnabled, QWEN_SHADOW_DEFAULT_MODEL, QWEN_SHADOW_ENV } from './qwenShadow';
 
@@ -57,16 +58,18 @@ describe('describeQwenFallbackAtStartup (T21)', () => {
         const dflt = [
             `[Main] qwen fallback: on (default) model=${QWEN_SHADOW_DEFAULT_MODEL} start=6000 stall=10000 first-token=8333 breaker=3/10min`,
             '[Main] qwen shadow: disabled (NATIVELY_QWEN_FALLBACK (default))',
+            '[Main] qwen early read: off (default)',
         ];
         expect(describeQwenFallbackAtStartup({})).toEqual(dflt);
         expect(describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: '' })).toEqual(dflt);
-        expect(on.join(' ')).not.toMatch(/default/);   // an explicit '1' keeps today's text
+        expect(on.slice(0, 2).join(' ')).not.toMatch(/default/);   // an explicit '1' keeps today's text (the third, early-read line says "off (default)")
     });
     it('on: the line with every constant, then the shadow-disabled line (also when the shadow flag is empty)', () => {
         const lines = describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: '1' });
         expect(lines).toEqual([
             `[Main] qwen fallback: on model=${QWEN_SHADOW_DEFAULT_MODEL} start=6000 stall=10000 first-token=8333 breaker=3/10min`,
             '[Main] qwen shadow: disabled (NATIVELY_QWEN_FALLBACK=1)',
+            '[Main] qwen early read: off (default)',
         ]);
         expect(describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: '1', [QWEN_SHADOW_ENV]: '1' })).toEqual(lines);
     });
@@ -120,5 +123,57 @@ describe('constants and overrides', () => {
         qwenTried.add(s);
         expect(qwenTried.has(s)).toBe(true);
         expect(qwenTried.has(new AbortController().signal)).toBe(false);
+    });
+});
+
+// er-1205 Task 2: the early-read flag, its constants, and its startup line.
+describe('qwenEarlyReadEnabled (er-1205 SPEC 2.6, default OFF)', () => {
+    it("is off for unset, empty, whitespace and '0' (also padded); on for '1' (also padded)", () => {
+        for (const v of [undefined, '', '  ', '0', ' 0 ']) expect(qwenEarlyReadEnabled(v === undefined ? {} : { [QWEN_EARLY_READ_ENV]: v })).toBe(false);
+        for (const v of ['1', ' 1 ']) expect(qwenEarlyReadEnabled({ [QWEN_EARLY_READ_ENV]: v })).toBe(true);
+    });
+    it('anything else throws, naming the variable and both accepted values (a typo must not fly silently)', () => {
+        for (const v of ['yes', 'true', '2', 'on', 'off', 'false']) {
+            expect(() => qwenEarlyReadEnabled({ [QWEN_EARLY_READ_ENV]: v })).toThrow(/NATIVELY_QWEN_EARLY_READ.*"1".*"0"/);
+        }
+    });
+});
+
+describe('the early-read constants (er-1205 SPEC 2.1, 2.3)', () => {
+    it('the delay is 1000 ms and the timeout is QWEN_TOTAL_MS (60 s)', () => {
+        expect(QWEN_EARLY_READ_DELAY_MS).toBe(1000);
+        expect(QWEN_EARLY_READ_TIMEOUT_MS).toBe(QWEN_TOTAL_MS);
+        expect(QWEN_EARLY_READ_TIMEOUT_MS).toBe(60_000);
+    });
+    it('no env variable moves either', async () => {
+        const saved = { d: process.env.NATIVELY_QWEN_EARLY_READ_DELAY_MS, t: process.env.NATIVELY_QWEN_EARLY_READ_TIMEOUT_MS };
+        process.env.NATIVELY_QWEN_EARLY_READ_DELAY_MS = '5';
+        process.env.NATIVELY_QWEN_EARLY_READ_TIMEOUT_MS = '5';
+        try {
+            vi.resetModules();
+            const fresh = await import('./qwenFallback');
+            expect(fresh.QWEN_EARLY_READ_DELAY_MS).toBe(1000);
+            expect(fresh.QWEN_EARLY_READ_TIMEOUT_MS).toBe(60_000);
+        } finally {
+            if (saved.d === undefined) delete process.env.NATIVELY_QWEN_EARLY_READ_DELAY_MS; else process.env.NATIVELY_QWEN_EARLY_READ_DELAY_MS = saved.d;
+            if (saved.t === undefined) delete process.env.NATIVELY_QWEN_EARLY_READ_TIMEOUT_MS; else process.env.NATIVELY_QWEN_EARLY_READ_TIMEOUT_MS = saved.t;
+        }
+    });
+});
+
+describe('describeQwenFallbackAtStartup and the early-read flag (er-1205 SPEC 2.6)', () => {
+    it("fallback '0': exactly the one line; a junk early flag still throws first", () => {
+        expect(describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: '0', [QWEN_EARLY_READ_ENV]: '1' })).toEqual(['[Main] qwen fallback: off']);
+        expect(describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: '0', [QWEN_EARLY_READ_ENV]: '0' })).toEqual(['[Main] qwen fallback: off']);
+        expect(() => describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: '0', [QWEN_EARLY_READ_ENV]: 'yes' })).toThrow(/NATIVELY_QWEN_EARLY_READ/);
+        expect(() => describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: '1', [QWEN_EARLY_READ_ENV]: 'yes' })).toThrow(/NATIVELY_QWEN_EARLY_READ/);
+    });
+    it('fallback on: the third line in its three spellings', () => {
+        const third = (v?: string) => describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: '1', ...(v === undefined ? {} : { [QWEN_EARLY_READ_ENV]: v }) })[2];
+        expect(third()).toBe('[Main] qwen early read: off (default)');
+        expect(third('')).toBe('[Main] qwen early read: off (default)');
+        expect(third('1')).toBe('[Main] qwen early read: on (NATIVELY_QWEN_EARLY_READ=1)');
+        expect(third('0')).toBe('[Main] qwen early read: off (NATIVELY_QWEN_EARLY_READ=0)');
+        expect(describeQwenFallbackAtStartup({ [QWEN_FALLBACK_ENV]: '1' }).length).toBe(3);
     });
 });

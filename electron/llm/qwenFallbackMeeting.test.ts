@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
     qwenMeetingStart, qwenMeetingEnd, qwenBreakerFailure, qwenBreakerEntry, qwenBreakerSnapshot, qwenBreakerReset, QWEN_WARMUP_TIMEOUT_MS,
+    qwenMeetingOpen, qwenWarming, qwenWarmOk, qwenQuitRelease,
 } from './qwenFallback';
 import { QWEN_SHADOW_DEFAULT_MODEL, OPTIONS } from './qwenShadow';
 import { ollamaChatStream } from './qwenLocal';
@@ -127,4 +128,101 @@ describe('T20: meeting scope', () => {
         expect(calls[0].signal!.aborted).toBe(true);
         expect(lines().some((l) => /qwen warm: failed/.test(l))).toBe(true);
     });   // mutation: the 120 s timeout of the first spec text
+});
+
+// er-1205 Task 2: the meeting state the early read checks at fire time (SPEC 2.7): open, warming, warm ok.
+describe('er-1205: meeting state (qwenMeetingOpen, qwenWarming, qwenWarmOk)', () => {
+    const fetch500 = (async () => new Response('nope', { status: 500 })) as unknown as typeof fetch;
+    beforeEach(async () => { await qwenMeetingEnd(ON, fetchStub); cons.lines.length = 0; calls.length = 0; });
+
+    it('(d) qwenMeetingOpen: false before any start (fresh module), true after start, false after end', async () => {
+        vi.resetModules();
+        const fresh = await import('./qwenFallback');
+        expect(fresh.qwenMeetingOpen()).toBe(false);
+        expect(qwenMeetingOpen()).toBe(false);
+        await qwenMeetingStart(ON, fetchStub);
+        expect(qwenMeetingOpen()).toBe(true);
+        await qwenMeetingEnd(ON, fetchStub);
+        expect(qwenMeetingOpen()).toBe(false);
+    });   // mutation: the open flag is never reset at end
+    it('(d) qwenMeetingOpen: false after qwenQuitRelease (quit goes through the meeting end)', async () => {
+        vi.resetModules();
+        const fresh = await import('./qwenFallback');
+        await fresh.qwenMeetingStart(ON, fetchStub);
+        expect(fresh.qwenMeetingOpen()).toBe(true);
+        const held = fresh.qwenQuitRelease({ preventDefault: () => undefined }, () => undefined, ON, fetchStub);
+        expect(held).toBe(true);
+        expect(fresh.qwenMeetingOpen()).toBe(false);
+        await vi.advanceTimersByTimeAsync(fresh.QWEN_QUIT_RELEASE_CAP_MS + 1);
+    });
+    it('(d) with the fallback off nothing is opened', async () => {
+        await qwenMeetingStart(OFF, fetchStub);
+        expect(qwenMeetingOpen()).toBe(false);
+        expect(qwenWarming()).toBe(false);
+        expect(qwenWarmOk()).toBe(false);
+    });
+    it('(e) qwenWarming: true while the warm-up /api/generate is pending; false after it resolves, after it fails, and after the end aborts it', async () => {
+        expect(qwenWarming()).toBe(false);
+        const ok = qwenMeetingStart(ON, fetchStub);
+        expect(qwenWarming()).toBe(true);
+        await ok;
+        expect(qwenWarming()).toBe(false);
+
+        mode = 'down';
+        const bad = qwenMeetingStart(ON, fetchStub);
+        expect(qwenWarming()).toBe(true);
+        await bad;
+        expect(qwenWarming()).toBe(false);
+
+        mode = 'hang';
+        const hung = qwenMeetingStart(ON, fetchStub);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(qwenWarming()).toBe(true);
+        mode = 'ok';
+        await qwenMeetingEnd(ON, fetchStub);
+        await hung;
+        expect(qwenWarming()).toBe(false);
+    });   // mutation: warmCtl is never cleared
+    it('(f) qwenWarmOk: false before a start and while the warm-up is pending; true after "qwen warm: ok"', async () => {
+        expect(qwenWarmOk()).toBe(false);
+        mode = 'hang';
+        const p = qwenMeetingStart(ON, fetchStub);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(qwenWarmOk()).toBe(false);
+        mode = 'ok';
+        await qwenMeetingEnd(ON, fetchStub);
+        await p;
+        const q = qwenMeetingStart(ON, fetchStub);
+        expect(qwenWarmOk()).toBe(false);   // sent, not yet answered
+        await q;
+        expect(lines().some((l) => /qwen warm: ok/.test(l))).toBe(true);
+        expect(qwenWarmOk()).toBe(true);
+    });   // mutation: set true when the warm-up is sent
+    it('(f) qwenWarmOk stays false after a warm-up that answers 500, is refused, or is aborted by the end', async () => {
+        await qwenMeetingStart(ON, fetch500);
+        expect(qwenWarmOk()).toBe(false);
+        expect(lines().some((l) => /qwen warm: failed HTTP 500/.test(l))).toBe(true);
+        mode = 'down';
+        await qwenMeetingStart(ON, fetchStub);
+        expect(qwenWarmOk()).toBe(false);
+        mode = 'hang';
+        const p = qwenMeetingStart(ON, fetchStub);
+        await vi.advanceTimersByTimeAsync(1000);
+        mode = 'ok';
+        await qwenMeetingEnd(ON, fetchStub);
+        await p;
+        expect(qwenWarmOk()).toBe(false);
+    });
+    it('(f) qwenWarmOk goes false at the end; a new meeting resets it to false first, then true on its own success', async () => {
+        await qwenMeetingStart(ON, fetchStub);
+        expect(qwenWarmOk()).toBe(true);
+        await qwenMeetingEnd(ON, fetchStub);
+        expect(qwenWarmOk()).toBe(false);
+        await qwenMeetingStart(ON, fetchStub);
+        expect(qwenWarmOk()).toBe(true);
+        const again = qwenMeetingStart(ON, fetch500);
+        expect(qwenWarmOk()).toBe(false);   // reset before the new warm-up is answered
+        await again;
+        expect(qwenWarmOk()).toBe(false);   // its own failure
+    });   // mutation: not reset at start / at end
 });
