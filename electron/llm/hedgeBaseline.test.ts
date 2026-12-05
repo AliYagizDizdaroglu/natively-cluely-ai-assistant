@@ -92,6 +92,6 @@ describe('T1: flag off equals the f5179279 baseline', () => {
         for (const s of SCENARIOS) expect(got[s.name], s.name).toEqual(want[s.name]);
         expect(got['shadow-request-body']).toBe(want['shadow-request-body']);
         expect(ollamaFetch).not.toHaveBeenCalled();
-        for (const s of SCENARIOS) for (const l of (got[s.name] as { lines: string[] }).lines) expect(l).not.toMatch(/qwen breaker:|qwen warm:|qwen leg:/);
+        for (const s of SCENARIOS) for (const l of (got[s.name] as { lines: string[] }).lines) expect(l).not.toMatch(/qwen breaker:|qwen warm:|qwen leg:|qwen early-read:/);
     });
 });
