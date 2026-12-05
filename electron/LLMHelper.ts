@@ -28,7 +28,9 @@ import { qwenShadowEnabled, runQwenShadow, noteQwenShadowSkipped } from "./llm/q
 import {
   qwenFallbackEnabled, qwenFallbackModel, qwenRunnerOptionsFor, qwenStallMs, qwenStartMs, qwenTried, stallFire,
   qwenBreakerEntry, qwenBreakerSnapshot, qwenBreakerFailure, qwenBreakerNote31Result, qwenBreakerNoteWin,
+  qwenEarlyReadEnabled, QWEN_EARLY_READ_DELAY_MS, qwenMeetingOpen, qwenWarming, qwenWarmOk,
 } from "./llm/qwenFallback"
+import { sendQwenEarlyRead, noteQwenEarlyReadSkipped, qwenEarlyReadSig, qwenEarlyReadStatus } from "./llm/qwenEarlyRead"
 import { geminiFailDrillEnter, drilledLeg } from "./services/faultDrill"
 import { ollamaChatStream, QwenDeadlineError, QwenTotalTimeoutError } from "./llm/qwenLocal"
 import { deepVariableReplacer, getByPath, injectImageIntoMessages } from './utils/curlUtils';
@@ -3664,6 +3666,31 @@ This rule overrides ALL other instructions including formatting, brevity, or out
         else void runQwenShadow({ systemInstruction, userMessage, t0, hedgeFront: FRONT });
       } catch (e) { console.warn(`[LLMHelper] qwen shadow: not started: ${(e as Error)?.message}`); }
     }
+    // The Qwen early read (NATIVELY_QWEN_EARLY_READ; spec natively-lab/sp/er-1205/SPEC.md): QWEN_EARLY_READ_DELAY_MS after this round's t0, if the round is
+    // still undecided, ONE num_predict-1 request carrying the real Qwen leg's exact bytes warms Ollama's KV cache, so a Qwen leg that starts
+    // later reads its prompt in ~0.3 s instead of ~3 s. Fire-and-forget: nothing awaits it, it is never aborted, and it never touches the
+    // race, qwenTried, the breaker or anything yielded. The flag is read ONCE here (never in the timer); with the fallback off none of this runs.
+    // The timer is never cleared, so every round logs exactly one outcome. It must not read `front` or `back`: `back` is a later const (TDZ at 1 s).
+    let roundOutcome = 'running' as 'running' | 'won' | 'failed';
+    let earlyOn = false;
+    if (qwenOn) {
+      try { earlyOn = qwenEarlyReadEnabled(); } catch (e) { console.warn(`[LLMHelper] qwen early-read: not started: ${(e as Error)?.message}`); }
+      const entryGate = qwenGate();
+      if (!earlyOn) noteQwenEarlyReadSkipped('off');
+      else if (entryGate === 'images' || entryGate === 'no-signal') noteQwenEarlyReadSkipped(entryGate);
+      else setTimeout(() => {
+        try {
+          if (answerSignal?.aborted) return noteQwenEarlyReadSkipped('superseded');
+          if (roundOutcome === 'won') return noteQwenEarlyReadSkipped('won');
+          if (roundOutcome === 'failed') return noteQwenEarlyReadSkipped('round-failed');
+          if (qwenGate() === 'tried') return noteQwenEarlyReadSkipped('tried');
+          if (!qwenMeetingOpen()) return noteQwenEarlyReadSkipped('ended');
+          if (qwenWarming()) return noteQwenEarlyReadSkipped('warming');
+          if (!qwenWarmOk()) return noteQwenEarlyReadSkipped('warm-failed');
+          void sendQwenEarlyRead({ model: qwenFallbackModel(), systemInstruction, userMessage }, round, since());   // busy is its own skip
+        } catch (e) { console.warn(`[LLMHelper] qwen early-read: not started: ${(e as Error)?.message}`); }
+      }, Math.max(0, QWEN_EARLY_READ_DELAY_MS - since()));
+    }
     type First = { kind: 'token'; value: string } | { kind: 'empty' } | { kind: 'error'; err: unknown };
     // `make` builds a leg's generator from its stop signal (the Qwen leg); without it the leg is a Gemini request.
     const start = (model: string, make?: (stop: AbortSignal) => AsyncGenerator<string, void, unknown>) => {
@@ -3718,6 +3745,9 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       qwenTried.add(answerSignal!);
       const qwenModel = qwenFallbackModel();
       qwenNote(`start reason=${want} round=${round} model=${qwenModel} at ${since()}ms`);
+      // Written for every real leg (the flag off says early=off) so a reader matches legs by sig in both arms; the flag is the entry-time `earlyOn`.
+      const legSig = qwenEarlyReadSig({ model: qwenModel, systemInstruction, userMessage });
+      console.log(`[LLMHelper] qwen early-read: leg early=${earlyOn ? qwenEarlyReadStatus(legSig) : 'off'} sig=${legSig}`);
       const q = start(QWEN_LEG, (sig) => ollamaChatStream({
         model: qwenModel, systemInstruction, userMessage, signal: sig,
         onDone: (d) => qwenNote(`done promptTok=${d.promptTok} promptMs=${d.promptMs} evalTok=${d.evalTok} evalMs=${d.evalMs} doneReason=${d.doneReason}`),
@@ -3788,6 +3818,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     if (frontFirst === 'abort') { ab.dispose(); endOnAbort(front, null); return; }
     if (frontFirst !== 'trigger' && frontFirst.kind === 'token') {
       ab.dispose();
+      roundOutcome = 'won';
       console.log(`[LLMHelper] verbal hedge: won by ${FRONT} at ${since()}ms; other=not-started`);
       if (qwenOn) qwenBreakerNoteWin(FRONT, answerSignal);
       yield* this.deliverWithMidAnswerReask(deliverUntilAbort(front, frontFirst.value), FRONT, userMessage, imagePaths, systemInstruction, answerSignal);
@@ -3858,6 +3889,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     if (winnerOrAbort === 'abort') { endOnAbort(front, back, qwenLeg, realBack); return; }
     const winner = winnerOrAbort;
     if (!winner) {
+      roundOutcome = 'failed';
       const gBack = realBack ?? back;   // the back that is a Gemini leg, when there is one
       const f = front.settled!, b = gBack.settled!;
       console.warn(`[LLMHelper] verbal hedge: no answer - front ${f.kind}, back ${b.kind}`);
@@ -3868,6 +3900,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       if (b.kind === 'error' && gBack !== qwenLeg) throw b.err;
       return;   // both empty: nothing to say, as in the stall race (NATIVELY_VERBAL_HEDGE=0)
     }
+    roundOutcome = 'won';
     const loser = winner.leg === front ? (realBack ?? back) : front;
     // A leg the loser never got to finish — still pending, OR it also produced a token in the
     // same tick the winner did (h40c review M1: two sockets can both deliver before either
