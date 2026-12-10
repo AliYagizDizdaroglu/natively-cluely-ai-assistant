@@ -1,8 +1,8 @@
 import { QWEN_FIRST_TOKEN_MS, QWEN_TOTAL_MS } from './qwenFallback';
 import { QwenDeadlineError, QwenTotalTimeoutError, type QwenDoneInfo } from './qwenLocal';
+import { LLAMA_DEFAULT_PORT } from './llamaServer';
 
-/** The app's llama-server port; the lab owns 8091 (q4-1210 DESIGN). Override NATIVELY_LLAMA_PORT (llamaServer.ts). */
-export const LLAMA_DEFAULT_PORT = 8092;
+export { LLAMA_DEFAULT_PORT };   // defined in llamaServer.ts (a leaf module); the leg and the server must agree on it
 
 /**
  * Qwen's official non-thinking sampling, as the q4-1206 clients.mjs arm B sent it (the same values ollamaChatStream gets through
