@@ -449,6 +449,7 @@ export function stopLlama(partial?: Partial<LlamaDeps>): Promise<void> {
 }
 /** before-quit and process.on('exit'): the same kill, synchronously (the process exits before an async one lands). Idempotent. */
 export function killLlamaSync(partial?: Partial<LlamaDeps>): void {
+    gen++;   // a start still in its waits must not spawn after a quit
     const s = session;
     if (!s) return;
     const d = merge(partial);
