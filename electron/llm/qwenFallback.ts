@@ -266,7 +266,7 @@ let quitSeenDuringHold = false;   // a second before-quit went through while the
 export function qwenQuitRelease(event: { preventDefault(): void }, quit: () => void, env: NodeJS.ProcessEnv = process.env, fetchImpl?: typeof fetch): boolean {
     if (quitReleaseStarted) { quitSeenDuringHold = true; return false; }
     // llama-server: the kill is synchronous, so there is nothing to hold the quit for (and the Ollama release is not sent).
-    if (qwenFallbackEnabled(env) && localLlamaEnabled(env)) { killLlamaSync(); return false; }
+    if (qwenFallbackEnabled(env) && localLlamaEnabled(env)) { qwenBreakerWindowAtEnd(); killLlamaSync(); return false; }
     const release = qwenMeetingEnd(env, fetchImpl);
     if (!release) return false;
     quitReleaseStarted = true;
