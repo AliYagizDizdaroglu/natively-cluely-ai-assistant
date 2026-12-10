@@ -213,7 +213,7 @@ async function commandLineOf(pid: number, d: LlamaDeps): Promise<string | null> 
         return (await d.run('powershell', ['-NoProfile', '-Command', `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`], LOOKUP_TIMEOUT_MS)).trim() || null;
     } catch { return null; }
 }
-const killPid = (pid: number, d: LlamaDeps) => d.run('taskkill', ['/PID', String(pid), '/T', '/F'], LOOKUP_TIMEOUT_MS).then(() => undefined, () => undefined);
+const killPid = (pid: number, d: LlamaDeps) => d.run('taskkill', ['/PID', String(pid), '/T', '/F'], LOOKUP_TIMEOUT_MS).then((): void => undefined, (): void => undefined);
 
 /** The pid LISTENING on the port, from `netstat -ano`, or null (also when netstat itself fails: a busy port then makes the server exit). */
 async function listenerOn(port: number, d: LlamaDeps): Promise<number | null> {
@@ -394,7 +394,7 @@ export async function stopLlama(partial?: Partial<LlamaDeps>): Promise<void> {
     const d = merge(partial);
     session = null; s.stopping = true; s.ctl.abort();
     if (s.pid !== undefined) await killPid(s.pid, d);
-    if (s.watchdogPid !== undefined) await d.run('taskkill', ['/PID', String(s.watchdogPid), '/F'], LOOKUP_TIMEOUT_MS).then(() => undefined, () => undefined);
+    if (s.watchdogPid !== undefined) await d.run('taskkill', ['/PID', String(s.watchdogPid), '/F'], LOOKUP_TIMEOUT_MS).then((): void => undefined, (): void => undefined);
     try { d.fs.unlinkSync(llamaConfig(process.env, d.home).pidFile); } catch { /* none */ }
     setState('off');
     d.log('stopped');
