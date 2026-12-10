@@ -44,7 +44,10 @@ describe('llama ON: the meeting scope', () => {
     });
     it('quit: the server is killed synchronously, the quit is NOT held (false, no preventDefault), no fetch; twice is fine', () => {
         const event = { preventDefault: vi.fn() }, quit = vi.fn();
+        openIt();
+        cons.lines.length = 0;
         expect(qwenQuitRelease(event, quit, LLAMA, fetchStub)).toBe(false);
+        expect(cons.lines.filter((l) => /qwen breaker: window .* \(meeting end\)/.test(l))).toHaveLength(1);   // L6: the open window is reported on a quit too
         expect(llama.killLlamaSync).toHaveBeenCalledTimes(1);
         expect(event.preventDefault).not.toHaveBeenCalled();
         expect(quit).not.toHaveBeenCalled();
