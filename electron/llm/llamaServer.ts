@@ -41,6 +41,8 @@ export const LLAMA_LOAD_TIMEOUT_MS = 240_000;
  * mode Available RAM fell to 208-472 MB beside Chrome + Broadcast, so it must not ship; with `-lm none` Available stayed at 11.1-11.7 GB at
  * the same speed but with ~16 GB private commit (86%), pressure untested. PREREG step 1 (q4-1210) decides: PASS -> true, otherwise false
  * ("RAM concern open"). Until that result exists it stays false; PLAN Task 10 flips it, test first.
+ * alse is the load mode q4-1209 says must NOT ship: NATIVELY_LOCAL_LLAMA must not be enabled on a real machine before PREREG step 1 has passed
+ * and Task 10 has flipped this to true (review M5; no runtime VRAM/RAM gate exists, so the default is the only protection).
  */
 export const LLAMA_LOAD_MODE_NONE = false;
 
@@ -163,6 +165,8 @@ const WARM_QUESTION = 'INTERVIEWER JUST SAID:\nWe run a service that consumes ev
 
 /** Poll interval for /health. */
 const HEALTH_POLL_MS = 1000;
+/** Per-request cap of a /health poll (the q4-1209 lab used 2 s). */
+const HEALTH_REQUEST_TIMEOUT_MS = 2000;
 /** Timeout of a process lookup (netstat, the command-line read). */
 const LOOKUP_TIMEOUT_MS = 10_000;
 
@@ -170,39 +174,46 @@ interface Session { pid: number | undefined; watchdogPid: number | undefined; ex
 let state: LlamaState = 'off';
 let session: Session | null = null;
 let starting: Promise<void> | null = null;
+/** The app-start cleanup in flight (H1): a meeting start waits for it, so it can never kill or unlink what the start just made. */
+let startupCleanup: Promise<void> | null = null;
+/** The stop in flight (M2): a start waits for it. */
+let stopping: Promise<void> | null = null;
 const setState = (s: LlamaState) => { state = s; };
 
 export const llamaState = (): LlamaState => state;
 /** Test hook: the module state. */
-export function resetLlamaForTest(): void { state = 'off'; session = null; starting = null; }
+export function resetLlamaForTest(): void { state = 'off'; session = null; starting = null; startupCleanup = null; stopping = null; }
 
 const merge = (partial?: Partial<LlamaDeps>): LlamaDeps => ({ ...defaultLlamaDeps(), ...partial });
 const errMsg = (e: unknown) => String((e as Error)?.message ?? e).slice(0, 160);
 
 // ---- the watchdog: a detached helper that kills the server when the app disappears without running its exit hooks (a hard kill) ----
 /**
- * Source of the image check, kept as a string so the SAME text runs in the watchdog and in the unit test: a tasklist CSV row names
- * llama-server.exe with exactly this pid (a reused pid belongs to another image and must not be killed).
+ * Sources of the watchdog's two decisions, kept as strings so the SAME text runs in the watchdog and in the unit tests.
+ * Image check: a tasklist CSV row names `image` with exactly this pid (a reused pid belongs to another image and must not be killed).
+ * Decision (pure): the server is gone -> exit; the Electron pid still lives -> wait; it is gone and the image matches -> kill; else exit.
  */
-const WATCHDOG_IMAGE_CHECK_SRC = '(function (out, pid) { return String(out).split(/\\r?\\n/).some(function (l) { var m = /^"llama-server\\.exe","(\\d+)"/i.exec(l.trim()); return !!m && m[1] === String(pid); }); })';
-export const watchdogImageCheck: (out: string, pid: number) => boolean = (0, eval)(WATCHDOG_IMAGE_CHECK_SRC);
-/** `node -e` source; argv = [electronPid, serverPid]. Polls once a second; the server's own exit ends it; the Electron pid's exit kills the server (after the image check). */
+const WATCHDOG_IMAGE_CHECK_SRC = '(function (out, pid, image) { return String(out).split(/\\r?\\n/).some(function (l) { var m = /^"([^"]*)","(\\d+)"/.exec(l.trim()); return !!m && m[1].toLowerCase() === String(image).toLowerCase() && m[2] === String(pid); }); })';
+const WATCHDOG_DECIDE_SRC = '(function () { var check = ' + WATCHDOG_IMAGE_CHECK_SRC + '; return function (serverAlive, parentAlive, out, sp, image) { if (!serverAlive) return "exit"; if (parentAlive) return "wait"; return check(out, sp, image) ? "kill" : "exit"; }; })()';
+const LLAMA_IMAGE = 'llama-server.exe';
+const imageCheck: (out: string, pid: number, image: string) => boolean = (0, eval)(WATCHDOG_IMAGE_CHECK_SRC);
+export const watchdogImageCheck = (out: string, pid: number, image: string = LLAMA_IMAGE): boolean => imageCheck(out, pid, image);
+export const watchdogDecision: (serverAlive: boolean, parentAlive: boolean, out: string, sp: number, image: string) => 'exit' | 'wait' | 'kill' = (0, eval)(WATCHDOG_DECIDE_SRC);
+/** `node -e` source; argv = [electronPid, serverPid, image?] (the image defaults to llama-server.exe; only tests pass one). Polls once a second; the decision above does the rest. */
 export const WATCHDOG_SRC = [
     "var cp = require('child_process');",
-    'var ep = Number(process.argv[1]), sp = Number(process.argv[2]);',
-    'var check = ' + WATCHDOG_IMAGE_CHECK_SRC + ';',
+    "var ep = Number(process.argv[1]), sp = Number(process.argv[2]), image = process.argv[3] || '" + LLAMA_IMAGE + "';",
+    'var decide = ' + WATCHDOG_DECIDE_SRC + ';',
     "function alive(p) { try { process.kill(p, 0); return true; } catch (e) { return e.code === 'EPERM'; } }",
     'var timer = setInterval(function () {',
-    '  if (!alive(sp)) { clearInterval(timer); process.exit(0); }',
-    '  if (!alive(ep)) {',
-    '    clearInterval(timer);',
-    "    var out = ''; try { out = cp.execFileSync('tasklist', ['/FI', 'PID eq ' + sp, '/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true }); } catch (e) {}",
-    "    if (check(out, sp)) cp.spawnSync('taskkill', ['/PID', String(sp), '/T', '/F'], { windowsHide: true });",
-    '    process.exit(0);',
-    '  }',
+    '  var sa = alive(sp), pa = alive(ep);',
+    '  if (sa && pa) return;',
+    '  clearInterval(timer);',
+    "  var out = ''; if (sa) { try { out = cp.execFileSync('tasklist', ['/FI', 'PID eq ' + sp, '/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true }); } catch (e) {} }",
+    "  if (decide(sa, pa, out, sp, image) === 'kill') cp.spawnSync('taskkill', ['/PID', String(sp), '/T', '/F'], { windowsHide: true });",
+    '  process.exit(0);',
     '}, 1000);',
 ].join('\n');
-
 // ---- stale and orphan cleanup ----
 const isOurs = (cmdline: string, cfg: { exe: string; port: number }) =>
     cmdline.toLowerCase().includes(cfg.exe.toLowerCase()) && new RegExp(`--port\\s+${cfg.port}(\\s|"|$)`).test(cmdline);
@@ -233,10 +244,11 @@ async function listenerOn(port: number, d: LlamaDeps): Promise<number | null> {
  */
 async function cleanStale(cfg: LlamaConfig, d: LlamaDeps, checkPort: boolean): Promise<'clear' | 'foreign'> {
     const killedPids = new Set<number>();
+    const own = session?.pid;   // H1: this session's server is never stale
     let rec: { pid?: number; exe?: string; port?: number } | null = null;
     if (d.fs.existsSync(cfg.pidFile)) {
         try { rec = JSON.parse(String(d.fs.readFileSync(cfg.pidFile, 'utf8'))); } catch { rec = null; }
-        if (rec && Number.isInteger(rec.pid) && d.isAlive(rec.pid!)) {
+        if (rec && Number.isInteger(rec.pid) && rec.pid !== own && d.isAlive(rec.pid!)) {
             const cmd = await commandLineOf(rec.pid!, d);
             if (cmd && isOurs(cmd, { exe: rec.exe ?? cfg.exe, port: rec.port ?? cfg.port })) {
                 await killPid(rec.pid!, d);
@@ -244,11 +256,11 @@ async function cleanStale(cfg: LlamaConfig, d: LlamaDeps, checkPort: boolean): P
                 d.log(`stale killed pid=${rec.pid}`);
             }
         }
-        try { d.fs.unlinkSync(cfg.pidFile); } catch { /* already gone */ }
+        if (rec?.pid !== own || own === undefined) { try { d.fs.unlinkSync(cfg.pidFile); } catch { /* already gone */ } }
     }
     if (!checkPort) return 'clear';
     const pid = await listenerOn(cfg.port, d);
-    if (pid === null || killedPids.has(pid)) return 'clear';
+    if (pid === null || killedPids.has(pid) || pid === own) return 'clear';
     const cmd = await commandLineOf(pid, d);
     if (cmd && isOurs(cmd, cfg)) { await killPid(pid, d); d.log(`stale killed pid=${pid}`); return 'clear'; }
     return 'foreign';
@@ -266,7 +278,9 @@ export async function llamaStartupCleanup(env: NodeJS.ProcessEnv = process.env, 
         const on = localLlamaEnabled(env);
         const cfg = llamaConfig(env, d.home);
         if (!on && !d.fs.existsSync(cfg.pidFile)) return;
-        await cleanStale(cfg, d, on);
+        const p = cleanStale(cfg, d, on);
+        const mine = startupCleanup = p.then((): void => undefined, (): void => undefined);   // a start waits for it (never rejects)
+        try { await p; } finally { if (startupCleanup === mine) startupCleanup = null; }
     } catch (e) {
         (partial?.log ?? defaultLlamaDeps().log)(`startup cleanup failed ${errMsg(e)}`);
     }
@@ -275,11 +289,12 @@ export async function llamaStartupCleanup(env: NodeJS.ProcessEnv = process.env, 
 // ---- start / stop ----
 /** Meeting start: spawn, wait for /health, warm up. Never throws; resolves when the state has settled (ready, down or unavailable). A start while one is running is a no-op. */
 export function startLlama(env: NodeJS.ProcessEnv = process.env, partial?: Partial<LlamaDeps>): Promise<void> {
-    if (starting && (state === 'loading' || state === 'warming')) return starting;
+    if (starting) return starting;
     if (state === 'ready') return Promise.resolve();
     const d = merge(partial);
+    setState('loading');
     const mine = starting = (async () => {
-        try { await runStart(env, d); } catch (e) { setState('down'); d.log(`start failed ${errMsg(e)}`); }
+        try { await startupCleanup; await stopping; await runStart(env, d); } catch (e) { setState('down'); d.log(`start failed ${errMsg(e)}`); }
     })();
     return mine.finally(() => { if (starting === mine) starting = null; });
 }
@@ -292,7 +307,6 @@ async function runStart(env: NodeJS.ProcessEnv, d: LlamaDeps): Promise<void> {
     if (!d.fs.existsSync(cfg.model)) return unavailable('missing model');
     const s: Session = { pid: undefined, watchdogPid: undefined, exited: false, stopping: false, ctl: new AbortController() };
     session = s;
-    setState('loading');
     if (await cleanStale(cfg, d, true) === 'foreign') { session = null; return unavailable(`port ${cfg.port} in use`); }
     if (s.stopping) return;
 
@@ -326,16 +340,20 @@ async function runStart(env: NodeJS.ProcessEnv, d: LlamaDeps): Promise<void> {
             if (s.pid !== undefined) await killPid(s.pid, d);
             return;
         }
+        const probe = new AbortController();   // L2: a hung request must not postpone the cap check (two listeners, never AbortSignal.any)
+        const probeTimer = setTimeout(() => probe.abort(), HEALTH_REQUEST_TIMEOUT_MS);
+        const onSession = () => probe.abort();
+        s.ctl.signal.addEventListener('abort', onSession, { once: true });
         try {
-            const res = await d.fetch(`http://127.0.0.1:${cfg.port}/health`, { signal: s.ctl.signal });
+            const res = await d.fetch(`http://127.0.0.1:${cfg.port}/health`, { signal: probe.signal });
             if (res.status === 200) break;
-        } catch { /* not listening yet */ }
+        } catch { /* not listening yet */ } finally { clearTimeout(probeTimer); s.ctl.signal.removeEventListener('abort', onSession); }
         try { await d.sleep(HEALTH_POLL_MS, s.ctl.signal); } catch { return; }
     }
     if (s.exited || s.stopping) return;
     setState('warming');
     d.log(`ready ${d.now() - t0}ms`);
-    await warmUp(s, cfg, d);
+    await warmUp(s, cfg, d);   // a failure marks the session exited and the state down (M4)
     if (!s.exited && !s.stopping) setState('ready');
 }
 
@@ -380,26 +398,45 @@ async function warmUp(s: Session, cfg: LlamaConfig, d: LlamaDeps): Promise<void>
         try { j = await send; } catch (e) { throw timedOut ? new Error(`warm-up timeout ${LLAMA_LOAD_TIMEOUT_MS}ms`) : e; } finally { clearTimeout(timer); }
         d.log(`warm ok ${d.now() - t0}ms promptTok=${j.timings?.prompt_n ?? j.usage?.prompt_tokens ?? 0}`);
     } catch (e) {
-        if (!s.stopping) d.log(`warm failed ${errMsg(e)}`);
+        if (!s.stopping) {
+            // M4: a server that cannot answer a 16-token request (wedged, spilled to shared memory) is not a backup: down, and killed.
+            s.exited = true; setState('down'); d.log(`warm failed ${errMsg(e)} -> down`);
+            if (s.pid !== undefined) await killPid(s.pid, d);
+        }
     } finally {
         s.ctl.signal.removeEventListener('abort', onStop);
         wc.abort();   // a request still in flight
     }
 }
 
-/** Meeting end: abort a running load or warm-up, kill the server tree and the watchdog, delete the pid file. A no-op with nothing running. */
-export async function stopLlama(partial?: Partial<LlamaDeps>): Promise<void> {
-    const s = session;
-    if (!s) return;
-    const d = merge(partial);
-    session = null; s.stopping = true; s.ctl.abort();
-    if (s.pid !== undefined) await killPid(s.pid, d);
-    if (s.watchdogPid !== undefined) await d.run('taskkill', ['/PID', String(s.watchdogPid), '/F'], LOOKUP_TIMEOUT_MS).then((): void => undefined, (): void => undefined);
-    try { d.fs.unlinkSync(llamaConfig(process.env, d.home).pidFile); } catch { /* none */ }
-    setState('off');
-    d.log('stopped');
+/** Deletes the pid file only when it names `pid` (M2: a newer session's file is not ours to delete). */
+function unlinkPidFileOf(pid: number | undefined, d: LlamaDeps): void {
+    const file = llamaConfig(process.env, d.home).pidFile;
+    try {
+        if (pid !== undefined && JSON.parse(String(d.fs.readFileSync(file, 'utf8'))).pid !== pid) return;
+        d.fs.unlinkSync(file);
+    } catch { /* none, or unreadable */ }
 }
 
+/**
+ * Meeting end: abort a running load or warm-up, kill the server tree and the watchdog, delete the pid file. A no-op with nothing running.
+ * M2: the state leaves ready/loading/warming SYNCHRONOUSLY (before any await) and `stopping` makes a start that follows wait for the kills,
+ * so a quick new meeting gets a fresh server instead of finding `ready` and then losing it.
+ */
+export function stopLlama(partial?: Partial<LlamaDeps>): Promise<void> {
+    const s = session;
+    if (!s) return stopping ?? Promise.resolve();
+    const d = merge(partial);
+    session = null; s.stopping = true; s.ctl.abort(); starting = null;
+    setState('off');
+    const mine = stopping = (async () => {
+        if (s.pid !== undefined) await killPid(s.pid, d);
+        if (s.watchdogPid !== undefined) await d.run('taskkill', ['/PID', String(s.watchdogPid), '/F'], LOOKUP_TIMEOUT_MS).then((): void => undefined, (): void => undefined);
+        unlinkPidFileOf(s.pid, d);
+        d.log('stopped');
+    })();
+    return mine.finally(() => { if (stopping === mine) stopping = null; });
+}
 /** before-quit and process.on('exit'): the same kill, synchronously (the process exits before an async one lands). Idempotent. */
 export function killLlamaSync(partial?: Partial<LlamaDeps>): void {
     const s = session;
@@ -408,6 +445,6 @@ export function killLlamaSync(partial?: Partial<LlamaDeps>): void {
     session = null; s.stopping = true; s.ctl.abort();
     try { if (s.pid !== undefined) d.runSync('taskkill', ['/PID', String(s.pid), '/T', '/F']); } catch { /* best effort */ }
     try { if (s.watchdogPid !== undefined) d.runSync('taskkill', ['/PID', String(s.watchdogPid), '/F']); } catch { /* best effort */ }
-    try { d.fs.unlinkSync(llamaConfig(process.env, d.home).pidFile); } catch { /* none */ }
+    unlinkPidFileOf(s.pid, d);
     setState('off');
 }

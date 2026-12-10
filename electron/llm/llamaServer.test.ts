@@ -4,10 +4,11 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import * as path from 'path';
 import { QWEN_FALLBACK_ENV } from './qwenFallback';
 import { EventEmitter } from 'events';
+import * as cp from 'child_process';
 import { VERBAL_WHAT_TO_ANSWER_PROMPT } from './prompts';
 import {
     localLlamaEnabled, llamaConfig, llamaArgs, describeLocalLlamaAtStartup, LLAMA_LOAD_MODE_NONE, LLAMA_LOAD_TIMEOUT_MS, LLAMA_SAMPLING,
-    startLlama, stopLlama, killLlamaSync, llamaStartupCleanup, llamaState, resetLlamaForTest, WATCHDOG_SRC, watchdogImageCheck, type LlamaDeps,
+    startLlama, stopLlama, killLlamaSync, llamaStartupCleanup, llamaState, resetLlamaForTest, WATCHDOG_SRC, watchdogImageCheck, watchdogDecision, type LlamaDeps,
 } from './llamaServer';
 
 const HOME = 'C:\\Users\\tester';
@@ -218,13 +219,14 @@ describe('lifecycle: start', () => {
         expect(warm.body.messages[1].content.length).toBeLessThan(400);
         expect(warm.body).toMatchObject({ ...LLAMA_SAMPLING, max_tokens: 16, stream: false });
     });
-    it('a failed warm-up is logged and the backup stays usable (the leg has its own deadline); never throws', async () => {
+    it('M4: a failed warm-up is logged WITH its consequence, the server is killed and the state is down (a backup that cannot answer is not a backup); never throws', async () => {
         const w = world({ warm: 'fail' });
         await expect(startLlama(ON1, w.deps)).resolves.toBeUndefined();
-        expect(lines(w).some((x) => /^warm failed HTTP 500/.test(x))).toBe(true);
-        expect(llamaState()).toBe('ready');
+        expect(lines(w).some((x) => /^warm failed HTTP 500 -> down$/.test(x))).toBe(true);
+        expect(llamaState()).toBe('down');
+        expect(w.killed).toContain(4242);
     });
-    it('the warm-up has its own 240 s timeout: a hung warm-up is `warm failed`, not a hang, and the backup is still usable', async () => {
+    it('M4: the warm-up has its own 240 s timeout: a hung warm-up is `warm failed ... -> down`, not a hang; the server is killed', async () => {
         vi.useFakeTimers();
         try {
             const w = world({ warm: 'hang' });
@@ -233,8 +235,9 @@ describe('lifecycle: start', () => {
             expect(llamaState()).toBe('warming');
             await vi.advanceTimersByTimeAsync(1);
             await p;
-            expect(lines(w).some((l) => /^warm failed warm-up timeout 240000ms/.test(l))).toBe(true);
-            expect(llamaState()).toBe('ready');
+            expect(lines(w).some((l) => /^warm failed warm-up timeout 240000ms -> down$/.test(l))).toBe(true);
+            expect(llamaState()).toBe('down');
+            expect(w.killed).toContain(4242);
         } finally { vi.useRealTimers(); }
     });
     it('the health cap is 240 s: the server never answers -> down, the child is killed, one line', async () => {
@@ -492,4 +495,124 @@ describe('lifecycle: stop, kill, watchdog', () => {
         expect(watchdogImageCheck('', 4242)).toBe(false);
         expect(watchdogImageCheck('"LLAMA-SERVER.EXE","4242","Console","1","1 K"', 4242)).toBe(true);
     });
+});
+
+describe('lifecycle: H1 startup cleanup vs a meeting start', () => {
+    it('H1: a SLOW startup cleanup never kills the server the meeting just spawned, nor deletes its pid file; the start waits for it', async () => {
+        const w = world({ pidFile: JSON.stringify({ pid: 777, exe: CFG.exe, port: 8092, electronPid: 5 }), alive: [777] });
+        let release!: () => void;
+        const gate = new Promise<void>((r) => { release = r; });
+        let gated = false;
+        const inner = w.deps.run;
+        w.deps.run = async (file: string, args: string[], ms: number) => {
+            if (file === 'netstat') { await inner(file, args, ms); return w.spawns.some((s) => s.file === CFG.exe) ? NETSTAT_OURS(4242) : NETSTAT_NONE; }
+            if (file === 'powershell') {
+                const pid = Number(/ProcessId=(\d+)/.exec(args[2])![1]);
+                if (!gated) { gated = true; await gate; }   // the app-start cleanup's lookup of the stale pid: slow (a cold PowerShell)
+                return SERVER_CMD;
+            }
+            return inner(file, args, ms);
+        };
+        const c = llamaStartupCleanup(ON1, w.deps);
+        const p = startLlama(ON1, w.deps);
+        for (let i = 0; i < 20; i++) await Promise.resolve();
+        expect(w.spawns.filter((s) => s.file === CFG.exe)).toHaveLength(0);   // the start is waiting for the cleanup
+        release();
+        await Promise.all([c, p]);
+        expect(w.killed).toEqual([777]);   // never the new pid 4242
+        expect(llamaState()).toBe('ready');
+        expect(JSON.parse(w.fileMap.get(CFG.pidFile)!).pid).toBe(4242);
+    });
+    it('H1: a cleanup that runs while a session is up never kills the session\'s pid (listener or pid file)', async () => {
+        const w = world();
+        await startLlama(ON1, w.deps);
+        w.deps.run = (async (file: string) => file === 'netstat' ? NETSTAT_OURS(4242) : file === 'powershell' ? SERVER_CMD : '') as LlamaDeps['run'];
+        const killed: string[][] = [];
+        const run = w.deps.run;
+        w.deps.run = async (file: string, args: string[], ms: number) => { if (file === 'taskkill') killed.push(args); return run(file, args, ms); };
+        w.alive.add(4242);
+        await llamaStartupCleanup(ON1, w.deps);
+        expect(killed).toEqual([]);
+        expect(JSON.parse(w.fileMap.get(CFG.pidFile)!).pid).toBe(4242);
+    });
+});
+
+describe('lifecycle: M2 stop vs a quick new meeting', () => {
+    it('M2: the state leaves ready AT ONCE on stop; a start during the stop waits for it and spawns a fresh server; the new pid file survives the old stop', async () => {
+        const w = world();
+        await startLlama(ON1, w.deps);
+        const first = w.spawns.filter((s) => s.file === CFG.exe);
+        expect(first).toHaveLength(1);
+        const p = stopLlama(w.deps);
+        expect(llamaState()).toBe('off');   // before any of the stop's awaits land
+        await startLlama(ON1, w.deps);
+        await p;
+        expect(w.spawns.filter((s) => s.file === CFG.exe)).toHaveLength(2);
+        expect(llamaState()).toBe('ready');
+        expect(JSON.parse(w.fileMap.get(CFG.pidFile)!).pid).toBe(4243);
+        expect(w.killed).toContain(4242);
+        expect(w.killed).not.toContain(4243);
+    });
+});
+
+describe('lifecycle: L2 health request timeout', () => {
+    it('L2: a /health request that hangs is abandoned after 2 s and polled again (the 240 s cap cannot be postponed by a hung socket)', async () => {
+        vi.useFakeTimers();
+        try {
+            const w = world();
+            const inner = w.deps.fetch;
+            let n = 0;
+            w.deps.fetch = ((url: string, init: RequestInit) => {
+                if (String(url).endsWith('/health') && n++ === 0) {
+                    return new Promise<Response>((_, rej) => init.signal?.addEventListener('abort', () => rej(new Error('aborted')), { once: true }));
+                }
+                return (inner as any)(url, init);
+            }) as unknown as typeof fetch;
+            const p = startLlama(ON1, w.deps);
+            await vi.advanceTimersByTimeAsync(1999);
+            expect(llamaState()).toBe('loading');
+            await vi.advanceTimersByTimeAsync(1);
+            await p;
+            expect(llamaState()).toBe('ready');
+        } finally { vi.useRealTimers(); }
+    });
+});
+
+describe('lifecycle: M3 the watchdog kill decision', () => {
+    const OUT = (img: string, pid: number) => `"${img}","${pid}","Console","1","9,000 K"\r\n`;
+    it('watchdogDecision: server gone -> exit; parent alive -> wait; parent dead + image matches -> kill; parent dead + other image / empty / no output -> exit', () => {
+        expect(watchdogDecision(false, false, OUT('llama-server.exe', 9), 9, 'llama-server.exe')).toBe('exit');
+        expect(watchdogDecision(true, true, OUT('llama-server.exe', 9), 9, 'llama-server.exe')).toBe('wait');
+        expect(watchdogDecision(true, false, OUT('llama-server.exe', 9), 9, 'llama-server.exe')).toBe('kill');
+        expect(watchdogDecision(true, false, OUT('chrome.exe', 9), 9, 'llama-server.exe')).toBe('exit');
+        expect(watchdogDecision(true, false, OUT('llama-server.exe', 8), 9, 'llama-server.exe')).toBe('exit');
+        expect(watchdogDecision(true, false, '', 9, 'llama-server.exe')).toBe('exit');
+    });
+    it('watchdogImageCheck takes the image name (default llama-server.exe), case-insensitive', () => {
+        expect(watchdogImageCheck(OUT('node.exe', 5), 5, 'node.exe')).toBe(true);
+        expect(watchdogImageCheck(OUT('node.exe', 5), 5)).toBe(false);
+    });
+    // The REAL watchdog source, run under node: a harmless node process stands in for the server, a short-lived one for Electron.
+    // The expected image name is injected through the third argv (the app passes none: llama-server.exe) because no llama-server.exe exists here.
+    const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; } };
+    const until = async (cond: () => boolean, ms: number) => { const t0 = Date.now(); while (!cond() && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 100)); return cond(); };
+    async function runWatchdog(image: string | undefined) {
+        const keep = ['-e', 'setInterval(function () {}, 1000)'];
+        const server = cp.spawn(process.execPath, keep, { stdio: 'ignore', windowsHide: true });
+        const parent = cp.spawn(process.execPath, ['-e', 'setTimeout(function () {}, 1500)'], { stdio: 'ignore', windowsHide: true });
+        const argv = ['-e', WATCHDOG_SRC, String(parent.pid), String(server.pid), ...(image ? [image] : [])];
+        const wd = cp.spawn(process.execPath, argv, { stdio: 'ignore', windowsHide: true });
+        const wdExited = new Promise<void>((r) => wd.on('exit', () => r()));
+        try {
+            await until(() => !alive(parent.pid!), 6000);
+            await Promise.race([wdExited, new Promise((r) => setTimeout(r, 5000))]);
+            return { serverAlive: alive(server.pid!) };
+        } finally { for (const c of [server, parent, wd]) { try { c.kill(); } catch { /* gone */ } } }
+    }
+    it.skipIf(process.platform !== 'win32')('REAL: the parent pid dies and the image name matches -> the watchdog kills the server', async () => {
+        expect((await runWatchdog('node.exe')).serverAlive).toBe(false);
+    }, 30_000);
+    it.skipIf(process.platform !== 'win32')('REAL: the parent pid dies but the image name does NOT match (a reused pid) -> the server is left alone', async () => {
+        expect((await runWatchdog(undefined)).serverAlive).toBe(true);   // the default image is llama-server.exe; this process is node.exe
+    }, 30_000);
 });
