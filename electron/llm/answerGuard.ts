@@ -44,3 +44,118 @@ export function classifyHead(text: string): GuardKind | null {
     for (const [kind, re] of PATTERNS) if (re.test(head)) return kind;
     return null;
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// The stream stage. Hold rule (DESIGN): only a head that COULD still become a trigger is held; anything else is released at once.
+// ---------------------------------------------------------------------------------------------------------------------------
+/** What a trip does. A thrown trip with `retry` true is redirected to the other Flash Lite by withVerbalFallback; `retry` false ends the answer. */
+export class AnswerGuardTrip extends Error {
+    constructor(public readonly kind: GuardKind, public readonly retry: boolean) {
+        super(`answer guard: ${kind}${retry ? ' (retry)' : ''}`);
+        this.name = 'AnswerGuardTrip';
+    }
+}
+
+export type GuardMode = 'retry' | 'strip';
+/** `pass` = released as written; `retry` = threw a retry trip; `strip` = meta paragraph(s) dropped, the rest streamed; `final` = nothing left, threw a final trip. */
+export type GuardDecision = { action: 'pass' | 'retry' | 'strip' | 'final'; kind: GuardKind | null; heldChars: number; heldMs: number };
+export type GuardCtl = {
+    /** Read at the moment of a trip, not at the start (the per-call state may have changed). */
+    mode: () => GuardMode;
+    /** Exactly once per guarded stream, BEFORE the first text is yielded or the trip thrown. heldChars: characters buffered at the decision, 0 when decided on chunk 1. */
+    onDecision?: (d: GuardDecision) => void;
+    now?: () => number;
+};
+
+// Triggers are the starts the patterns can match (lower case). Word triggers need a non-letter after them ("Users" is not "user").
+const WORD_TRIGGERS = ['the user', 'the interviewer', 'user', 'interviewer', 'thinking', 'the current thinking', 'json'];
+const SYMBOL_TRIGGERS = ['{', '['];
+const SENTENCE_END = /[.?!:\n]/;
+const BLANK_LINE = /\r?\n[ \t]*\r?\n/;
+/** Meta paragraphs dropped before giving up (DESIGN: max 3). */
+const MAX_DROPS = 3;
+
+/**
+ * none: cannot become a trigger; prefix: still could; trigger: it is one, and `len` characters of the head belong to it. For `json` and the
+ * two brackets that includes the whitespace after them (the patterns allow `\s*` there: a pretty-printed `{\n  "error":` must not look
+ * like a sentence end), and a head that ends right after such a trigger is still a prefix.
+ */
+function triggerState(head: string): { state: 'none' | 'prefix' } | { state: 'trigger'; len: number } {
+    const h = head.toLowerCase();
+    if (h === '') return { state: 'prefix' };
+    const withSpace = (len: number) => len + /^\s*/.exec(h.slice(len))![0].length;
+    for (const t of SYMBOL_TRIGGERS) {
+        if (h.startsWith(t)) { const len = withSpace(t.length); return len === h.length ? { state: 'prefix' } : { state: 'trigger', len }; }
+    }
+    for (const t of WORD_TRIGGERS) {
+        if (h.startsWith(t)) {
+            if (h.length === t.length) return { state: 'prefix' };   // "user" at the end of the buffer: "users" may follow
+            if (!/[a-z]/.test(h[t.length])) {
+                const len = t === 'json' ? withSpace(t.length) : t.length;
+                return len === h.length ? { state: 'prefix' } : { state: 'trigger', len };
+            }
+        } else if (t.startsWith(h)) return { state: 'prefix' };
+    }
+    return { state: 'none' };
+}
+/** "Thinking." / "Thinking.." : the ellipsis pattern may still complete, so that first dot is no sentence end yet. */
+const ELLIPSIS_PENDING = /^(?:the current )?thinking\s*\.{1,2}$/i;
+
+/**
+ * Watch the start of an answer stream. Clean heads pass at once; a head that could be a trigger is held until it is ruled out, matched
+ * (trip), reaches a sentence end, 160 characters, or the stream's end. Trip: `mode() === 'retry'` -> throw AnswerGuardTrip{retry: true}
+ * with nothing yielded; 'strip' -> an error object throws {retry: false}, meta paragraphs are dropped (through the blank line, up to 3)
+ * and the rest streams; nothing left throws {retry: false}. Never logs: `ctl.onDecision` reports. A paragraph with no blank line is
+ * buffered whole while dropping (spoken answers are short; ceiling = the stream's length).
+ */
+export async function* guardAnswerHead(source: AsyncGenerator<string>, ctl: GuardCtl): AsyncGenerator<string> {
+    const now = ctl.now ?? Date.now;
+    let buf = '', chunks = 0, firstAt = 0;
+    let decided = false, dropping = false, drops = 0;
+    let firstKind: GuardKind | null = null;
+    const decide = (action: GuardDecision['action'], kind: GuardKind | null) => {
+        decided = true;
+        ctl.onDecision?.({ action, kind, heldChars: chunks <= 1 ? 0 : buf.length, heldMs: chunks === 0 ? 0 : now() - firstAt });
+    };
+    /** The verdict on what is buffered: text to release, a throw, or undefined = keep holding. */
+    const evaluate = (atEnd: boolean): string | undefined => {
+        for (;;) {
+            if (dropping) {
+                const m = BLANK_LINE.exec(buf);
+                if (!m) {
+                    if (!atEnd) return undefined;
+                    decide('final', firstKind); throw new AnswerGuardTrip(firstKind!, false);
+                }
+                buf = buf.slice(m.index + m[0].length); dropping = false; drops++;
+            }
+            const kind = classifyHead(buf);
+            if (kind) {
+                firstKind ??= kind;
+                if (ctl.mode() === 'retry') { decide('retry', kind); throw new AnswerGuardTrip(kind, true); }
+                if (kind === 'error_object' || drops >= MAX_DROPS) { decide('final', kind); throw new AnswerGuardTrip(kind, false); }
+                dropping = true;
+                continue;
+            }
+            const head = guardHead(buf);
+            if (atEnd && drops > 0 && head === '') { decide('final', firstKind); throw new AnswerGuardTrip(firstKind!, false); }
+            const t = triggerState(head);
+            const release = atEnd || t.state === 'none'
+                || (t.state === 'trigger' && (head.length >= GUARD_HEAD_CHARS || (SENTENCE_END.test(head.slice(t.len)) && !ELLIPSIS_PENDING.test(head))));
+            if (!release) return undefined;
+            decide(drops > 0 ? 'strip' : 'pass', drops > 0 ? firstKind : null);
+            const text = buf; buf = '';
+            return text;
+        }
+    };
+    for await (const chunk of source) {
+        if (decided) { yield chunk; continue; }
+        if (++chunks === 1) firstAt = now();
+        buf += chunk;
+        const out = evaluate(false);
+        if (out !== undefined) { if (out) yield out; }
+    }
+    if (!decided) {
+        const out = evaluate(true);
+        if (out) yield out;
+    }
+}
