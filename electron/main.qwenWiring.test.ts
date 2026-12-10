@@ -58,3 +58,15 @@ describe('main.ts wiring: qwen fallback startup (T21)', () => {
         expect(lines.slice(catchAt, catchAt + 3).join(' ')).toMatch(/refusing to start[\s\S]*app\.exit\(1\)/);
     });
 });
+
+describe('main.ts wiring: answer-guard drill (q4-1210 Task 4)', () => {
+    it('armed once in startMeeting right after the Gemini-fail drill, with the packaged / harness gates; cleared once at endMeeting', () => {
+        expect(count(/^armGuardDrill\(process\.env\.NATIVELY_DRILL_GUARD, \{ packaged: app\.isPackaged, harness: process\.env\.NATIVELY_AUTOSTART_MEETING === '1' \}\);$/)).toBe(1);
+        const a = lines.findIndex((l) => l.startsWith('armGuardDrill('));
+        expect(lines[a - 1]).toBe('if (process.env.NATIVELY_DRILL_GUARD) {');
+        expect(lines.slice(0, a).lastIndexOf('armGeminiFailDrill(process.env.NATIVELY_DRILL_GEMINI_FAIL, { packaged: app.isPackaged, harness: process.env.NATIVELY_AUTOSTART_MEETING === \'1\', qwenOn: qwenFallbackEnabled(), breakerN: qwenBreakerN() });')).toBeGreaterThan(-1);
+        expect(count(/^clearGuardDrill\(\);$/)).toBe(1);
+        const c = lines.findIndex((l) => l === 'clearGeminiFailDrill();');
+        expect(lines[c + 1]).toBe('clearGuardDrill();');
+    });
+});
