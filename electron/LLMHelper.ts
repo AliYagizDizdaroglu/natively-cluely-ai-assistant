@@ -31,6 +31,8 @@ import {
 } from "./llm/qwenFallback"
 import { geminiFailDrillEnter, drilledLeg } from "./services/faultDrill"
 import { ollamaChatStream, QwenDeadlineError, QwenTotalTimeoutError } from "./llm/qwenLocal"
+import { llamaChatStream } from "./llm/llamaLocal"
+import { localLlamaEnabled, llamaState, llamaConfig } from "./llm/llamaServer"
 import { deepVariableReplacer, getByPath, injectImageIntoMessages } from './utils/curlUtils';
 import curl2Json from "@bany/curl-to-json";
 import { CustomProvider, CurlProvider } from './services/CredentialsManager';
@@ -3630,7 +3632,8 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     const QWEN_LEG = 'qwen-local';
     const qwenNote = (msg: string) => console.log(`[LLMHelper] qwen leg: ${msg}`);
     // The gates every Qwen leg of any kind must pass (spec section 1); the hedge-off gate is the stall race's, which never gets here.
-    const qwenGate = (): 'images' | 'no-signal' | 'tried' | null => imagePaths?.length ? 'images' : !answerSignal ? 'no-signal' : qwenTried.has(answerSignal) ? 'tried' : null;
+    // With NATIVELY_LOCAL_LLAMA=1 the leg also needs llama-server READY (q4-1210): a loading, warming, down or unavailable server declines it, with the state as the reason.
+    const qwenGate = (): string | null => imagePaths?.length ? 'images' : !answerSignal ? 'no-signal' : qwenTried.has(answerSignal) ? 'tried' : localLlamaEnabled() && llamaState() !== 'ready' ? `llama-${llamaState()}` : null;
     // The breaker (spec section 2) is evaluated here, at round-1 hedge entry and never on a timer. While OPEN, a hedge whose back would be 3.1-lite
     // starts the Qwen leg as its back, if the gates hold. A round whose FRONT is 3.1-lite has a 3.5 back: the breaker leaves it alone.
     // The Gemini-fail drill (NATIVELY_DRILL_GEMINI_FAIL, harness only; armed only with the fallback on). Its b31 entry record is made BEFORE the
@@ -3716,9 +3719,14 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       const gate = qwenGate();
       if (gate) { qwenNote(`skipped reason=${gate} want=${want}`); return null; }
       qwenTried.add(answerSignal!);
-      const qwenModel = qwenFallbackModel();
+      const llama = localLlamaEnabled();
+      const llamaCfg = llama ? llamaConfig() : null;
+      const qwenModel = llamaCfg ? (llamaCfg.model.split(/[\\/]/).pop() ?? llamaCfg.model) : qwenFallbackModel();   // llama: the gguf's file name
       qwenNote(`start reason=${want} round=${round} model=${qwenModel} at ${since()}ms`);
-      const q = start(QWEN_LEG, (sig) => ollamaChatStream({
+      const q = start(QWEN_LEG, (sig) => llamaCfg ? llamaChatStream({
+        systemInstruction, userMessage, signal: sig, port: llamaCfg.port,
+        onDone: (d) => qwenNote(`done promptTok=${d.promptTok} promptMs=${d.promptMs} evalTok=${d.evalTok} evalMs=${d.evalMs} doneReason=${d.doneReason} reasoningChars=${d.reasoningChars}`),
+      }) : ollamaChatStream({
         model: qwenModel, systemInstruction, userMessage, signal: sig,
         onDone: (d) => qwenNote(`done promptTok=${d.promptTok} promptMs=${d.promptMs} evalTok=${d.evalTok} evalMs=${d.evalMs} doneReason=${d.doneReason}`),
       }));
@@ -3796,7 +3804,13 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     const reason = frontFirst === 'trigger' ? 'trigger' : frontFirst.kind === 'error' ? 'front-error' : 'front-empty';
     if (frontFirst !== 'trigger' && frontFirst.kind === 'error') console.warn(`[LLMHelper] verbal hedge: ${FRONT} failed before its first token: ${(frontFirst.err as Error)?.message ?? String(frontFirst.err)}`);
     console.log(`[LLMHelper] verbal hedge: back started at ${since()}ms reason=${reason}`);
-    const back = backIsQwen ? startQwen('breaker-back')! : start(BACK);   // the gate was checked at entry: it cannot decline here
+    // The gate was checked at entry, but llama-server can fall over in between (the trigger wait is up to seconds): then the real 3.1-lite back runs.
+    let back = backIsQwen ? startQwen('breaker-back') : null;
+    if (backIsQwen && !back) {
+      backIsQwen = false;
+      console.log(`[LLMHelper] verbal hedge: back declined late reason=${qwenGate() ?? 'declined'} back=${BACK}`);
+    }
+    back ??= start(BACK);
     const legs: Leg[] = reason === 'trigger' ? [front, back] : [back];
     let startTimer = undefined as NodeJS.Timeout | undefined;
     let markTimer = undefined as NodeJS.Timeout | undefined;
