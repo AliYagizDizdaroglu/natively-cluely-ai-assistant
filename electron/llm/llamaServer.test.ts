@@ -584,7 +584,17 @@ describe('lifecycle: N1 N2 a stop or a second start during a start\'s waits', ()
         expect(w.spawns.filter((s) => s.file === CFG.exe)).toHaveLength(0);
         expect(llamaState()).toBe('off');
     });
-    it('N1: start B waits for stop A, then B is stopped too: B never spawns', async () => {
+    it('N1: killLlamaSync (quit) while the start waits for the startup cleanup cancels it: nothing spawns', async () => {
+        const w = world({ pidFile: STALE(), alive: [777] });
+        const release = slowFirstLookup(w);
+        const c = llamaStartupCleanup(ON1, w.deps);
+        const p = startLlama(ON1, w.deps);
+        await flush();
+        killLlamaSync(w.deps);
+        release();
+        await Promise.all([c, p]);
+        expect(w.spawns.filter((s) => s.file === CFG.exe)).toHaveLength(0);
+    });    it('N1: start B waits for stop A, then B is stopped too: B never spawns', async () => {
         const w = world();
         await startLlama(ON1, w.deps);
         const pa = stopLlama(w.deps);
