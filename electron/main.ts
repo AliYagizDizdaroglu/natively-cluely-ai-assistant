@@ -280,6 +280,8 @@ import {
   sealedLine, staleDrop, answerStart, commitAnswer, commitSupersede, type CommitDeps,
 } from './services/turnFeed'
 import { describeVerbalHedgeAtStartup } from './llm/verbalHedge'
+import { describeAnswerGuardAtStartup } from './llm/answerGuard'
+import { describeLocalLlamaAtStartup, llamaStartupCleanup, killLlamaSync } from './llm/llamaServer'
 import { describeQwenFallbackAtStartup, qwenMeetingStart, qwenMeetingEnd, qwenQuitRelease, qwenFallbackEnabled, qwenBreakerN } from './llm/qwenFallback'
 import { describeFollowUpParentAtStartup } from './llm/followUpParent'
 import { describeEarlierQuestionAtStartup } from './llm/earlierQuestion'
@@ -3832,6 +3834,8 @@ async function initializeApp() {
   try {
     console.log(describeVerbalHedgeAtStartup())
     for (const line of describeQwenFallbackAtStartup()) console.log(line)
+    for (const line of describeAnswerGuardAtStartup()) console.log(line)
+    for (const line of describeLocalLlamaAtStartup()) console.log(line)
     console.log(`[Main] ${describeFollowUpParentAtStartup()}`)
     console.log(`[Main] ${describeEarlierQuestionAtStartup()}`)
     console.log(describeTurnReviveAtStartup())
@@ -3849,6 +3853,11 @@ async function initializeApp() {
     app.exit(1)
     return
   }
+
+  // q4-1210: a llama-server a crashed run left (pid file, or ours on the port) is killed now, not awaited; a hard exit kills the live one.
+  // Both are no-ops with NATIVELY_LOCAL_LLAMA off and no pid file.
+  void llamaStartupCleanup()
+  process.on('exit', () => killLlamaSync())
 
   // 2a. PRE-EMPTIVE dock hide: must happen before ANY operation that causes macOS to
   // register a dock entry (app.setName, BrowserWindow creation, etc.).

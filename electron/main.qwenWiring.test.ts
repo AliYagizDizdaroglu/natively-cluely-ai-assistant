@@ -70,3 +70,17 @@ describe('main.ts wiring: answer-guard drill (q4-1210 Task 4)', () => {
         expect(lines[c + 1]).toBe('clearGuardDrill();');
     });
 });
+
+describe('main.ts wiring: local llama (q4-1210 Task 8)', () => {
+    it('the two startup lines sit inside the refusing try right after the qwen lines; cleanup is not awaited; the exit hook kills the server', () => {
+        const i = lines.findIndex((l) => l === 'for (const line of describeQwenFallbackAtStartup()) console.log(line)');
+        expect(lines[i + 1]).toBe('for (const line of describeAnswerGuardAtStartup()) console.log(line)');
+        expect(lines[i + 2]).toBe('for (const line of describeLocalLlamaAtStartup()) console.log(line)');
+        const catchAt = lines.findIndex((l, k) => k > i && l.startsWith('} catch (e) {'));
+        const cleanup = lines.findIndex((l) => /^void llamaStartupCleanup\(\)/.test(l));
+        const exitHook = lines.findIndex((l) => l === "process.on('exit', () => killLlamaSync())");
+        expect(cleanup).toBeGreaterThan(catchAt);   // after the refusal: a refused start runs no cleanup
+        expect(exitHook).toBeGreaterThan(-1);
+        expect(lines.filter((l) => /llamaStartupCleanup\(/.test(l))).toHaveLength(1);
+    });
+});
