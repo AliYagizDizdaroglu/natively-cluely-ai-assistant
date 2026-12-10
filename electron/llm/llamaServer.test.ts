@@ -147,8 +147,8 @@ function world(o: { health?: number[]; warm?: 'ok' | 'fail' | 'hang'; netstat?: 
                 readFileSync: (p: string) => { if (!fileMap.has(p)) throw new Error('ENOENT'); return fileMap.get(p)!; },
                 writeFileSync: (p: string, d: string) => { fileMap.set(p, String(d)); },
                 unlinkSync: (p: string) => { fileMap.delete(p); },
-                mkdirSync: () => undefined,
-                openSync: () => 7, closeSync: () => undefined,
+                mkdirSync: (): void => undefined,
+                openSync: (): number => 7, closeSync: (): void => undefined,
             },
             spawn: (file: string, args: string[], opts: any) => {
                 const isWatchdog = file === 'C:\\app\\electron.exe';
@@ -181,7 +181,7 @@ function world(o: { health?: number[]; warm?: 'ok' | 'fail' | 'hang'; netstat?: 
                 t += 1200;
                 return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' }, finish_reason: 'length' }], timings: { prompt_n: 3300 }, usage: { prompt_tokens: 3300 } }), { status: 200 });
             }) as unknown as typeof fetch,
-        } as LlamaDeps,
+        } as unknown as LlamaDeps,
     };
     return w;
 }
