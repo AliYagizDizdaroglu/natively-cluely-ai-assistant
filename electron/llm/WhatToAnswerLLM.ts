@@ -457,7 +457,7 @@ ANSWER SHAPE: ${intentResult.answerShape}
                 // shown = a visible token reached the consumer (tapFirstToken below). A trip with trips === 0 && !shown throws a retry trip (the
                 // redirect asks the other Flash Lite); anything later strips, or ends the answer with a named no-answer.
                 const guardOn = answerGuardEnabled();
-                const gst = { trips: 0, shown: false };
+                const gst = { trips: 0, shown: false, redirected: false };   // redirected: the verbal redirect ran, for ANY reason (M1)
                 let suggestionsSent = false;
                 const onSuggestionsOnce = (s: Suggestion[]) => {
                     if (suggestionsSent) return;
@@ -488,7 +488,7 @@ ANSWER SHAPE: ${intentResult.answerShape}
                 const guarded = (raw: AsyncGenerator<string>) => {
                     const seg = { cues: null as string[] | null, passed: false };
                     const ctl: GuardCtl = {
-                        mode: (): GuardMode => (gst.trips === 0 && !gst.shown ? 'retry' : 'strip'),
+                        mode: (): GuardMode => (gst.trips === 0 && !gst.shown && !gst.redirected ? 'retry' : 'strip'),
                         onDecision: (d: GuardDecision) => {
                             if (d.action === 'pass' || d.action === 'strip') {
                                 seg.passed = true;
@@ -536,6 +536,7 @@ ANSWER SHAPE: ${intentResult.answerShape}
                             // The Flash Lite that did NOT just fail, paired the way the stall race
                             // pairs them (LLMHelper.streamGeminiWithStallFallback).
                             () => {
+                                gst.redirected = true;   // M1: no second redirect exists, so a meta head on this one is stripped, not refused
                                 fallbackModel = answering === GEMINI_FLASH_FALLBACK_MODEL ? GEMINI_FLASH_MODEL : GEMINI_FLASH_FALLBACK_MODEL;
                                 return fallbackModel;
                             },
