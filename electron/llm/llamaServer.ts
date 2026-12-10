@@ -41,7 +41,7 @@ export const LLAMA_LOAD_TIMEOUT_MS = 240_000;
  * mode Available RAM fell to 208-472 MB beside Chrome + Broadcast, so it must not ship; with `-lm none` Available stayed at 11.1-11.7 GB at
  * the same speed but with ~16 GB private commit (86%), pressure untested. PREREG step 1 (q4-1210) decides: PASS -> true, otherwise false
  * ("RAM concern open"). Until that result exists it stays false; PLAN Task 10 flips it, test first.
- * alse is the load mode q4-1209 says must NOT ship: NATIVELY_LOCAL_LLAMA must not be enabled on a real machine before PREREG step 1 has passed
+ * `false` is the load mode q4-1209 says must NOT ship: NATIVELY_LOCAL_LLAMA must not be enabled on a real machine before PREREG step 1 has passed
  * and Task 10 has flipped this to true (review M5; no runtime VRAM/RAM gate exists, so the default is the only protection).
  */
 export const LLAMA_LOAD_MODE_NONE = false;
@@ -178,11 +178,15 @@ let starting: Promise<void> | null = null;
 let startupCleanup: Promise<void> | null = null;
 /** The stop in flight (M2): a start waits for it. */
 let stopping: Promise<void> | null = null;
+/** Start generation (N1): every stop bumps it; a start that finds it changed after its waits returns without spawning. */
+let gen = 0;
+/** The run a stop cancelled, until it has unwound (N2): the next start waits for it, so it can never act on the new session. */
+let prevRun: Promise<void> | null = null;
 const setState = (s: LlamaState) => { state = s; };
 
 export const llamaState = (): LlamaState => state;
 /** Test hook: the module state. */
-export function resetLlamaForTest(): void { state = 'off'; session = null; starting = null; startupCleanup = null; stopping = null; }
+export function resetLlamaForTest(): void { state = 'off'; session = null; starting = null; startupCleanup = null; stopping = null; prevRun = null; }
 
 const merge = (partial?: Partial<LlamaDeps>): LlamaDeps => ({ ...defaultLlamaDeps(), ...partial });
 const errMsg = (e: unknown) => String((e as Error)?.message ?? e).slice(0, 160);
@@ -293,8 +297,9 @@ export function startLlama(env: NodeJS.ProcessEnv = process.env, partial?: Parti
     if (state === 'ready') return Promise.resolve();
     const d = merge(partial);
     setState('loading');
+    const myGen = gen, waitPrev = prevRun;   // waitPrev is read NOW: a later stop may set prevRun to this very run
     const mine = starting = (async () => {
-        try { await startupCleanup; await stopping; await runStart(env, d); } catch (e) { setState('down'); d.log(`start failed ${errMsg(e)}`); }
+        try { await startupCleanup; await stopping; await waitPrev; if (gen !== myGen) return; await runStart(env, d); } catch (e) { setState('down'); d.log(`start failed ${errMsg(e)}`); }
     })();
     return mine.finally(() => { if (starting === mine) starting = null; });
 }
@@ -307,8 +312,9 @@ async function runStart(env: NodeJS.ProcessEnv, d: LlamaDeps): Promise<void> {
     if (!d.fs.existsSync(cfg.model)) return unavailable('missing model');
     const s: Session = { pid: undefined, watchdogPid: undefined, exited: false, stopping: false, ctl: new AbortController() };
     session = s;
-    if (await cleanStale(cfg, d, true) === 'foreign') { session = null; return unavailable(`port ${cfg.port} in use`); }
-    if (s.stopping) return;
+    const stale = await cleanStale(cfg, d, true);
+    if (s.stopping) return;   // N2: stopped meanwhile: do not touch the module state a newer start may own
+    if (stale === 'foreign') { session = null; return unavailable(`port ${cfg.port} in use`); }
 
     // The log file is truncated per meeting; the child inherits the handle.
     let fd: number | 'ignore' = 'ignore';
@@ -425,9 +431,13 @@ function unlinkPidFileOf(pid: number | undefined, d: LlamaDeps): void {
  */
 export function stopLlama(partial?: Partial<LlamaDeps>): Promise<void> {
     const s = session;
-    if (!s) return stopping ?? Promise.resolve();
+    gen++;   // N1: a start still in its waits sees this and gives up
+    const run = starting;
+    starting = null;
+    if (run) { prevRun = run; void run.finally(() => { if (prevRun === run) prevRun = null; }); }   // N2
+    if (!s) { if (run) setState('off'); return stopping ?? Promise.resolve(); }
     const d = merge(partial);
-    session = null; s.stopping = true; s.ctl.abort(); starting = null;
+    session = null; s.stopping = true; s.ctl.abort();
     setState('off');
     const mine = stopping = (async () => {
         if (s.pid !== undefined) await killPid(s.pid, d);

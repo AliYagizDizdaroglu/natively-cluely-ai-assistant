@@ -555,6 +555,62 @@ describe('lifecycle: M2 stop vs a quick new meeting', () => {
     });
 });
 
+describe('lifecycle: N1 N2 a stop or a second start during a start\'s waits', () => {
+    const STALE = () => JSON.stringify({ pid: 777, exe: CFG.exe, port: 8092, electronPid: 5 });
+    /** powershell lookups: the FIRST one waits for `release`; netstat names the new server once one was spawned. */
+    function slowFirstLookup(w: World) {
+        let release!: () => void;
+        const gate = new Promise<void>((r) => { release = r; });
+        let gated = false;
+        const inner = w.deps.run;
+        w.deps.run = async (file: string, args: string[], ms: number) => {
+            if (file === 'netstat') { await inner(file, args, ms); return w.spawns.some((s) => s.file === CFG.exe) ? NETSTAT_OURS(4242) : NETSTAT_NONE; }
+            if (file === 'powershell') { if (!gated) { gated = true; await gate; } return SERVER_CMD; }
+            return inner(file, args, ms);
+        };
+        return release;
+    }
+    const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+    it('N1: a stop while the start waits for the startup cleanup wins: state off, nothing spawned', async () => {
+        const w = world({ pidFile: STALE(), alive: [777] });
+        const release = slowFirstLookup(w);
+        const c = llamaStartupCleanup(ON1, w.deps);
+        const p = startLlama(ON1, w.deps);
+        await flush();
+        await stopLlama(w.deps);
+        expect(llamaState()).toBe('off');
+        release();
+        await Promise.all([c, p]);
+        expect(w.spawns.filter((s) => s.file === CFG.exe)).toHaveLength(0);
+        expect(llamaState()).toBe('off');
+    });
+    it('N1: start B waits for stop A, then B is stopped too: B never spawns', async () => {
+        const w = world();
+        await startLlama(ON1, w.deps);
+        const pa = stopLlama(w.deps);
+        const pb = startLlama(ON1, w.deps);
+        await stopLlama(w.deps);
+        await Promise.all([pa, pb]);
+        expect(w.spawns.filter((s) => s.file === CFG.exe)).toHaveLength(1);   // only A's
+        expect(llamaState()).toBe('off');
+    });
+    it('N2: start A (slow stale lookup), stop A, start B: B waits for A to unwind; A never kills B\'s server; B ends ready', async () => {
+        const w = world({ pidFile: STALE(), alive: [777] });
+        const release = slowFirstLookup(w);
+        const pa = startLlama(ON1, w.deps);
+        await flush();
+        await stopLlama(w.deps);
+        const pb = startLlama(ON1, w.deps);
+        await flush();
+        expect(w.spawns.filter((s) => s.file === CFG.exe)).toHaveLength(0);   // B waits for A's run to end
+        release();
+        await Promise.all([pa, pb]);
+        expect(w.killed).toEqual([777]);   // the stale one only, never B's 4242
+        expect(w.spawns.filter((s) => s.file === CFG.exe)).toHaveLength(1);
+        expect(llamaState()).toBe('ready');
+        expect(JSON.parse(w.fileMap.get(CFG.pidFile)!).pid).toBe(4242);
+    });
+});
 describe('lifecycle: L2 health request timeout', () => {
     it('L2: a /health request that hangs is abandoned after 2 s and polled again (the 240 s cap cannot be postponed by a hung socket)', async () => {
         vi.useFakeTimers();
