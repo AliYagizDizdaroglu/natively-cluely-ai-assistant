@@ -167,7 +167,7 @@ import { createRouterWiring } from "./services/routerWiring"
 import { routerDiag } from "./services/routerDiag"
 import { shouldFailOver, shouldRestartEar, EAR_FAILOVER_MODEL } from "./services/earFailover"
 import { createEarSilenceWatch, EAR_SILENCE_GRACE_MS, earSilenceTailMsFromEnv, describeEarSilenceAtStartup, type EarSilenceWatch } from "./services/earSilence"
-import { parseDrill, muteChunk, armGeminiFailDrill, clearGeminiFailDrill } from "./services/faultDrill"
+import { parseDrill, muteChunk, armGeminiFailDrill, clearGeminiFailDrill, armGuardDrill, clearGuardDrill } from "./services/faultDrill"
 import { ChipDeduper } from "./services/ChipDeduper"
 import { AnswerOutcomeTracker } from "./services/answerOutcome"
 import { SttChannel } from "./audio/SttChannel"
@@ -2128,6 +2128,10 @@ export class AppState {
     if (process.env.NATIVELY_DRILL_GEMINI_FAIL) {
       armGeminiFailDrill(process.env.NATIVELY_DRILL_GEMINI_FAIL, { packaged: app.isPackaged, harness: process.env.NATIVELY_AUTOSTART_MEETING === '1', qwenOn: qwenFallbackEnabled(), breakerN: qwenBreakerN() });
     }
+    // NATIVELY_DRILL_GUARD (harness only): an answer's guard input is made to look like a planning or error-object answer.
+    if (process.env.NATIVELY_DRILL_GUARD) {
+      armGuardDrill(process.env.NATIVELY_DRILL_GUARD, { packaged: app.isPackaged, harness: process.env.NATIVELY_AUTOSTART_MEETING === '1' });
+    }
 
     if (metadata) {
       this.intelligenceManager.setMeetingMetadata(metadata);
@@ -2623,6 +2627,7 @@ export class AppState {
     // NATIVELY_QWEN_FALLBACK on by default (a no-op with it '0'): release the local model held for the meeting. Fire-and-forget.
     void qwenMeetingEnd();
     clearGeminiFailDrill();
+    clearGuardDrill();
 
     // Reset Mouse Passthrough so the next meeting overlay starts fresh and focusable
     if (this.overlayMousePassthrough) {

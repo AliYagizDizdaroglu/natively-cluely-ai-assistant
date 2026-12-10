@@ -10,6 +10,7 @@ import { verbalPrimaryModel } from "./verbalPrimaryModel";
 import { AnswerTimeoutError, throwIfTimeout } from "./AnswerTimeoutError";
 import { answerGuardEnabled, guardAnswerHead, AnswerGuardTrip, type GuardCtl, type GuardDecision, type GuardMode } from "./answerGuard";
 import { qwenTried } from "./qwenFallback";
+import { guardDrillConsume } from "../services/faultDrill";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -175,6 +176,12 @@ export class WhatToAnswerLLM {
             onRestart();
             yield ANSWER_RESTART;
         }
+    }
+
+    /** The guard drill's injection (faultDrill.guardDrillConsume): a prefix before the stream, or the stream replaced (and closed) by the text. */
+    private async *injectAtGuardInput(src: AsyncGenerator<string>, inj: { kind: 'prefix' | 'replace'; text: string }): AsyncGenerator<string> {
+        if (inj.kind === 'prefix') { yield inj.text; yield* src; return; }
+        try { yield inj.text; } finally { await src.return(undefined); }
     }
 
     /**
@@ -502,7 +509,10 @@ ANSWER SHAPE: ${intentResult.answerShape}
                         },
                     };
                     const onCue = (c: string[]) => { if (seg.passed) onCuesOnce(c); else seg.cues = c; };
-                    return outer(guardAnswerHead(stripCueBlock(this.stripModelSentinel(raw), onCue), ctl));
+                    const input = stripCueBlock(this.stripModelSentinel(raw), onCue);
+                    // NATIVELY_DRILL_GUARD (harness only): injected HERE, at the guard's input, so the sentinel and the cue block never leak into prose.
+                    const inj = guardDrillConsume(answerSignal);
+                    return outer(guardAnswerHead(inj ? this.injectAtGuardInput(input, inj) : input, ctl));
                 };
                 const filtered = (raw: AsyncGenerator<string>) =>
                     guardOn ? guarded(raw) : outer(stripCueBlock(this.stripModelSentinel(raw), onCuesOnce));

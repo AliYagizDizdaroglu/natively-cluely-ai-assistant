@@ -15,6 +15,7 @@ import { qwenTried } from './qwenFallback';
 import { ANSWER_RESTART } from './streamTaps';
 import { AnswerTimeoutError } from './AnswerTimeoutError';
 import { GEMINI_FLASH_MODEL, GEMINI_FLASH_FALLBACK_MODEL } from '../LLMHelper';
+import { armGuardDrill, clearGuardDrill } from '../services/faultDrill';
 
 const BEHAVIORAL = { intent: 'behavioral', confidence: 0.9, answerShape: '' } as any;
 const QUESTION = 'How do you make ingestion idempotent?';
@@ -229,5 +230,56 @@ describe('the guard OFF', () => {
         const chunks = await run(helper);
         expect(spoken(chunks)).toContain(NO_ANSWER_SENTINEL);
         expect(spoken(chunks)).toContain('NATIVELY_ANSWER_GUARD');
+    });
+});
+
+describe('the harness-only guard drill injects at the guard\'s INPUT (NATIVELY_DRILL_GUARD)', () => {
+    const OK = { packaged: false, harness: true };
+    afterEach(() => clearGuardDrill());
+    const answerWith = (plan: Plan, onCues?: (c: string[]) => void) => {
+        const s = setup(plan);
+        const signal = new AbortController().signal;
+        return { ...s, signal, out: run(s.helper, onCues, signal) };
+    };
+
+    it('meta@1: the hedge-headed stream with a cue block keeps both handled, the prefix trips, the redirect answers; nothing of the first stream leaks', async () => {
+        armGuardDrill('meta@1', OK);
+        const onCues = vi.fn();
+        const r = answerWith([gen('__model_source:gemini-3.5-flash-lite (hedge)__', '__CUES__\n1| dead cue\nFirst stream prose.'), gen('__CUES__\n1| live cue\nThe redirect answered.')], onCues);
+        const chunks = await r.out;
+        expect(r.calls).toHaveLength(2);
+        expect(spoken(chunks)).toBe('The redirect answered.');
+        expect(chunks.join('')).not.toContain('The user is asking about this');
+        expect(onCues).toHaveBeenCalledTimes(1);
+        expect(onCues).toHaveBeenCalledWith(['live cue']);
+        expect(guardLines().some((l) => /trip kind=meta_subject .* action=retry$/.test(l))).toBe(true);
+        expect(logs).toContain('[Drill] guard answer=1 kind=meta stream=0');
+    });
+    it('error@1: the first stream is replaced by the error object, tripped, and the redirect answers', async () => {
+        armGuardDrill('error@1', OK);
+        const r = answerWith([gen('A first stream that never shows.'), gen('The redirect answered.')]);
+        const chunks = await r.out;
+        expect(spoken(chunks)).toBe('The redirect answered.');
+        expect(guardLines().some((l) => /trip kind=error_object .* action=retry$/.test(l))).toBe(true);
+    });
+    it('meta2@1: both streams are prefixed; a one-paragraph retry has nothing left after the strip, so the answer ends with the named no-answer', async () => {
+        armGuardDrill('meta2@1', OK);
+        const r = answerWith([gen('First.'), gen('Second.')]);
+        const text = spoken(await r.out);
+        expect(r.calls).toHaveLength(2);
+        expect(text).toBe(`${NO_ANSWER_SENTINEL}answer guard: meta_subject — ask again]`);
+    });
+    it('meta@2: answer 1 is untouched, answer 2 is injected (the ordinal counts answers, not streams)', async () => {
+        armGuardDrill('meta@2', OK);
+        const one = answerWith([gen('Answer one is clean.')]);
+        expect(spoken(await one.out)).toBe('Answer one is clean.');
+        const two = answerWith([gen('Answer two first stream.'), gen('Answer two redirect.')]);
+        expect(spoken(await two.out)).toBe('Answer two redirect.');
+        expect(two.calls).toHaveLength(2);
+    });
+    it('not armed: no injection', async () => {
+        const r = answerWith([gen('Untouched.')]);
+        expect(spoken(await r.out)).toBe('Untouched.');
+        expect(logs.filter((l) => l.startsWith('[Drill]'))).toEqual([]);
     });
 });
