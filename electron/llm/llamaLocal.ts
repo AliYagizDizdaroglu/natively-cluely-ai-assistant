@@ -1,18 +1,8 @@
 import { QWEN_FIRST_TOKEN_MS, QWEN_TOTAL_MS } from './qwenFallback';
 import { QwenDeadlineError, QwenTotalTimeoutError, type QwenDoneInfo } from './qwenLocal';
-import { LLAMA_DEFAULT_PORT } from './llamaServer';
+import { LLAMA_DEFAULT_PORT, LLAMA_SAMPLING } from './llamaServer';
 
-export { LLAMA_DEFAULT_PORT };   // defined in llamaServer.ts (a leaf module); the leg and the server must agree on it
-
-/**
- * Qwen's official non-thinking sampling, as the q4-1206 clients.mjs arm B sent it (the same values ollamaChatStream gets through
- * qwenShadow's OPTIONS, plus min_p / repeat_penalty llama-server takes): thinking off, 1,024 tokens, the prompt prefix cached.
- */
-export const LLAMA_SAMPLING = {
-    temperature: 0.7, top_p: 0.8, top_k: 20, presence_penalty: 1.5, min_p: 0, repeat_penalty: 1.0,
-    max_tokens: 1024, cache_prompt: true,
-    chat_template_kwargs: { enable_thinking: false, reasoning_effort: 'off' },
-} as const;
+export { LLAMA_DEFAULT_PORT, LLAMA_SAMPLING };   // defined in llamaServer.ts (a leaf module): the leg, the warm-up and the server must agree on them
 
 /** What ollamaChatStream's done info carries, plus the length of the reasoning text llama-server streamed and this leg never yields. */
 export type LlamaDoneInfo = QwenDoneInfo & { reasoningChars: number };
