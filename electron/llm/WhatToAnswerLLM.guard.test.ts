@@ -78,6 +78,15 @@ describe('the guard ON: retry, strip, final', () => {
         expect(guardLines().some((l) => /action=strip$/.test(l))).toBe(true);
     });
 
+    it('(2b) M1: the primary FAILS (503) before its first token, and the redirect opens with meta: the redirect is spent, so strip (not the no-answer text)', async () => {
+        const failing = async function* (): AsyncGenerator<string> { throw new Error('503 overloaded'); };
+        const { helper, calls } = setup([failing, gen('The user is asking x.\n\nHash by id, then upsert.')]);
+        const chunks = await run(helper);
+        expect(calls).toHaveLength(2);
+        expect(spoken(chunks)).toBe('Hash by id, then upsert.');
+        expect(spoken(chunks)).not.toContain(NO_ANSWER_SENTINEL);
+        expect(guardLines().some((l) => /action=strip$/.test(l))).toBe(true);
+    });
     it('(3) the retry is an error object: NO_ANSWER_SENTINEL naming the guard, after one retry only', async () => {
         const { helper, calls } = setup([gen('The user is asking about it.'), gen('{"error": {"code": "x"}}')]);
         const chunks = await run(helper);
