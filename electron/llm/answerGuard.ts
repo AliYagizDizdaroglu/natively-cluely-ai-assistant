@@ -65,10 +65,19 @@ export type GuardCtl = {
     /** Exactly once per guarded stream, BEFORE the first text is yielded or the trip thrown. heldChars: characters buffered at the decision, 0 when decided on chunk 1. */
     onDecision?: (d: GuardDecision) => void;
     now?: () => number;
+    /**
+     * Kinds this caller does not act on: never held for, never a trip. Default none (the spoken path). The typed and screenshot paths ignore
+     * meta_subject: their answers may legitimately open "The interviewer asked..." and the patterns were calibrated on spoken answers only.
+     */
+    ignoreKinds?: readonly GuardKind[];
+    /** A head that opens a code fence is content, not an error object or a trigger (typed answers show JSON in fences). Default false. */
+    fenceIsContent?: boolean;
 };
 
 // Triggers are the starts the patterns can match (lower case). Word triggers need a non-letter after them ("Users" is not "user").
-const WORD_TRIGGERS = ['the user', 'the interviewer', 'user', 'interviewer', 'thinking', 'the current thinking', 'json'];
+const SUBJECT_TRIGGERS = ['the user', 'the interviewer', 'user', 'interviewer'];   // the starts of meta_subject
+const WORD_TRIGGERS = [...SUBJECT_TRIGGERS, 'thinking', 'the current thinking', 'json'];
+const FENCE_START = /^s*(?:```|~~~)/;
 const SYMBOL_TRIGGERS = ['{', '['];
 const SENTENCE_END = /[.?!:\n]/;
 const BLANK_LINE = /\r?\n[ \t]*\r?\n/;
@@ -80,7 +89,7 @@ const MAX_DROPS = 3;
  * two brackets that includes the whitespace after them (the patterns allow `\s*` there: a pretty-printed `{\n  "error":` must not look
  * like a sentence end), and a head that ends right after such a trigger is still a prefix.
  */
-function triggerState(head: string): { state: 'none' | 'prefix' } | { state: 'trigger'; len: number } {
+function triggerState(head: string, ignoreSubject = false): { state: 'none' | 'prefix' } | { state: 'trigger'; len: number } {
     const h = head.toLowerCase();
     if (h === '') return { state: 'prefix' };
     const withSpace = (len: number) => len + /^\s*/.exec(h.slice(len))![0].length;
@@ -88,6 +97,7 @@ function triggerState(head: string): { state: 'none' | 'prefix' } | { state: 'tr
         if (h.startsWith(t)) { const len = withSpace(t.length); return len === h.length ? { state: 'prefix' } : { state: 'trigger', len }; }
     }
     for (const t of WORD_TRIGGERS) {
+        if (ignoreSubject && SUBJECT_TRIGGERS.includes(t)) continue;
         if (h.startsWith(t)) {
             if (h.length === t.length) return { state: 'prefix' };   // "user" at the end of the buffer: "users" may follow
             if (!/[a-z]/.test(h[t.length])) {
@@ -110,6 +120,7 @@ const ELLIPSIS_PENDING = /^(?:the current )?thinking\s*\.{1,2}$/i;
  */
 export async function* guardAnswerHead(source: AsyncGenerator<string>, ctl: GuardCtl): AsyncGenerator<string> {
     const now = ctl.now ?? Date.now;
+    const ignoreSubject = ctl.ignoreKinds?.includes('meta_subject') ?? false;
     let buf = '', chunks = 0, firstAt = 0;
     let decided = false, dropping = false, drops = 0;
     let firstKind: GuardKind | null = null;
@@ -128,7 +139,9 @@ export async function* guardAnswerHead(source: AsyncGenerator<string>, ctl: Guar
                 }
                 buf = buf.slice(m.index + m[0].length); dropping = false; drops++;
             }
-            const kind = classifyHead(buf);
+            if (ctl.fenceIsContent && FENCE_START.test(buf)) { decide(drops > 0 ? 'strip' : 'pass', drops > 0 ? firstKind : null); const text = buf; buf = ''; return text; }
+            const found = classifyHead(buf);
+            const kind = found && !ctl.ignoreKinds?.includes(found) ? found : null;
             if (kind) {
                 firstKind ??= kind;
                 if (ctl.mode() === 'retry') { decide('retry', kind); throw new AnswerGuardTrip(kind, true); }
@@ -138,7 +151,7 @@ export async function* guardAnswerHead(source: AsyncGenerator<string>, ctl: Guar
             }
             const head = guardHead(buf);
             if (atEnd && drops > 0 && head === '') { decide('final', firstKind); throw new AnswerGuardTrip(firstKind!, false); }
-            const t = triggerState(head);
+            const t = triggerState(head, ignoreSubject);
             const release = atEnd || t.state === 'none'
                 || (t.state === 'trigger' && (head.length >= GUARD_HEAD_CHARS || (SENTENCE_END.test(head.slice(t.len)) && !ELLIPSIS_PENDING.test(head))));
             if (!release) return undefined;
