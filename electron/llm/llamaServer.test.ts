@@ -369,6 +369,55 @@ describe('lifecycle: resource check before the spawn', () => {
         await startLlama(ON1, v.deps);
         expect(lines(v)).toEqual(['UNAVAILABLE vram free 9,800 < 13,900 MiB']);
     });
+    /** A probe that stays pending until released: a stop or a quit lands in its await (B1). */
+    function gatedProbe() {
+        let release!: (r: { commitUsedMB: number; commitLimitMB: number; vramFreeMB: number } | Error) => void;
+        const probe = () => new Promise<{ commitUsedMB: number; commitLimitMB: number; vramFreeMB: number }>((ok, bad) => { release = (r) => (r instanceof Error ? bad(r) : ok(r)); });
+        return { probe, release: (r: Parameters<typeof release>[0] = { commitUsedMB: 20_000, commitLimitMB: 60_000, vramFreeMB: 20_000 }) => release(r) };
+    }
+    const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+    it('B1: a stop while the probe is pending wins: state off, nothing spawned, no UNAVAILABLE', async () => {
+        const g = gatedProbe();
+        const w = world({ resources: g.probe });
+        const p = startLlama(ON1, w.deps);
+        await settle();
+        await stopLlama(w.deps);
+        expect(llamaState()).toBe('off');
+        g.release();
+        await p;
+        expect(w.spawns).toHaveLength(0);
+        expect(w.runs).toHaveLength(0);
+        expect(llamaState()).toBe('off');
+        expect(lines(w).filter((l) => l.startsWith('UNAVAILABLE'))).toEqual([]);
+    });
+    it('B1: a stop while the probe is pending, then the probe rejects or refuses: still off, nothing logged as UNAVAILABLE', async () => {
+        for (const outcome of [new Error('boom'), { commitUsedMB: 59_000, commitLimitMB: 60_000, vramFreeMB: 20_000 }, { commitUsedMB: 20_000, commitLimitMB: 60_000, vramFreeMB: 100 }]) {
+            resetLlamaForTest();
+            const g = gatedProbe();
+            const w = world({ resources: g.probe });
+            const p = startLlama(ON1, w.deps);
+            await settle();
+            await stopLlama(w.deps);
+            g.release(outcome);
+            await p;
+            expect(llamaState()).toBe('off');
+            expect(w.spawns).toHaveLength(0);
+            expect(lines(w).filter((l) => l.startsWith('UNAVAILABLE'))).toEqual([]);
+        }
+    });
+    it('B1: killLlamaSync (quit) while the probe is pending: nothing spawned', async () => {
+        const g = gatedProbe();
+        const w = world({ resources: g.probe });
+        const p = startLlama(ON1, w.deps);
+        await settle();
+        killLlamaSync(w.deps);
+        g.release();
+        await p;
+        await settle();
+        expect(w.spawns).toHaveLength(0);
+        expect(w.runs).toHaveLength(0);
+        expect(['ready', 'warming']).not.toContain(llamaState());
+    });
     it('the check runs after the file checks (a missing exe never reaches the probe)', async () => {
         const probe = vi.fn(res(20_000));
         const w = world({ files: [CFG.model], resources: probe });
