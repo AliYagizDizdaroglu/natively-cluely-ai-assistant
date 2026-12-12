@@ -13,6 +13,7 @@ import {
 } from './llm';
 import { getAnswerShapeGuidance, IntentResult } from './llm/IntentClassifier';
 import { NO_ANSWER_SENTINEL } from './llm/WhatToAnswerLLM';
+import { guardChatStream } from './llm/answerGuardChat';
 import { ANSWER_RESTART } from './llm/streamTaps';
 import { pinSettledQuestion } from './llm/lastInterviewerTurn';
 import { withParentExchange } from './llm/followUpParent';
@@ -660,11 +661,12 @@ export class IntelligenceEngine extends EventEmitter {
 
             const generationId = this.startGeneration();
             let fullRefined = "";
-            const stream = this.followUpLLM.generateStream(
+            // q4-1212: the refined answer meets the answer guard too (same wrapper as the typed chat)
+            const stream = guardChatStream(this.followUpLLM.generateStream(
                 lastMsg,
                 refinementRequest,
                 context
-            );
+            ), 'typed');
             let streamAborted = false;
 
             for await (const token of stream) {
@@ -970,11 +972,15 @@ export class IntelligenceEngine extends EventEmitter {
 
             const generationId = this.startGeneration();
             let fullHint = "";
-            const stream = this.codeHintLLM.generateStream(
-                imagePaths,
-                questionContext ?? undefined,
-                questionSource,
-                transcriptContext ?? undefined
+            // q4-1212: a code hint is a screenshot answer; it meets the answer guard too
+            const stream = guardChatStream(
+                this.codeHintLLM.generateStream(
+                    imagePaths,
+                    questionContext ?? undefined,
+                    questionSource,
+                    transcriptContext ?? undefined
+                ),
+                'screenshot'
             );
 
             for await (const token of stream) {
@@ -1045,7 +1051,7 @@ export class IntelligenceEngine extends EventEmitter {
             }
             const generationId = this.startGeneration();
             let fullResult = "";
-            const stream = this.brainstormLLM.generateStream(context, imagePaths);
+            const stream = guardChatStream(this.brainstormLLM.generateStream(context, imagePaths), 'screenshot');   // q4-1212: the answer guard, as the typed chat
             let streamAborted = false;
 
             for await (const token of stream) {
