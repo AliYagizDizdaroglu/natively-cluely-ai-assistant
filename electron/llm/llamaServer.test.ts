@@ -8,7 +8,7 @@ import * as cp from 'child_process';
 import { VERBAL_WHAT_TO_ANSWER_PROMPT } from './prompts';
 import {
     localLlamaEnabled, llamaConfig, llamaArgs, describeLocalLlamaAtStartup, LLAMA_LOAD_MODE_NONE, LLAMA_LOAD_TIMEOUT_MS, LLAMA_SAMPLING,
-    startLlama, stopLlama, killLlamaSync, llamaStartupCleanup, llamaState, resetLlamaForTest, WATCHDOG_SRC, watchdogImageCheck, watchdogDecision, type LlamaDeps,
+    startLlama, stopLlama, killLlamaSync, llamaStartupCleanup, llamaState, resetLlamaForTest, LLAMA_COMMIT_MB, LLAMA_COMMIT_CEILING, LLAMA_VRAM_MB, parseCommit, parseVram, probeResources, WATCHDOG_SRC, watchdogImageCheck, watchdogDecision, type LlamaDeps,
 } from './llamaServer';
 
 const HOME = 'C:\\Users\\tester';
@@ -58,8 +58,10 @@ describe('config: values', () => {
 describe('config: the command line (q4-1209 config.mjs R0_FLAGS + flags.mjs buildArgs, port changed)', () => {
     const cfg = llamaConfig({}, HOME);
     const base = ['-m', cfg.model, '-ngl', '99', '-c', '16384', '-fa', 'on', '-b', '2048', '-ub', '1024', '-np', '1', '--cache-ram', '24576', '--jinja'];
-    it('LLAMA_LOAD_MODE_NONE is false until PREREG step 1 passes (a later task flips it)', () => {
-        expect(LLAMA_LOAD_MODE_NONE).toBe(false);
+    it('LLAMA_LOAD_MODE_NONE is true: the default command line carries -lm none (q4-1210: Available RAM min 9,870 MB vs 510 MB)', () => {
+        expect(LLAMA_LOAD_MODE_NONE).toBe(true);
+        expect(llamaArgs(cfg)).toContain('-lm');
+        expect(llamaArgs(cfg).slice(llamaArgs(cfg).indexOf('-lm'), llamaArgs(cfg).indexOf('-lm') + 2)).toEqual(['-lm', 'none']);
     });
     it('without -lm none: the exact array', () => {
         expect(llamaArgs(cfg, false)).toEqual([...base, '--port', '8092']);
@@ -120,7 +122,7 @@ class FakeChild extends EventEmitter {
 
 type World = ReturnType<typeof world>;
 /** health: the status for each /health poll in order (the last repeats); warm: the warm-up's behaviour. */
-function world(o: { health?: number[]; warm?: 'ok' | 'fail' | 'hang'; netstat?: string; cmdlines?: Record<number, string | 'fail'>; alive?: number[]; pidFile?: string; files?: string[] } = {}) {
+function world(o: { resources?: () => Promise<{ commitUsedMB: number; commitLimitMB: number; vramFreeMB: number }>; health?: number[]; warm?: 'ok' | 'fail' | 'hang'; netstat?: string; cmdlines?: Record<number, string | 'fail'>; alive?: number[]; pidFile?: string; files?: string[] } = {}) {
     let t = 0;
     const logs: string[] = [];
     const spawns: Array<{ file: string; args: string[]; opts: any; child: FakeChild }> = [];
@@ -169,6 +171,7 @@ function world(o: { health?: number[]; warm?: 'ok' | 'fail' | 'hang'; netstat?: 
                 if (file === 'taskkill') { killed.push(Number(args[1])); alive.delete(Number(args[1])); return ''; }
                 return '';
             },
+            resources: o.resources ?? (async () => ({ commitUsedMB: 20_000, commitLimitMB: 60_000, vramFreeMB: 20_000 })),
             runSync: (file: string, args: string[]) => { syncs.push({ file, args }); if (file === 'taskkill') killed.push(Number(args[1])); },
             fetch: (async (url: string, init: RequestInit) => {
                 const signal = (init?.signal ?? undefined) as AbortSignal | undefined;
@@ -309,6 +312,117 @@ describe('lifecycle: start', () => {
         const w = world();
         await startLlama(ON1, w.deps);
         expect(JSON.parse(w.fileMap.get(CFG.pidFile)!)).toEqual({ pid: 4242, exe: CFG.exe, port: 8092, electronPid: 111 });
+    });
+});
+
+describe('lifecycle: resource check before the spawn', () => {
+    const LIMIT = 60_000;
+    const maxUsed = LIMIT * LLAMA_COMMIT_CEILING - LLAMA_COMMIT_MB;   // 37,600: exactly at the ceiling passes
+    const res = (commitUsedMB: number, vramFreeMB = 20_000, commitLimitMB = LIMIT) => async () => ({ commitUsedMB, commitLimitMB, vramFreeMB });
+    it('constants carry the measured values', () => {
+        expect([LLAMA_COMMIT_MB, LLAMA_COMMIT_CEILING, LLAMA_VRAM_MB]).toEqual([16_400, 0.9, 13_900]);
+    });
+    it('a fit passes and spawns', async () => {
+        const w = world({ resources: res(20_000) });
+        await startLlama(ON1, w.deps);
+        expect(llamaState()).toBe('ready');
+        expect(w.spawns.some((s) => s.file === CFG.exe)).toBe(true);
+    });
+    it('commit: one MB over the ceiling refuses, exactly at it and one MB under pass', async () => {
+        const over = world({ resources: res(maxUsed + 1) });
+        await startLlama(ON1, over.deps);
+        expect(llamaState()).toBe('unavailable');
+        expect(over.spawns).toHaveLength(0);
+        expect(over.runs).toHaveLength(0);
+        resetLlamaForTest();
+        const at = world({ resources: res(maxUsed) });
+        await startLlama(ON1, at.deps);
+        expect(llamaState()).toBe('ready');
+        resetLlamaForTest();
+        const under = world({ resources: res(maxUsed - 1) });
+        await startLlama(ON1, under.deps);
+        expect(llamaState()).toBe('ready');
+    });
+    it('vram: one MiB under refuses, exactly 13,900 passes', async () => {
+        const low = world({ resources: res(20_000, 13_899) });
+        await startLlama(ON1, low.deps);
+        expect(llamaState()).toBe('unavailable');
+        expect(low.spawns).toHaveLength(0);
+        resetLlamaForTest();
+        const ok = world({ resources: res(20_000, 13_900) });
+        await startLlama(ON1, ok.deps);
+        expect(llamaState()).toBe('ready');
+    });
+    it('a probe that rejects is unavailable, nothing spawned', async () => {
+        const w = world({ resources: async () => { throw new Error('nvidia-smi timed out'); } });
+        await startLlama(ON1, w.deps);
+        expect(llamaState()).toBe('unavailable');
+        expect(w.spawns).toHaveLength(0);
+        expect(lines(w)).toEqual(['UNAVAILABLE resource probe failed nvidia-smi timed out']);
+    });
+    it('refusal log text names the rule and the numbers', async () => {
+        const c = world({ resources: res(38_100) });
+        await startLlama(ON1, c.deps);
+        expect(lines(c)).toEqual(['UNAVAILABLE commit 38,100+16,400 > 90% of 60,000 MB']);
+        resetLlamaForTest();
+        const v = world({ resources: res(20_000, 9_800) });
+        await startLlama(ON1, v.deps);
+        expect(lines(v)).toEqual(['UNAVAILABLE vram free 9,800 < 13,900 MiB']);
+    });
+    it('the check runs after the file checks (a missing exe never reaches the probe)', async () => {
+        const probe = vi.fn(res(20_000));
+        const w = world({ files: [CFG.model], resources: probe });
+        await startLlama(ON1, w.deps);
+        expect(probe).not.toHaveBeenCalled();
+        expect(lines(w)).toEqual(['UNAVAILABLE missing exe']);
+    });
+});
+
+describe('resource probe: parsers and runner', () => {
+    it('parseCommit converts bytes to MB and accepts the compact JSON', () => {
+        expect(parseCommit('{"CommittedBytes":42949672960,"CommitLimit":64424509440}\r\n')).toEqual({ commitUsedMB: 40_960, commitLimitMB: 61_440 });
+    });
+    it('parseCommit refuses junk, non-numbers and limit <= 0, naming what was wrong', () => {
+        expect(() => parseCommit('')).toThrow(/empty/);
+        expect(() => parseCommit('not json')).toThrow(/not JSON/);
+        expect(() => parseCommit('{"CommittedBytes":"x","CommitLimit":5}')).toThrow(/CommittedBytes/);
+        expect(() => parseCommit('{"CommittedBytes":5}')).toThrow(/CommitLimit/);
+        expect(() => parseCommit('{"CommittedBytes":5,"CommitLimit":0}')).toThrow(/CommitLimit/);
+        expect(() => parseCommit('{"CommittedBytes":-1,"CommitLimit":5}')).toThrow(/CommittedBytes/);
+    });
+    it('parseVram takes the first line as MiB', () => {
+        expect(parseVram('15000\r\n2000\r\n')).toBe(15_000);
+        expect(parseVram(' 0 \n')).toBe(0);
+    });
+    it('parseVram refuses empty, non-numbers and negatives', () => {
+        expect(() => parseVram('')).toThrow(/empty/);
+        expect(() => parseVram('N/A\n')).toThrow(/not a number/);
+        expect(() => parseVram('12 MiB')).toThrow(/not a number/);
+        expect(() => parseVram('-5')).toThrow(/not a number/);
+    });
+    it('probeResources runs the two commands with the 5 s timeout and combines them', async () => {
+        const calls: Array<[string, string[], number]> = [];
+        const run = async (f: string, a: string[], t: number) => {
+            calls.push([f, a, t]);
+            return f === 'nvidia-smi' ? '15000\n' : '{"CommittedBytes":1048576000,"CommitLimit":2097152000}';
+        };
+        expect(await probeResources(run)).toEqual({ commitUsedMB: 1000, commitLimitMB: 2000, vramFreeMB: 15_000 });
+        expect(calls).toEqual(expect.arrayContaining([
+            ['powershell', ['-NoProfile', '-Command', '(Get-CimInstance Win32_PerfRawData_PerfOS_Memory | Select-Object CommittedBytes,CommitLimit | ConvertTo-Json -Compress)'], 5000],
+            ['nvidia-smi', ['--query-gpu=memory.free', '--format=csv,noheader,nounits'], 5000],
+        ]));
+    });
+    it('probeResources rejects when a command fails', async () => {
+        await expect(probeResources(async () => { throw new Error('spawn nvidia-smi ENOENT'); })).rejects.toThrow(/ENOENT/);
+    });
+    it.skipIf(process.platform !== 'win32' || process.env.NATIVELY_LIVE_PROBE !== '1')('LIVE read-only: the real probe returns sane numbers on this machine', async () => {
+        const r = await probeResources();
+        console.log(`LIVE PROBE ${JSON.stringify(r)}`);
+        expect(r.commitLimitMB).toBeGreaterThan(8_000);
+        expect(r.commitUsedMB).toBeGreaterThan(0);
+        expect(r.commitUsedMB).toBeLessThan(r.commitLimitMB);
+        expect(r.vramFreeMB).toBeGreaterThanOrEqual(0);
+        expect(r.vramFreeMB).toBeLessThanOrEqual(24_576);
     });
 });
 

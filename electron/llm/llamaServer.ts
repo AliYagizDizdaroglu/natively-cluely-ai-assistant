@@ -37,14 +37,18 @@ export const LLAMA_SAMPLING = {
 export const LLAMA_LOAD_TIMEOUT_MS = 240_000;
 
 /**
- * `-lm none` (llama.cpp's load mode that reads the weights into memory instead of mapping them). q4-1209 REPORT: with the default load
- * mode Available RAM fell to 208-472 MB beside Chrome + Broadcast, so it must not ship; with `-lm none` Available stayed at 11.1-11.7 GB at
- * the same speed but with ~16 GB private commit (86%), pressure untested. PREREG step 1 (q4-1210) decides: PASS -> true, otherwise false
- * ("RAM concern open"). Until that result exists it stays false; PLAN Task 10 flips it, test first.
- * `false` is the load mode q4-1209 says must NOT ship: NATIVELY_LOCAL_LLAMA must not be enabled on a real machine before PREREG step 1 has passed
- * and Task 10 has flipped this to true (review M5; no runtime VRAM/RAM gate exists, so the default is the only protection).
+ * `-lm none` (llama.cpp reads the weights into memory instead of mapping them). Measured 2026-12-11 (q4-1210), beside the app + Chrome
+ * camera page + Broadcast: the default load mode dropped Available RAM to 510 MB; `-lm none` kept it at a min of 9,870 MB over 60/60
+ * answers, at ~16.4 GB private commit and a GPU peak of 14,311 of 16,384 MiB. Its cost is commit: see the resource check in runStart.
  */
-export const LLAMA_LOAD_MODE_NONE = false;
+export const LLAMA_LOAD_MODE_NONE = true;
+
+/** Private commit of llama-server with `-lm none`: measured 16,377 MB (q4-1210 U1), rounded up. */
+export const LLAMA_COMMIT_MB = 16_400;
+/** Refuse a start that would take system commit past this share of the commit limit: another app at 93.5% went to 99.3% on this load and Windows grew the pagefile by 10.8 GB; normal use peaked at 81%. */
+export const LLAMA_COMMIT_CEILING = 0.90;
+/** VRAM the load needs: measured peak 14,311 MiB from a 919 MiB baseline = 13,392, plus a 500 MiB margin. */
+export const LLAMA_VRAM_MB = 13_900;
 
 /** Unset, empty or '0' is off; exactly '1' is on; anything else is refused (a typo must not fly silently, on or off). Read per call. */
 export function localLlamaEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -115,6 +119,44 @@ export function describeLocalLlamaAtStartup(
 export type LlamaState = 'off' | 'loading' | 'warming' | 'ready' | 'down' | 'unavailable';
 
 interface ChildLike { pid?: number; on(ev: string, cb: (...a: any[]) => void): unknown; unref?(): void }
+export interface ResourceSnapshot { commitUsedMB: number; commitLimitMB: number; vramFreeMB: number }
+type RunFn = (file: string, args: string[], timeoutMs: number) => Promise<string>;
+const PROBE_TIMEOUT_MS = 5000;
+const COMMIT_PS = '(Get-CimInstance Win32_PerfRawData_PerfOS_Memory | Select-Object CommittedBytes,CommitLimit | ConvertTo-Json -Compress)';
+const MIB = 1024 * 1024;
+
+/** Strict: anything but a JSON object with CommittedBytes >= 0 and CommitLimit > 0 (bytes) throws, naming the field. */
+export function parseCommit(out: string): { commitUsedMB: number; commitLimitMB: number } {
+    if (!out.trim()) throw new Error('commit output empty');
+    let j: any;
+    try { j = JSON.parse(out); } catch { throw new Error(`commit output not JSON: ${out.trim().slice(0, 80)}`); }
+    const used = j?.CommittedBytes, limit = j?.CommitLimit;
+    if (typeof used !== 'number' || !Number.isFinite(used) || used < 0) throw new Error(`commit CommittedBytes not a non-negative number: ${JSON.stringify(used)}`);
+    if (typeof limit !== 'number' || !Number.isFinite(limit) || limit <= 0) throw new Error(`commit CommitLimit not a positive number: ${JSON.stringify(limit)}`);
+    return { commitUsedMB: Math.round(used / MIB), commitLimitMB: Math.round(limit / MIB) };
+}
+
+/** Strict: the first line of nvidia-smi's output must be a non-negative integer (MiB). */
+export function parseVram(out: string): number {
+    if (!out.trim()) throw new Error('nvidia-smi output empty');
+    const first = out.split(/\r?\n/)[0].trim();
+    if (!/^\d+$/.test(first)) throw new Error(`nvidia-smi first line not a number: ${first.slice(0, 40)}`);
+    return Number(first);
+}
+
+const realRun: RunFn = (file, args, timeoutMs) => new Promise<string>((resolve, reject) => {
+    cp.execFile(file, args, { timeout: timeoutMs, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => (err ? reject(err) : resolve(String(stdout))));
+});
+
+/** The real probe: async child processes only (a synchronous spawn froze a harness for 10 s). */
+export async function probeResources(run: RunFn = realRun): Promise<ResourceSnapshot> {
+    const [commit, vram] = await Promise.all([
+        run('powershell', ['-NoProfile', '-Command', COMMIT_PS], PROBE_TIMEOUT_MS),
+        run('nvidia-smi', ['--query-gpu=memory.free', '--format=csv,noheader,nounits'], PROBE_TIMEOUT_MS),
+    ]);
+    return { ...parseCommit(commit), vramFreeMB: parseVram(vram) };
+}
+
 export interface LlamaDeps {
     platform: NodeJS.Platform;
     home: string;
@@ -131,6 +173,8 @@ export interface LlamaDeps {
     /** Async process runner: stdout, rejects on a non-zero exit, a spawn failure or the timeout. */
     run: (file: string, args: string[], timeoutMs: number) => Promise<string>;
     runSync: (file: string, args: string[]) => void;
+    /** Commit and free VRAM right now; rejects on any failure (an unknown memory state is not a fit). */
+    resources: () => Promise<ResourceSnapshot>;
     fetch: typeof fetch;
 }
 
@@ -151,10 +195,9 @@ function defaultLlamaDeps(): LlamaDeps {
         isAlive: (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; } },
         fs,
         spawn: (file, args, opts) => cp.spawn(file, args, opts as cp.SpawnOptions) as unknown as ChildLike,
-        run: (file, args, timeoutMs) => new Promise<string>((resolve, reject) => {
-            cp.execFile(file, args, { timeout: timeoutMs, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => (err ? reject(err) : resolve(String(stdout))));
-        }),
+        run: realRun,
         runSync: (file, args) => { cp.spawnSync(file, args, { windowsHide: true, timeout: 5000 }); },
+        resources: () => probeResources(),
         fetch: (...a) => globalThis.fetch(...a),
     };
 }
@@ -310,6 +353,13 @@ async function runStart(env: NodeJS.ProcessEnv, d: LlamaDeps): Promise<void> {
     if (d.platform !== 'win32') return unavailable('win32 only');
     if (!d.fs.existsSync(cfg.exe)) return unavailable('missing exe');
     if (!d.fs.existsSync(cfg.model)) return unavailable('missing model');
+    let r: ResourceSnapshot;
+    try { r = await d.resources(); } catch (e) { return unavailable(`resource probe failed ${errMsg(e)}`); }
+    const n = (x: number) => x.toLocaleString('en-US');
+    if (r.commitUsedMB + LLAMA_COMMIT_MB > LLAMA_COMMIT_CEILING * r.commitLimitMB) {
+        return unavailable(`commit ${n(r.commitUsedMB)}+${n(LLAMA_COMMIT_MB)} > ${Math.round(LLAMA_COMMIT_CEILING * 100)}% of ${n(r.commitLimitMB)} MB`);
+    }
+    if (r.vramFreeMB < LLAMA_VRAM_MB) return unavailable(`vram free ${n(r.vramFreeMB)} < ${n(LLAMA_VRAM_MB)} MiB`);
     const s: Session = { pid: undefined, watchdogPid: undefined, exited: false, stopping: false, ctl: new AbortController() };
     session = s;
     const stale = await cleanStale(cfg, d, true);
