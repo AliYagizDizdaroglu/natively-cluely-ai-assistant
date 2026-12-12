@@ -68,6 +68,13 @@ describe.each<ChatPath>(['typed', 'screenshot'])('guardChatStream, path=%s', (p)
         expect(out.join('')).toBe(FENCED);
         expect(log.filter((l) => l.includes('trip'))).toEqual([]);
     });
+    it('rule 3 (review m6): a fence after leading whitespace or a newline is content too, with no false trip', async () => {
+        for (const text of ['\n' + FENCED, '  ' + FENCED]) {
+            const { out, log } = await run(p, text.slice(0, 5), text.slice(5));
+            expect(out.join('')).toBe(text);
+            expect(log.filter((l) => l.includes('trip'))).toEqual([]);
+        }
+    });
     it('rule 4: a final trip passes the ORIGINAL text, logged final-passthrough (thinking with nothing left)', async () => {
         const { out, log } = await run(p, THINK_ONLY.slice(0, 9), THINK_ONLY.slice(9));
         expect(out.join('')).toBe(THINK_ONLY);

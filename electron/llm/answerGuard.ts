@@ -77,7 +77,7 @@ export type GuardCtl = {
 // Triggers are the starts the patterns can match (lower case). Word triggers need a non-letter after them ("Users" is not "user").
 const SUBJECT_TRIGGERS = ['the user', 'the interviewer', 'user', 'interviewer'];   // the starts of meta_subject
 const WORD_TRIGGERS = [...SUBJECT_TRIGGERS, 'thinking', 'the current thinking', 'json'];
-const FENCE_START = /^s*(?:```|~~~)/;
+const FENCE_START = /^\s*(?:```|~~~)/;
 const SYMBOL_TRIGGERS = ['{', '['];
 const SENTENCE_END = /[.?!:\n]/;
 const BLANK_LINE = /\r?\n[ \t]*\r?\n/;
