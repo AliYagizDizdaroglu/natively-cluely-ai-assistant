@@ -16,6 +16,7 @@ import { stripSuggestionBlock } from "./llm/verbalStreamFilter"
 import { classifyIntent } from "./llm/IntentClassifier"
 import { VERBAL_TYPED_PROMPT } from "./llm/prompts"
 import { selectedModelLabel } from "./llm/modelLabels"
+import { guardChatStream, guardChatText } from "./llm/answerGuardChat"
 import { SCREENSHOT_CHAIN_MODEL } from "./LLMHelper"
 
 export function initializeIpcHandlers(appState: AppState): void {
@@ -402,7 +403,8 @@ export function initializeIpcHandlers(appState: AppState): void {
     }
     try {
       const result = await appState.processingHelper.getLLMHelper().analyzeImageFiles([resolved])
-      return result
+      // q4-1212: the screenshot answer meets the answer guard here too (it bypasses WhatToAnswerLLM)
+      return { ...result, text: await guardChatText(result.text, 'screenshot') }
     } catch (error: any) {
       throw error
     }
@@ -410,7 +412,8 @@ export function initializeIpcHandlers(appState: AppState): void {
 
   safeHandle("gemini-chat", async (event, message: string, imagePaths?: string[], context?: string, options?: { skipSystemPrompt?: boolean }) => {
     try {
-      const result = await appState.processingHelper.getLLMHelper().chatWithGemini(message, imagePaths, context, options?.skipSystemPrompt);
+      // q4-1212: typed and screenshot answers meet the answer guard here too (they bypass WhatToAnswerLLM)
+      const result = await guardChatText(await appState.processingHelper.getLLMHelper().chatWithGemini(message, imagePaths, context, options?.skipSystemPrompt), imagePaths?.length ? 'screenshot' : 'typed');
 
       console.log(`[IPC] gemini - chat response: `, result ? result.substring(0, 50) : "(empty)");
 
@@ -617,6 +620,9 @@ export function initializeIpcHandlers(appState: AppState): void {
           // model pin is the screenshot modelOverride set just above.
           stream = llmHelper.streamChat(message, imagePaths, context, options?.skipSystemPrompt ? "" : undefined, options?.ignoreKnowledgeMode, modelOverride, undefined, myAbort.signal);
         }
+
+        // q4-1212: the one stream both branches end in (typed verbal, streamChat typed and screenshot) meets the answer guard here
+        stream = guardChatStream(stream!, imagePaths?.length ? 'screenshot' : 'typed');
 
         for await (const token of stream!) {
           // Bail if a newer stream has taken over

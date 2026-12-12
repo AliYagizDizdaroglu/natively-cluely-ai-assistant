@@ -16,7 +16,7 @@ import * as path from "path";
 
 // Diagnostic file logger — writes to project root so we can read it from outside electron
 const DIAG_LOG = path.join(process.cwd(), "verbal-diag.log");
-function diagLog(msg: string) {
+export function diagLog(msg: string) {
     // Only from the app's Electron main process. The file is the LIVE app's diagnostic
     // log (cwd of the checkout), and any other process started there appends look-alike
     // lines: a unit test's synthetic "boom"/"socket hang up" landed in the middle of a real
