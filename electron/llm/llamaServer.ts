@@ -342,19 +342,21 @@ export function startLlama(env: NodeJS.ProcessEnv = process.env, partial?: Parti
     setState('loading');
     const myGen = gen, waitPrev = prevRun;   // waitPrev is read NOW: a later stop may set prevRun to this very run
     const mine = starting = (async () => {
-        try { await startupCleanup; await stopping; await waitPrev; if (gen !== myGen) return; await runStart(env, d); } catch (e) { setState('down'); d.log(`start failed ${errMsg(e)}`); }
+        try { await startupCleanup; await stopping; await waitPrev; if (gen !== myGen) return; await runStart(env, d, myGen); } catch (e) { setState('down'); d.log(`start failed ${errMsg(e)}`); }
     })();
     return mine.finally(() => { if (starting === mine) starting = null; });
 }
 
-async function runStart(env: NodeJS.ProcessEnv, d: LlamaDeps): Promise<void> {
+async function runStart(env: NodeJS.ProcessEnv, d: LlamaDeps, myGen: number): Promise<void> {
     const cfg = llamaConfig(env, d.home);
     const unavailable = (why: string) => { setState('unavailable'); d.log(`UNAVAILABLE ${why}`); };
     if (d.platform !== 'win32') return unavailable('win32 only');
     if (!d.fs.existsSync(cfg.exe)) return unavailable('missing exe');
     if (!d.fs.existsSync(cfg.model)) return unavailable('missing model');
-    let r: ResourceSnapshot;
-    try { r = await d.resources(); } catch (e) { return unavailable(`resource probe failed ${errMsg(e)}`); }
+    let r: ResourceSnapshot | Error;
+    try { r = await d.resources(); } catch (e) { r = e instanceof Error ? e : new Error(String(e)); }
+    if (gen !== myGen) return;   // B1: a stop or a quit landed in the probe's await (up to 5 s): spawn nothing, log nothing
+    if (r instanceof Error) return unavailable(`resource probe failed ${errMsg(r)}`);
     const n = (x: number) => x.toLocaleString('en-US');
     if (r.commitUsedMB + LLAMA_COMMIT_MB > LLAMA_COMMIT_CEILING * r.commitLimitMB) {
         return unavailable(`commit ${n(r.commitUsedMB)}+${n(LLAMA_COMMIT_MB)} > ${Math.round(LLAMA_COMMIT_CEILING * 100)}% of ${n(r.commitLimitMB)} MB`);
