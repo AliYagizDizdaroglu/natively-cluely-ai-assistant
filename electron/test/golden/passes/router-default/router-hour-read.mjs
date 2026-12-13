@@ -23,7 +23,7 @@ export const EASY_CAUGHT_MIN = 13;                   // of 20 EASY
 export const HARD_MISROUTED_MAX = 1;                 // of 27 HARD
 export const VOID_DISPATCH_FLOOR = 10;               // a router `session failed` with dispatches_before < 10 voids the run
 const MAIN_ROOT = 'C:\\Users\\sotka\\OneDrive\\Masaüstü\\natively-cluely-ai-assistant';
-const REASONS = ['-', 'garbled-hard', 'too-short', 'too-long', 'incomplete', 'incomplete-after-show', 'marker', 'late', 'router-down', 'no-router-turn', 'unpaired', 'dup'];
+const REASONS = ['-', 'garbled-hard', 'too-short', 'too-long', 'incomplete', 'incomplete-after-show', 'marker', 'late', 'router-down', 'no-router-turn', 'unpaired', 'dup', 'long-question'];
 const NO_DECIDER = new Set(['late', 'no-router-turn', 'unpaired', 'router-down']);   // M2: no deciding router turn
 const ROW4 = new Set(['marker', 'too-long', 'incomplete', 'too-short']);              // spec 4.3 row 4 (shown=pipeline, route=invalid)
 
