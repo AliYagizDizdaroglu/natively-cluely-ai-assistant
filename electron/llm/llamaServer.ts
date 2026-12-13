@@ -121,7 +121,7 @@ export type LlamaState = 'off' | 'loading' | 'warming' | 'ready' | 'down' | 'una
 interface ChildLike { pid?: number; on(ev: string, cb: (...a: any[]) => void): unknown; unref?(): void }
 export interface ResourceSnapshot { commitUsedMB: number; commitLimitMB: number; vramFreeMB: number }
 type RunFn = (file: string, args: string[], timeoutMs: number) => Promise<string>;
-const PROBE_TIMEOUT_MS = 5000;
+const PROBE_TIMEOUT_MS = 15_000;   // a cold first PowerShell CIM call measured 6.0 s (warm 0.5 s) and the old 5 s limit refused Qwen4 at meeting start (smoke 2026-12-13 run A)
 const COMMIT_PS = '(Get-CimInstance Win32_PerfRawData_PerfOS_Memory | Select-Object CommittedBytes,CommitLimit | ConvertTo-Json -Compress)';
 const MIB = 1024 * 1024;
 
@@ -355,7 +355,7 @@ async function runStart(env: NodeJS.ProcessEnv, d: LlamaDeps, myGen: number): Pr
     if (!d.fs.existsSync(cfg.model)) return unavailable('missing model');
     let r: ResourceSnapshot | Error;
     try { r = await d.resources(); } catch (e) { r = e instanceof Error ? e : new Error(String(e)); }
-    if (gen !== myGen) return;   // B1: a stop or a quit landed in the probe's await (up to 5 s): spawn nothing, log nothing
+    if (gen !== myGen) return;   // B1: a stop or a quit landed in the probe's await (up to 15 s): spawn nothing, log nothing
     if (r instanceof Error) return unavailable(`resource probe failed ${errMsg(r)}`);
     const n = (x: number) => x.toLocaleString('en-US');
     if (r.commitUsedMB + LLAMA_COMMIT_MB > LLAMA_COMMIT_CEILING * r.commitLimitMB) {
