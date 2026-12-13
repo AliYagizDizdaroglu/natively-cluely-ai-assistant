@@ -449,7 +449,7 @@ describe('resource probe: parsers and runner', () => {
         expect(() => parseVram('12 MiB')).toThrow(/not a number/);
         expect(() => parseVram('-5')).toThrow(/not a number/);
     });
-    it('probeResources runs the two commands with the 5 s timeout and combines them', async () => {
+    it('probeResources runs the two commands with the 15 s timeout (a cold first PowerShell CIM call measured 6.0 s: smoke 12-13 run A) and combines them', async () => {
         const calls: Array<[string, string[], number]> = [];
         const run = async (f: string, a: string[], t: number) => {
             calls.push([f, a, t]);
@@ -457,8 +457,8 @@ describe('resource probe: parsers and runner', () => {
         };
         expect(await probeResources(run)).toEqual({ commitUsedMB: 1000, commitLimitMB: 2000, vramFreeMB: 15_000 });
         expect(calls).toEqual(expect.arrayContaining([
-            ['powershell', ['-NoProfile', '-Command', '(Get-CimInstance Win32_PerfRawData_PerfOS_Memory | Select-Object CommittedBytes,CommitLimit | ConvertTo-Json -Compress)'], 5000],
-            ['nvidia-smi', ['--query-gpu=memory.free', '--format=csv,noheader,nounits'], 5000],
+            ['powershell', ['-NoProfile', '-Command', '(Get-CimInstance Win32_PerfRawData_PerfOS_Memory | Select-Object CommittedBytes,CommitLimit | ConvertTo-Json -Compress)'], 15000],
+            ['nvidia-smi', ['--query-gpu=memory.free', '--format=csv,noheader,nounits'], 15000],
         ]));
     });
     it('probeResources rejects when a command fails', async () => {
