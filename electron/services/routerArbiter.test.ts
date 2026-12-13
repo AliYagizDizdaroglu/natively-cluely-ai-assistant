@@ -926,3 +926,31 @@ describe('RouterArbiter: fix-1119 A restart (same generation, re-asked after a m
     expect((h.sent[1] as { p: { restart?: boolean } }).p.restart).toBeUndefined();
   });
 });
+
+describe('RouterArbiter: G1 a long dispatched question always goes to the pipeline', () => {
+  const dq = (h: H, question: string) => { h.go(Q); h.a.turnDispatched(1, Q, Q, 'vad', question); };
+  const liveSays = (h: H) => {
+    h.go(Q + 600); h.a.routerTurn(rt(1, 'Sure, here is a short spoken answer for you today.', Q + 600, done(Q + 600)));
+    h.a.forward(tok(1, 'Pipe ')); h.a.forward(fin(1, 'Pipe')); h.a.forward(end(1));
+  };
+
+  it('a 20-word question that Live would answer: pipeline shown, route=hard reason=long-question', () => {
+    const h = boot(); dq(h, words(20)); liveSays(h);
+    expect(sigs(h)).toEqual(['tok:Pipe |pipeline@1', 'fin:Pipe|pipeline@1']);
+    expect(one(h)).toMatchObject({ route: 'hard', reason: 'long-question', shown: 'pipeline' });
+  });
+
+  it.each([19, 15])('a %i-word question is unchanged: Live shown', (n) => {
+    const h = boot(); dq(h, words(n)); liveSays(h);
+    expect(one(h)).toMatchObject({ route: 'easy-answer', reason: '-', shown: 'live' });
+  });
+
+  it('a long question where Live already said hard keeps the hard reason', () => {
+    const h = boot();
+    h.go(Q - 100); h.a.routerTurn(rt(1, 'hard".hard".hard', Q - 100, done(Q - 100)));
+    dq(h, words(77));
+    h.a.forward(tok(1, 'Pipe ')); h.a.forward(fin(1, 'Pipe')); h.a.forward(end(1));
+    expect(sigs(h)).toEqual(['tok:Pipe |pipeline@1', 'fin:Pipe|pipeline@1']);
+    expect(one(h)).toMatchObject({ route: 'hard', reason: 'garbled-hard', shown: 'pipeline' });
+  });
+});

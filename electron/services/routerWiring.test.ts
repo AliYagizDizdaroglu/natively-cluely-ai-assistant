@@ -49,20 +49,20 @@ describe('turnIdentity: open / close / stale-replace order', () => {
 describe('answered: the dispatch feed', () => {
   it('uses the turn machine speechEnd when there is one', () => {
     const { w, calls } = setup({ now: 5000, speechEnd: { at: 900, src: 'vad' } });
-    w.answered(3);
-    expect(calls).toEqual([['turnDispatched', 3, 5000, 900, 'vad']]);
+    w.answered(3, 'why?');
+    expect(calls).toEqual([['turnDispatched', 3, 5000, 900, 'vad', 'why?']]);
   });
   it('m-1: a speechEnd that belongs to another turn (or to none) is not used: the dispatch time stands in', () => {
     for (const current of [4, null]) {
       const { w, calls } = setup({ now: 5000, speechEnd: { at: 900, src: 'vad' }, current });
-      w.answered(3);
-      expect(calls).toEqual([['turnDispatched', 3, 5000, 5000, 'final']]);
+      w.answered(3, 'why?');
+      expect(calls).toEqual([['turnDispatched', 3, 5000, 5000, 'final', 'why?']]);
     }
   });
   it('falls back to (now, now, final) when speechEnd is null', () => {
     const { w, calls } = setup({ now: 5000, speechEnd: null });
-    w.answered(3);
-    expect(calls).toEqual([['turnDispatched', 3, 5000, 5000, 'final']]);
+    w.answered(3, 'why?');
+    expect(calls).toEqual([['turnDispatched', 3, 5000, 5000, 'final', 'why?']]);
   });
   it('is idempotent per turn id (the wiring\'s own guard)', () => {
     const { w, calls } = setup();

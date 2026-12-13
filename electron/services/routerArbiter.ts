@@ -31,7 +31,8 @@ export const LIVE_LABEL = 'gemini-3.8-live';
 const PAIR_WINDOW_MS = 2000;   // spec 4.3: pairing window after a turn closes
 const DECIDE_MS = 2000;        // spec 4.3: decision deadline, Q + 2000
 const CAP_MS = 10_000;         // spec 4.3: the Live cap, Q + 10 000
-const KEEP_TURNS = 50;         // linear scans below are fine at ~50 turns per run
+const ROUTER_LONG_QUESTION_WORDS = 20;   // longest RE item 15 words; RH05 23, RH09 77; dossier q4-1212 A
+const KEEP_TURNS = 50;        // linear scans below are fine at ~50 turns per run
 
 type Mode = 'pending' | 'pipeline' | 'live' | 'appended';
 
@@ -46,7 +47,7 @@ interface RT {
 interface Decision { row: 1 | 2 | 3 | 4 | 5; shown: 'pipeline' | 'live'; reason: string }
 interface Turn {
   id: number; openedAt: number | null; closedAt: number | null; dispatchedAt: number | null;
-  q: number; qSrc: QSrc; routerUpAtQ: boolean; earAtQ: '3.1' | '2.5';
+  q: number; qSrc: QSrc; question: string | null; routerUpAtQ: boolean; earAtQ: '3.1' | '2.5';
   rts: RT[]; decider: RT | null; decision: Decision | null;
   deadlineTimer: unknown; mode: Mode;
   held: Outbound[]; pipeSource: string | null; pipeText: string; finalText: string | null;
@@ -101,11 +102,11 @@ export class RouterArbiter {
     return !t || t.decision?.shown === 'pipeline';
   }
 
-  turnDispatched(id: number, at: number, q: number, qSrc: QSrc): void {
+  turnDispatched(id: number, at: number, q: number, qSrc: QSrc, question?: string): void {
     if (!this.deps.enabled || this.dispatched.has(id)) return;     // item 19: idempotent per id
     this.dispatched.add(id);
     const t = this.turn(id);
-    t.dispatchedAt = at; t.q = q; t.qSrc = qSrc;
+    t.dispatchedAt = at; t.q = q; t.qSrc = qSrc; t.question = question ?? null;
     t.routerUpAtQ = this.routerUpAt(q); t.earAtQ = this.earAt(q);
     this.deps.diag(`[Router] dispatch turn=${id} at=${at} q_at=${q} q_src=${qSrc} router=${t.routerUpAtQ ? 'up' : 'down'} ear=${t.earAtQ}`);
     this.chooseDecider(t);
@@ -215,12 +216,15 @@ export class RouterArbiter {
     const now = this.deps.now();
     if (!t.routerUpAtQ) return this.decide(t, 1, 'pipeline', 'router-down');
     const d = t.decider; const deadline = t.q + DECIDE_MS;
-    if (!d || d.firstWordAt === null || d.firstWordAt > deadline) {
+    const spoke = !!d && d.firstWordAt !== null && d.firstWordAt <= deadline;
+    const fw = spoke ? completeFirstWord(d!.text, d!.ended)! : null;
+    if (fw !== null && isHardWord(fw)) return this.decide(t, 3, 'pipeline', routeFirstWord(fw).reason);
+    // G1: a long question is a hard one whatever Live's first word is; decided at once, without waiting for Live.
+    if (t.question !== null && tokensOf(t.question).length >= ROUTER_LONG_QUESTION_WORDS) return this.decide(t, 3, 'pipeline', 'long-question');
+    if (fw === null) {
       if (now >= deadline) this.decide(t, 2, 'pipeline', '');       // reason resolved at line time: late / no-router-turn
       return;
     }
-    const fw = completeFirstWord(d.text, d.ended)!;
-    if (isHardWord(fw)) return this.decide(t, 3, 'pipeline', routeFirstWord(fw).reason);
     const c = checkCompleted(d.text, d.completed, d.ended, false);
     if (!c.ok) return this.decide(t, 4, 'pipeline', c.reason);       // I1, "Heart." included
     t.live.V = Math.max(d.firstWordAt, t.dispatchedAt);
@@ -492,7 +496,7 @@ export class RouterArbiter {
     let t = this.turns.find((x) => x.id === id);
     if (t) return t;
     t = {
-      id, openedAt: null, closedAt: null, dispatchedAt: null, q: 0, qSrc: 'final', routerUpAtQ: true, earAtQ: '3.1',
+      id, openedAt: null, closedAt: null, dispatchedAt: null, q: 0, qSrc: 'final', question: null, routerUpAtQ: true, earAtQ: '3.1',
       rts: [], decider: null, decision: null, deadlineTimer: undefined, mode: 'pending',
       held: [], pipeSource: null, pipeText: '', finalText: null, pipeFirstAt: null, pipeEnded: false, pipeEndAt: null, pipeEndKind: null,
       historyText: null, historyAdded: false, pQuestion: null, pConf: null,

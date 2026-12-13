@@ -1155,7 +1155,7 @@ export class AppState {
       broadcast: (channel, payload) => this.broadcast(channel, payload),
       turnAnswered: (turnId, at) => this.turn.answered(turnId, at),
       noteAnswered: () => this.liveRouter?.noteAnswered(),   // opens the ear's short-follow-up window (open until the next interviewer question is dispatched, 180 s cap: GeminiLiveRouter FOLLOWUP_CAP_MS)
-      routerAnswered: (turnId) => this.routerWiring.answered(turnId),   // the arbiter's Q: before the pipeline request, so the engine's events find the turn dispatched
+      routerAnswered: (turnId, question) => this.routerWiring.answered(turnId, question),   // the arbiter's Q: before the pipeline request, so the engine's events find the turn dispatched
       outcomeDispatched: (turnId, dedupId) => this.answerOutcome.dispatched(turnId, dedupId),
       answerDetection: (d, opts) => this.answerDetection(d as DetectionInput, opts),
       now: Date.now,
