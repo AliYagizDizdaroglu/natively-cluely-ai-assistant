@@ -333,6 +333,24 @@ describe('interviewerTurn — unfinished text, classification, fail-safe', () =>
     });
 });
 
+describe('defect #3: a connective before "?" goes out at the gate, unsealed', () => {
+    it('dispatches at GATE_MS (not the +2.5 s hold), unsealed, and a continuation supersedes it (seal on)', () => {
+        const turn = createInterviewerTurn(undefined, undefined, { seal: true });
+        turn.speech(true, T);
+        turn.final('Is it better to cache at the edge or?"', T + 3000);
+        turn.detected('whisper', T + 3400);
+        turn.speech(false, T + 3200);
+        const d = turn.tick(T + 4400);
+        expect(d).toMatchObject({ kind: 'dispatch', finished: true, gateMs: 1200 });
+        expect((d as { sealed?: true }).sealed).toBeUndefined();
+        turn.speech(true, T + 5000);
+        turn.final('in the database?', T + 7000);
+        turn.speech(false, T + 6500);
+        turn.tick(T + 7200);
+        expect(turn.tick(T + 7700)).toMatchObject({ kind: 'supersede', replaces: 'Is it better to cache at the edge or?"' });
+    });
+});
+
 describe('interviewerTurn — continuation, supersede, close', () => {
     function dispatched(): ReturnType<typeof createInterviewerTurn> {
         const turn = createInterviewerTurn();
