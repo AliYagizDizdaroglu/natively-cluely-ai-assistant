@@ -116,7 +116,8 @@ export function readsFinished(text: string): boolean {
     if (w.length < 4) return false;
     if (!TERMINATOR.test(t)) return false;
     const body = t.replace(TERMINATOR, '');
-    if (/,$/.test(body) || TRAILING_CONNECTIVE.test(body)) return false;
+    // A connective before a "?" ("... at the edge or?") is a finished question: 0 of 43 such finals in 74 run logs were followed by more speech (defect #3, 2026-12-13).
+    if (/,$/.test(body) || (TRAILING_CONNECTIVE.test(body) && !/\?["'”’)\]]*$/.test(t))) return false;
     const sentences = t.split(/(?<=[.?!])\s+/).filter(Boolean);
     if (sentences.length === 1 && /\.$/.test(t) && w.length <= 6) return false; // a lead-in: "Let's do some code."
     return true;
@@ -127,7 +128,8 @@ export function readsFinished(text: string): boolean {
  * A lead-in, a context sentence, a clause cut by a pause, or a statement is not one: its turn keeps merging.
  */
 export function completeQuestion(text: string): boolean {
-    return readsFinished(text) && /\?["'”’)\]]*$/.test(text.trim());
+    // A connective before the "?" dispatches without the hold (readsFinished) but does not seal: a continuation still supersedes it.
+    return readsFinished(text) && /\?["'”’)\]]*$/.test(text.trim()) && !TRAILING_CONNECTIVE.test(text.trim().replace(TERMINATOR, ''));
 }
 
 export type TurnDecision =
