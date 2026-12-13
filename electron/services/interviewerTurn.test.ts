@@ -48,6 +48,17 @@ describe('readsFinished — the rules the s50a/after9 replay validated', () => {
         'Okay so',
         'Tell me about the trade-offs of',
     ])('unfinished: %s', (t) => expect(readsFinished(t)).toBe(false));
+    // Defect #3 (2026-12-13): a connective before a "?" is a finished question. 43 such finals in 74 run logs, 0 followed by
+    // more speech within 3.7 s; each was held +2.5 s (RE16 every flight). Before "." or with a trailing comma it still holds.
+    it.each([
+        'Is it better to cache at the edge or?',
+        'Would you pick Postgres for this, or Kafka, or something else like?',
+    ])('finished, connective before "?": %s', (t) => expect(readsFinished(t)).toBe(true));
+    it.each([
+        'Would you cache at the edge or.',
+        'Would you cache at the edge or',
+        'Would you cache this at the edge,?',
+    ])('still unfinished: %s', (t) => expect(readsFinished(t)).toBe(false));
 });
 
 describe('interviewerTurn — one dispatch at the gate', () => {
