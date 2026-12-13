@@ -5,3 +5,4 @@ One row per pass over the golden questions, oldest first. "in-app" is the best a
 | pass | record | roster | commit | heard | delivered | doubles | supersedes | long whole | TTFT p90 | in-app | arms | grader |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 2026-12-13T09-54-50-q4-1210 | [record](2026-12-13T09-54-50-q4-1210.md) | live40  47 items | 03b9b48 | 47/47 | 47 | 0 | 0 | — | 6.8 s | not graded | gemini-3.1-flash-lite_low not graded · gemini-3.5-flash-lite_captured-high not graded · gemini-3.5-flash-lite_high not graded | — |
+| 2026-12-13T13-59-30-f3-drill | [record](2026-12-13T13-59-30-f3-drill.md) | live40  47 items | 5dae6cc | 47/47 | 47 | 0 | 0 | — | 9.5 s | not graded | gemini-3.1-flash-lite_low not graded · gemini-3.5-flash-lite_captured-high not graded · gemini-3.5-flash-lite_high not graded | — |
