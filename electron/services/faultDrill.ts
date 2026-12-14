@@ -127,3 +127,61 @@ export function drilledLeg(kind: GeminiFailKind, is31: boolean, stop: AbortSigna
 
 /** ear-mute: the same-length chunk of zero PCM, so the ear's session stays fed like the real silent episodes (a starved session's own close would void the drill). */
 export const muteChunk = (chunk: Buffer, muted: boolean): Buffer => (muted ? Buffer.alloc(chunk.length) : chunk);
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// Answer-guard drill (q4-1210 DESIGN, harness-only): NATIVELY_DRILL_GUARD="<kind>@<answer ordinal>", one token. Ordinals count the
+// meeting's ANSWERS (one per answerSignal, at the first guarded stream). Injected at the GUARD'S INPUT (after stripModelSentinel and
+// stripCueBlock), never in the raw stream, so the `__model_source` sentinel and the cue block never leak into prose:
+//   meta    the answer's FIRST stream gets `The user is asking about this. ` in front -> trip -> retry -> pass
+//   meta2   BOTH streams of the answer get it -> retry, then strip (a one-paragraph answer has nothing left: the named no-answer)
+//   error   the FIRST stream is replaced by `{"error": {"code": "drill"}}` -> retry
+// Refused (logged, nothing armed) when packaged, without NATIVELY_AUTOSTART_MEETING=1, or on a parse error, in that order.
+// ---------------------------------------------------------------------------------------------------------------------------
+export type GuardDrillKind = 'meta' | 'meta2' | 'error';
+export interface GuardDrillToken { kind: GuardDrillKind; n: number }
+export interface GuardDrillParse { ok: boolean; token?: GuardDrillToken; reason?: 'packaged' | 'not-harness' | 'parse'; badToken?: string }
+export const GUARD_DRILL_META_PREFIX = 'The user is asking about this. ';
+export const GUARD_DRILL_ERROR_TEXT = '{"error": {"code": "drill"}}';
+
+export function parseGuardDrill(spec: string, env: { packaged: boolean; harness: boolean }): GuardDrillParse {
+    if (env.packaged) return { ok: false, reason: 'packaged' };
+    if (!env.harness) return { ok: false, reason: 'not-harness' };
+    const m = /^(meta|meta2|error)@([1-9]\d*)$/.exec(spec);
+    if (!m) return { ok: false, reason: 'parse', badToken: spec };
+    return { ok: true, token: { kind: m[1] as GuardDrillKind, n: Number(m[2]) } };
+}
+
+let guardDrill: GuardDrillToken | null = null;
+let guardDrillOrdinal = 0;
+const guardDrillAnswers = new WeakMap<AbortSignal, { n: number; streams: number }>();
+
+/** Arm at meeting start. Logs `armed` or `refused`; the answer ordinal restarts at 0. */
+export function armGuardDrill(spec: string, env: { packaged: boolean; harness: boolean }): boolean {
+    const r = parseGuardDrill(spec, env);
+    if (!r.ok || !r.token) {
+        console.log(`[Drill] refused reason=${r.reason}${r.reason === 'parse' ? ` ${r.badToken}` : ''}`);
+        return false;
+    }
+    guardDrill = r.token;
+    guardDrillOrdinal = 0;
+    console.log(`[Drill] armed guard ${spec}`);
+    return true;
+}
+export function clearGuardDrill(): void { guardDrill = null; guardDrillOrdinal = 0; }
+
+/**
+ * A guarded stream of this answer begins. The first stream of an answer counts the answer; returns what to inject into THIS stream, or
+ * null. Needs the answer's own signal (the engine always passes one); without it, or when nothing is armed, nothing is counted.
+ */
+export function guardDrillConsume(signal: AbortSignal | undefined): { kind: 'prefix' | 'replace'; text: string } | null {
+    if (!guardDrill || !signal) return null;
+    let entry = guardDrillAnswers.get(signal);
+    if (!entry) { entry = { n: ++guardDrillOrdinal, streams: 0 }; guardDrillAnswers.set(signal, entry); }
+    const stream = entry.streams++;
+    if (entry.n !== guardDrill.n) return null;
+    const { kind } = guardDrill;
+    const inject = kind === 'meta' ? stream === 0 : kind === 'meta2' ? stream <= 1 : stream === 0;
+    if (!inject) return null;
+    console.log(`[Drill] guard answer=${entry.n} kind=${kind} stream=${stream}`);
+    return kind === 'error' ? { kind: 'replace', text: GUARD_DRILL_ERROR_TEXT } : { kind: 'prefix', text: GUARD_DRILL_META_PREFIX };
+}
