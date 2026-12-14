@@ -1236,3 +1236,46 @@ describe.skipIf(!haveRuns)('fix-1119 F calibration on the recorded runs', () => 
         expect(st.items.filter((i: any) => i.raceLoss).map((i: any) => i.id)).toEqual(['ST02', 'ST03', 'ST04']);
     });
 });
+
+/** D1 2026-12-14: a corrected one-word onset is no longer a lost utterance (the 11-11 RE16 class stays caught). */
+describe('lostUtterances: a one-word onset interim followed by an empty final', () => {
+    const T0 = Date.parse('2026-01-01T00:00:00.000Z');
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const DG = '[DeepgramStreaming] Transcript event — ';
+    const compute = (events: [number, string, string][]) => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'i60-lost-'));
+        try {
+            const timeline = { startedAt: iso(T0 - 1000), startedMs: T0 - 1000, startDebug: 0, endDebug: 1e9, startDiag: 0, endDiag: 1e9, endedAt: iso(T0 + 60000), items: [] as any[] };
+            fs.writeFileSync(path.join(dir, 'interview60.timeline.json'), JSON.stringify(timeline, null, 1));
+            fs.writeFileSync(path.join(dir, 'natively_debug.log'), events.map(([at, kind, text]) => kind === 'close' ? `${iso(T0 + at)} [LOG] [DeepgramStreaming] Closed (code=1011, reason=x)` : `${iso(T0 + at)} [LOG] ${DG}isFinal=${kind === 'final'}, text="${text}"`).join('\n') + '\n');
+            fs.writeFileSync(path.join(dir, 'verbal-diag.log'), '');
+            return computeRunFromFiles({ debugLog: path.join(dir, 'natively_debug.log'), diagLog: path.join(dir, 'verbal-diag.log'), timelinePath: path.join(dir, 'interview60.timeline.json'), answersPath: path.join(dir, 'x.json') });
+        } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    };
+    it('1 word interim, empty final, a different non-empty final 0.8 s later: resolved', () => {
+        const m = compute([[1000, 'interim', 'kubo'], [2400, 'final', ''], [3200, 'final', 'explain the eviction policy tradeoffs']]);
+        expect(m.lostUtterances).toBe(0);
+        expect(m.resolvedEmptyFinals).toBe(1);
+    });
+    it('2+ word interim, empty final, a non-matching final within 5 s: still lost (RE16 class)', () => {
+        const m = compute([[1000, 'interim', 'kubo flurb zanth plim'], [2400, 'final', ''], [3200, 'final', 'explain the eviction policy tradeoffs']]);
+        expect(m.lostUtterances).toBe(1);
+    });
+    it('control: 1 word interim, empty final, no later final within 5 s: still lost', () => {
+        const m = compute([[1000, 'interim', 'kubo'], [2400, 'final', ''], [9000, 'final', 'explain the eviction policy tradeoffs']]);
+        expect(m.lostUtterances).toBe(1);
+    });
+    it('edge: the resolving final at exactly +5000 ms after the empty final is resolved', () => {
+        expect(compute([[1000, 'interim', 'kubo'], [2400, 'final', ''], [7400, 'final', 'explain the eviction policy tradeoffs']]).lostUtterances).toBe(0);
+    });
+    it('edge: the resolving final at +5001 ms is lost', () => {
+        expect(compute([[1000, 'interim', 'kubo'], [2400, 'final', ''], [7401, 'final', 'explain the eviction policy tradeoffs']]).lostUtterances).toBe(1);
+    });
+    it('edge: a 2-word interim with no overlap is lost (the rule is exactly one word)', () => {
+        expect(compute([[1000, 'interim', 'kubo flurb'], [2400, 'final', ''], [3200, 'final', 'explain the eviction policy tradeoffs']]).lostUtterances).toBe(1);
+    });
+    it('socket flap: a close between the interim and the resolving final voids the one-word rule', () => {
+        const m = compute([[1000, 'interim', 'kubo'], [1500, 'close', ''], [2400, 'final', ''], [3200, 'final', 'explain the eviction policy tradeoffs']]);
+        expect(m.lostUtterances).toBe(1);
+    });
+});
