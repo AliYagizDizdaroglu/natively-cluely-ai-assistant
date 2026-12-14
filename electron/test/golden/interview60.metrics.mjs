@@ -187,6 +187,8 @@ export function computeRunFromFiles({ debugLog, diagLog, timelinePath, answersPa
         const words = normWords(lost.text);
         const probe = words.slice(0, 3).join(' ');
         const later = finals.filter((g) => g.text && g.at > lost.at && g.at - lost.at <= 5000);
+        // D1 2026-12-14: 21/22 historic lost events were a corrected 1-word onset (Deepgram hears the clip's start as one wrong word, closes empty, finalizes the question next); 11-11 RE16 (4-word interim, socket flap) is the real case and stays lost.
+        if (lost.text.trim().split(/\s+/).length === 1 && later.length) return later[0];
         return later.find((g) => probe && normWords(g.text).join(' ').includes(probe))
             ?? later.find((g) => { const t = normWords(g.text).join(' '); return words.filter((w) => t.includes(w)).length >= Math.min(3, words.length); })
             ?? null;
