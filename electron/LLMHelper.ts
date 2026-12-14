@@ -31,7 +31,7 @@ import {
 } from "./llm/qwenFallback"
 import { geminiFailDrillEnter, drilledLeg } from "./services/faultDrill"
 import { ollamaChatStream, QwenDeadlineError, QwenTotalTimeoutError } from "./llm/qwenLocal"
-import { llamaChatStream } from "./llm/llamaLocal"
+import { llamaChatStream, cueRuleToUser } from "./llm/llamaLocal"
 import { localLlamaEnabled, llamaState, llamaConfig } from "./llm/llamaServer"
 import { deepVariableReplacer, getByPath, injectImageIntoMessages } from './utils/curlUtils';
 import curl2Json from "@bany/curl-to-json";
@@ -3723,8 +3723,9 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       const llamaCfg = llama ? llamaConfig() : null;
       const qwenModel = llamaCfg ? (llamaCfg.model.split(/[\\/]/).pop() ?? llamaCfg.model) : qwenFallbackModel();   // llama: the gguf's file name
       qwenNote(`start reason=${want} round=${round} model=${qwenModel} at ${since()}ms`);
+      const llamaMsgs = llamaCfg ? cueRuleToUser(systemInstruction, userMessage) : null;   // q4-1214 B: the llama leg's system message stays cacheable
       const q = start(QWEN_LEG, (sig) => llamaCfg ? llamaChatStream({
-        systemInstruction, userMessage, signal: sig, port: llamaCfg.port,
+        systemInstruction: llamaMsgs!.system, userMessage: llamaMsgs!.user, signal: sig, port: llamaCfg.port,
         onDone: (d) => qwenNote(`done promptTok=${d.promptTok} promptMs=${d.promptMs} evalTok=${d.evalTok} evalMs=${d.evalMs} doneReason=${d.doneReason} reasoningChars=${d.reasoningChars}`),
       }) : ollamaChatStream({
         model: qwenModel, systemInstruction, userMessage, signal: sig,

@@ -16,7 +16,8 @@ import { WhatToAnswerLLM } from './WhatToAnswerLLM';
 import { AnswerTimeoutError } from './AnswerTimeoutError';
 import { qwenBreakerReset, qwenBreakerFailure, qwenBreakerEntry } from './qwenFallback';
 import { llamaConfig } from './llamaServer';
-import { plan, resetSdk, sdkModels, captureConsole, type SdkStep } from './hedgeTestKit';
+import { plan, resetSdk, sdkModels, captureConsole, generateContentStream, type SdkStep } from './hedgeTestKit';
+import { CUE_RULE } from './prompts';
 
 const MSG = 'How would you shard this?';
 const ENV = ['NATIVELY_VERBAL_HEDGE', 'NATIVELY_VERBAL_HEDGE_TRIGGER_MS', 'NATIVELY_QWEN_FALLBACK', 'NATIVELY_LOCAL_LLAMA', 'NATIVELY_LLAMA_PORT', 'NATIVELY_QWEN_START_MS', 'NATIVELY_QWEN_STALL_MS', 'NATIVELY_GEMINI_THINKING_LEVEL', 'NATIVELY_VERBAL_PRIMARY_MODEL'];
@@ -112,6 +113,46 @@ describe('the leg on llama-server', () => {
         expect(has(/qwen leg: start reason=stall/)).toBe(true);
         expect(ollamaCalls().some((f) => f.url.endsWith('/api/chat'))).toBe(true);
         expect(llamaCalls()).toHaveLength(0);
+    });
+});
+
+describe('q4-1214 B: the cue rule moves to the user message on the llama leg only', () => {
+    const CUE_MSG = 'Walk me through how you would design the cache, the queue, and the retry policy.';   // cueRuleApplies: true (a comma, a standalone "and")
+    const run = async (msg: string, llama: boolean) => {
+        if (!llama) { delete process.env.NATIVELY_LOCAL_LLAMA; srv.state = 'down'; }
+        resetSdk(); plan.push('stall', 'stall');
+        const ctl = new AbortController();
+        const cap = setTimeout(() => ctl.abort(new AnswerTimeoutError(30000)), 30000);
+        const gen = new WhatToAnswerLLM(new LLMHelper('fake-gemini-key')).generateStream(msg, undefined, { intent: 'general', confidence: 0.9, answerShape: '' } as any, undefined, false, undefined, undefined, undefined, undefined, ctl.signal);
+        const finished = (async () => { try { for await (const _ of gen) { /* drain */ } } catch { /* the stalled legs may end the answer */ } clearTimeout(cap); })();
+        await vi.advanceTimersByTimeAsync(31000);
+        await finished;
+    };
+    const geminiSystems = () => generateContentStream.mock.calls.map((c) => (c[0] as any).config?.systemInstruction as string);
+
+    it('llama leg: the system message has no cue rule, the user message opens with it; Gemini keeps the rule in its system message', async () => {
+        await run(CUE_MSG, true);
+        const body = llamaCalls()[0].body;
+        expect(body.messages[0].content.includes('[CUES FIRST]')).toBe(false);
+        expect(body.messages[1].content.startsWith(CUE_RULE.trim())).toBe(true);
+        const gem = geminiSystems();
+        expect(gem.length).toBeGreaterThan(0);
+        for (const s of gem) expect(s.includes(CUE_RULE)).toBe(true);
+    });
+    it('llama leg: a cue and a non-cue question send the same system message', async () => {
+        await run(CUE_MSG, true);
+        const cueSystem = llamaCalls()[0].body.messages[0].content;
+        fetched = []; fetchStub.mockClear(); qwenBreakerReset(); generateContentStream.mockClear();
+        await run(MSG, true);
+        expect(llamaCalls()[0].body.messages[0].content).toBe(cueSystem);
+    });
+    it('Ollama leg (flag off): exactly the original pair, the cue rule still in the system message', async () => {
+        await run(CUE_MSG, false);
+        const chat = ollamaCalls().find((f) => f.url.endsWith('/api/chat'))!;
+        const sys = chat.body.messages.find((m: any) => m.role === 'system').content;
+        const usr = chat.body.messages.find((m: any) => m.role === 'user').content;
+        expect(sys.includes(CUE_RULE)).toBe(true);
+        expect(usr.startsWith(CUE_RULE.trim())).toBe(false);
     });
 });
 

@@ -1,8 +1,21 @@
 import { QWEN_FIRST_TOKEN_MS, QWEN_TOTAL_MS } from './qwenFallback';
 import { QwenDeadlineError, QwenTotalTimeoutError, type QwenDoneInfo } from './qwenLocal';
 import { LLAMA_DEFAULT_PORT, LLAMA_SAMPLING } from './llamaServer';
+import { CUE_RULE } from './prompts';
 
 export { LLAMA_DEFAULT_PORT, LLAMA_SAMPLING };   // defined in llamaServer.ts (a leaf module): the leg, the warm-up and the server must agree on them
+
+/**
+ * The cue rule moves from the system message to the head of the user message. The local model is a hybrid that can only reuse its prompt
+ * cache from a checkpoint at the END of the system message; the rule is in the system message for only some questions (cueRuleApplies), so
+ * the system message used to differ between consecutive questions and the whole ~5,000-token prompt was re-read (lab q4-1214 A6: 2,135 ->
+ * 883 ms median, cue-format output unchanged in A7). Exactly one occurrence is moved; none or several (not guessed at) leave both strings as given.
+ */
+export function cueRuleToUser(system: string, user: string): { system: string; user: string } {
+    const parts = system.split(CUE_RULE);
+    if (parts.length !== 2) return { system, user };
+    return { system: parts.join(''), user: `${CUE_RULE.trim()}\n\n${user}` };
+}
 
 /** What ollamaChatStream's done info carries, plus the length of the reasoning text llama-server streamed and this leg never yields. */
 export type LlamaDoneInfo = QwenDoneInfo & { reasoningChars: number };
