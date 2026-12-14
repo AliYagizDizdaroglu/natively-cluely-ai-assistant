@@ -1236,3 +1236,33 @@ describe.skipIf(!haveRuns)('fix-1119 F calibration on the recorded runs', () => 
         expect(st.items.filter((i: any) => i.raceLoss).map((i: any) => i.id)).toEqual(['ST02', 'ST03', 'ST04']);
     });
 });
+
+/** D1 2026-12-14: a corrected one-word onset is no longer a lost utterance (the 11-11 RE16 class stays caught). */
+describe('lostUtterances: a one-word onset interim followed by an empty final', () => {
+    const T0 = Date.parse('2026-01-01T00:00:00.000Z');
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const DG = '[DeepgramStreaming] Transcript event — ';
+    const compute = (events: [number, string, string][]) => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'i60-lost-'));
+        try {
+            const timeline = { startedAt: iso(T0 - 1000), startedMs: T0 - 1000, startDebug: 0, endDebug: 1e9, startDiag: 0, endDiag: 1e9, endedAt: iso(T0 + 60000), items: [] as any[] };
+            fs.writeFileSync(path.join(dir, 'interview60.timeline.json'), JSON.stringify(timeline, null, 1));
+            fs.writeFileSync(path.join(dir, 'natively_debug.log'), events.map(([at, kind, text]) => `${iso(T0 + at)} [LOG] ${DG}isFinal=${kind === 'final'}, text="${text}"`).join('\n') + '\n');
+            fs.writeFileSync(path.join(dir, 'verbal-diag.log'), '');
+            return computeRunFromFiles({ debugLog: path.join(dir, 'natively_debug.log'), diagLog: path.join(dir, 'verbal-diag.log'), timelinePath: path.join(dir, 'interview60.timeline.json'), answersPath: path.join(dir, 'x.json') });
+        } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    };
+    it('1 word interim, empty final, a different non-empty final 0.8 s later: resolved', () => {
+        const m = compute([[1000, 'interim', 'kubo'], [2400, 'final', ''], [3200, 'final', 'explain the eviction policy tradeoffs']]);
+        expect(m.lostUtterances).toBe(0);
+        expect(m.resolvedEmptyFinals).toBe(1);
+    });
+    it('2+ word interim, empty final, a non-matching final within 5 s: still lost (RE16 class)', () => {
+        const m = compute([[1000, 'interim', 'kubo flurb zanth plim'], [2400, 'final', ''], [3200, 'final', 'explain the eviction policy tradeoffs']]);
+        expect(m.lostUtterances).toBe(1);
+    });
+    it('control: 1 word interim, empty final, no later final within 5 s: still lost', () => {
+        const m = compute([[1000, 'interim', 'kubo'], [2400, 'final', ''], [9000, 'final', 'explain the eviction policy tradeoffs']]);
+        expect(m.lostUtterances).toBe(1);
+    });
+});
