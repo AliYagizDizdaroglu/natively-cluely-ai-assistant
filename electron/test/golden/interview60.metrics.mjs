@@ -176,7 +176,7 @@ export function computeRunFromFiles({ debugLog, diagLog, timelinePath, answersPa
     const emptyAfterPartial = finals.filter((f) => !f.text).map((f) => {
         const lastPartial = partials.filter((p) => p.at < f.at && f.at - p.at < 12000).pop();
         const lastFinal = finals.filter((g) => g.at < f.at && g.text).pop();
-        return lastPartial && (!lastFinal || lastPartial.at > lastFinal.at) ? { at: f.at, text: lastPartial.text } : null;
+        return lastPartial && (!lastFinal || lastPartial.at > lastFinal.at) ? { at: f.at, text: lastPartial.text, interimAt: lastPartial.at } : null;
     }).filter(Boolean);
     // …unless a non-empty final within 5 s carries the partial's words: a healthy,
     // long-lived Deepgram socket closes a silent segment with an empty final and
@@ -187,8 +187,9 @@ export function computeRunFromFiles({ debugLog, diagLog, timelinePath, answersPa
         const words = normWords(lost.text);
         const probe = words.slice(0, 3).join(' ');
         const later = finals.filter((g) => g.text && g.at > lost.at && g.at - lost.at <= 5000);
-        // D1 2026-12-14: 21/22 historic lost events were a corrected 1-word onset (Deepgram hears the clip's start as one wrong word, closes empty, finalizes the question next); 11-11 RE16 (4-word interim, socket flap) is the real case and stays lost.
-        if (lost.text.trim().split(/\s+/).length === 1 && later.length) return later[0];
+        // D1 2026-12-14: most historic lost events were a corrected 1-word onset (Deepgram hears the clip's start as one wrong word, closes empty, finalizes the question next). Not across a socket close/reconnect: there the old overlap test decides.
+        const flapped = (g) => [...sttClosedAt, ...sttReconnectAt].some((t) => t >= lost.interimAt && t <= g.at);
+        if (lost.text.trim().split(/\s+/).length === 1) { const one = later.find((g) => !flapped(g)); if (one) return one; }
         return later.find((g) => probe && normWords(g.text).join(' ').includes(probe))
             ?? later.find((g) => { const t = normWords(g.text).join(' '); return words.filter((w) => t.includes(w)).length >= Math.min(3, words.length); })
             ?? null;
