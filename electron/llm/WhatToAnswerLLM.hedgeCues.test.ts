@@ -164,7 +164,7 @@ describe('hedge x cue mode', () => {
     // The state between D and D2 (review M1): the early close reports on "Te", the fence filter's 3-character carry
     // holds it, the stream dies with nothing shown, so the redirect runs — and the once-guard drops the redirect's block:
     // the candidate reads the DEAD stream's cue over the redirect's prose. Today the same death shows the redirect's cues.
-    // The window is up to 3 characters, up to 48 for an opener the line filter holds ("I'm going to walk you through").
+    // The window is up to 3 characters: the fence filter's carry.
     const DIES_INSIDE_THE_HOLDS = { thenFail: ['__CUES__\n1| first stream cue a\n', 'Te'] };
 
     it("D3. a stream that dies after the early close but before its first words clear the filters is redirected: its cue over the redirect's prose", async () => {
