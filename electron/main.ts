@@ -2430,7 +2430,7 @@ export class AppState {
     });
     router.on('question', (q: { question: string; intent: 'verbal' | 'coding' | 'behavioral'; followUp?: true }) => {
       if (!this.isMeetingActive || this.liveMode === 'off') return;
-      console.log(`[Main] Live question (${q.intent}, mode=${this.liveMode}${q.followUp ? ', follow-up' : ''}): "${q.question.slice(0, 80)}"`);
+      console.log(`[Main] Live question (${q.intent}, mode=${this.liveMode}${q.followUp ? ', follow-up' : ''}${q.src ? `, src=${q.src}` : ''}): "${q.question.slice(0, 80)}"`);
       this.reconcileAndDispatchLive(q.question, q.intent, false, q.followUp === true);
     });
     // Shadow captions: Live's own transcription of the interviewer channel,
