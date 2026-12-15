@@ -31,12 +31,12 @@ export function createRouterWiring(deps: WiringDeps) {
     },
 
     /** dispatchDetection's answer branch. No turnId (typed, manual, chip) is no dispatch. */
-    answered(turnId: number | undefined): void {
+    answered(turnId: number | undefined, question?: string): void {
       if (turnId == null || dispatched.has(turnId)) return;
       dispatched.add(turnId);
       const at = deps.now();
       const se = deps.currentTurnId() === turnId ? deps.speechEnd() : null;   // m-1: another turn's speech end is not this turn's Q
-      arbiter.turnDispatched(turnId, at, se?.at ?? at, se?.src ?? 'final');
+      arbiter.turnDispatched(turnId, at, se?.at ?? at, se?.src ?? 'final', question);
     },
 
     // The three payloads are today's (main.ts suggested_answer_token / suggested_answer / _source), plus turnId/origin
