@@ -48,6 +48,17 @@ describe('readsFinished — the rules the s50a/after9 replay validated', () => {
         'Okay so',
         'Tell me about the trade-offs of',
     ])('unfinished: %s', (t) => expect(readsFinished(t)).toBe(false));
+    // Defect #3 (2026-12-13): a connective before a "?" is a finished question. 43 such finals in 74 run logs, 0 followed by
+    // more speech within 3.7 s; each was held +2.5 s (RE16 every flight). Before "." or with a trailing comma it still holds.
+    it.each([
+        'Is it better to cache at the edge or?',
+        'Would you pick Postgres for this, or Kafka, or something else like?',
+    ])('finished, connective before "?": %s', (t) => expect(readsFinished(t)).toBe(true));
+    it.each([
+        'Would you cache at the edge or.',
+        'Would you cache at the edge or',
+        'Would you cache this at the edge,?',
+    ])('still unfinished: %s', (t) => expect(readsFinished(t)).toBe(false));
 });
 
 describe('interviewerTurn — one dispatch at the gate', () => {
@@ -319,6 +330,24 @@ describe('interviewerTurn — unfinished text, classification, fail-safe', () =>
         turn.detected('live', T);
         expect(turn.tick(T + 7999)).toEqual({ kind: 'hold', reason: 'undetected' });
         expect(turn.tick(T + 8000)).toEqual({ kind: 'close', reason: 'nothing-heard' });
+    });
+});
+
+describe('defect #3: a connective before "?" goes out at the gate, unsealed', () => {
+    it('dispatches at GATE_MS (not the +2.5 s hold), unsealed, and a continuation supersedes it (seal on)', () => {
+        const turn = createInterviewerTurn(undefined, undefined, { seal: true });
+        turn.speech(true, T);
+        turn.final('Is it better to cache at the edge or?"', T + 3000);
+        turn.detected('whisper', T + 3400);
+        turn.speech(false, T + 3200);
+        const d = turn.tick(T + 4400);
+        expect(d).toMatchObject({ kind: 'dispatch', finished: true, gateMs: 1200 });
+        expect((d as { sealed?: true }).sealed).toBeUndefined();
+        turn.speech(true, T + 5000);
+        turn.final('in the database?', T + 7000);
+        turn.speech(false, T + 6500);
+        turn.tick(T + 7200);
+        expect(turn.tick(T + 7700)).toMatchObject({ kind: 'supersede', replaces: 'Is it better to cache at the edge or?"' });
     });
 });
 
