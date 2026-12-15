@@ -18,8 +18,11 @@ export function turnDispatchInput<T extends MarkedDetection>(base: T, d: Extract
 
 /** R36 round 3: a Live claim under 4 words is never admitted. It does not apply to a turn dispatch whose text is the interviewer's own STT finals (textFromLive === false): that text is not a Live claim, whichever ear marked the turn first (EF06). Tightened: an unverifiable detection still drops. */
 export function dropsAsLiveFragment(d: { source: 'live' | 'whisper'; followUp?: boolean; question: string; turnDispatch?: boolean; textFromLive?: boolean; verdict?: MarkedDetection['verdict'] }): boolean {
-    return d.source === 'live' && !d.followUp && isFragment(d.question) && !isTurnFinalsExempt(d);
+    return d.source === 'live' && !d.followUp && isFragment(d.question) && !isTurnFinalsExempt(d) && !isVerified(d.verdict);
 }
+
+/** 2026-12-15: a Live claim checked against the transcript (match / paraphrase) is a real question however short ("What is overfitting?"); the drop's target is the unverified or replaced short claim. */
+const isVerified = (v?: MarkedDetection['verdict']): boolean => v === 'match' || v === 'paraphrase';
 
 /** The exemption alone: a turn dispatch whose text is STT finals AND whose detection was checked against the transcript (verdict not unverifiable). */
 export function isTurnFinalsExempt(d: { turnDispatch?: boolean; textFromLive?: boolean; verdict?: MarkedDetection['verdict'] }): boolean {

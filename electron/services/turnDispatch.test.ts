@@ -121,9 +121,25 @@ describe('dropsAsLiveFragment — the Live-fragment drop spares a turn dispatch 
     const q = { source: 'live' as const, question: "What's the downside?" };
     it('live + turn dispatch + text from STT finals + 3 words -> not dropped', () => expect(dropsAsLiveFragment({ ...q, turnDispatch: true, textFromLive: false, verdict: 'match' })).toBe(false));
     it('same 3-word finals case with verdict unverifiable -> dropped', () => expect(dropsAsLiveFragment({ ...q, turnDispatch: true, textFromLive: false, verdict: 'unverifiable' })).toBe(true));
-    it('same with Live text -> dropped', () => expect(dropsAsLiveFragment({ ...q, turnDispatch: true, textFromLive: true, verdict: 'match' })).toBe(true));
-    it('a live mark (no turnDispatch) of 3 words -> dropped', () => expect(dropsAsLiveFragment(q)).toBe(true));
-    it('turn dispatch with textFromLive unset -> dropped', () => expect(dropsAsLiveFragment({ ...q, turnDispatch: true })).toBe(true));
+    it('same with Live text and verdict unverifiable -> dropped', () => expect(dropsAsLiveFragment({ ...q, turnDispatch: true, textFromLive: true, verdict: 'unverifiable' })).toBe(true));
+    it('a live mark (no turnDispatch, no verdict) of 3 words -> dropped', () => expect(dropsAsLiveFragment(q)).toBe(true));
+    it('turn dispatch with textFromLive unset and no verdict -> dropped', () => expect(dropsAsLiveFragment({ ...q, turnDispatch: true })).toBe(true));
+
+    // 2026-12-15: a short Live question verified against the transcript is a real question ("What is overfitting?"),
+    // not a fabricated fragment; only unverified or replaced short claims stay dropped.
+    it.each(['What is overfitting?', "What's the downside?", 'Redis or Memcached?', 'Example?'])(
+        'live short %s with verdict match/paraphrase -> not dropped, any mark shape', (question) => {
+            for (const verdict of ['match', 'paraphrase'] as const) {
+                expect(dropsAsLiveFragment({ source: 'live', question, verdict })).toBe(false);
+                expect(dropsAsLiveFragment({ source: 'live', question, verdict, turnDispatch: true, textFromLive: true })).toBe(false);
+            }
+        });
+    it.each(['unverifiable', 'replaced'] as const)('live short with verdict %s -> still dropped', (verdict) => {
+        expect(dropsAsLiveFragment({ source: 'live', question: 'What is overfitting?', verdict })).toBe(true);
+        expect(dropsAsLiveFragment({ source: 'live', question: 'Explain bias.', verdict })).toBe(true);
+    });
+    it('short Live question with verdict unverifiable is dropped even as a turn dispatch on Live text', () =>
+        expect(dropsAsLiveFragment({ source: 'live', question: 'Explain bias.', verdict: 'unverifiable', turnDispatch: true, textFromLive: true })).toBe(true));
     it('whisper 3 words -> not dropped', () => expect(dropsAsLiveFragment({ ...q, source: 'whisper' })).toBe(false));
     it('live 4+ words -> not dropped', () => expect(dropsAsLiveFragment({ source: 'live', question: 'What is the downside here?' })).toBe(false));
     it('live follow-up -> not dropped', () => expect(dropsAsLiveFragment({ ...q, followUp: true })).toBe(false));

@@ -100,6 +100,15 @@ describe('hasQuestionSubstance: one-topic questions (2026-12-15 flights)', () =>
     expect(hasQuestionSubstance(q), q).toBe(true);
   });
 
+  // One per added back-channel / placeholder word, so removing any of them from FUNCTION_WORDS fails here.
+  it.each([
+    'Yeah.', 'Yep.', 'Yup.', 'Yes.', 'No.', 'Sure.', 'Thanks.', 'Thank you.', 'Uh-huh?', 'Uh?', 'Mhm.', 'Mm.', 'Hm.',
+    'Gotcha.', 'Nice.', 'Great.', 'Good.', 'Fine.', 'Exactly.', 'Indeed.', 'Alright.', 'Ok.', 'Oh?', 'Ah.', 'Huh?',
+    'Well?', 'Pardon?', 'Such?', 'Anything?', 'Something?', 'Ones?', 'Else?',
+  ])('drops the lone back-channel %s', (q) => {
+    expect(hasQuestionSubstance(q), q).toBe(false);
+  });
+
   it.each([
     'What is?', 'What?', 'And the?', 'Okay.', 'Hmm?', 'Right?', 'So?', 'Um, so what is',
     'Okay, cool.', 'Hmm, interesting.', 'Sorry?', 'Really?', 'Go on?',
