@@ -39,7 +39,8 @@ describe('short follow-ups after an answered turn', () => {
         expect(h.questions[0]).toMatchObject({ question: 'Why that one?', followUp: true });
     });
 
-    it.each(['Why?', 'How so?', 'Which one?', 'And then?', 'What else?', 'And what would you do differently?'])(
+    it.each(['Why?', 'How so?', 'Which one?', 'And then?', 'What else?', 'And what would you do differently?',
+        'Why not?', 'Then what?', 'Such as?', 'Like what?', 'For example?', 'For instance?', 'Anything else?'])(
         'keeps %s right after an answer', async (q) => {
             const h = await started();
             h.router.noteAnswered();
@@ -92,7 +93,7 @@ describe('short follow-ups after an answered turn', () => {
         expect(h.questions).toHaveLength(0);
     });
 
-    it.each(['Okay.', 'Hmm?', 'Right?', 'What is?', 'So?', 'Um, so what is'])(
+    it.each(['Okay.', 'Hmm?', 'Right?', 'What is?', 'So?', 'Um, so what is', 'What?', 'And the?', 'Go on?', 'Sorry?', 'Okay, cool.', 'Hmm, interesting.'])(
         'still drops junk %s right after an answer, and still acks it', async (q) => {
             const h = await started();
             h.router.noteAnswered();
@@ -111,11 +112,21 @@ describe('short follow-ups after an answered turn', () => {
     });
 });
 
+describe('one-topic questions need no preceding answer', () => {
+    it.each(['What is overfitting?', "What's the downside?", 'Example?'])('keeps %s with no answer before it', async (q) => {
+        const h = await started();
+        h.fire(q);
+        expect(h.questions.map((x) => x.question)).toEqual([q]);
+        expect(h.questions[0].followUp).toBeUndefined();
+    });
+});
+
 describe('isFollowUpQuestion', () => {
     it('accepts only a pinned set of "?"-ended follow-up shapes', () => {
-        for (const q of ['Why?', 'Why not?', 'Why that one?', 'How so?', 'How come?', 'Which one?', 'And then?', 'Then what?', 'What else?', 'And why?'])
+        for (const q of ['Why?', 'Why not?', 'Why that one?', 'How so?', 'How come?', 'Which one?', 'And then?', 'Then what?', 'What else?', 'And why?',
+            'Such as?', 'Like what?', 'For example?', 'For instance?', 'Anything else?'])
             expect(isFollowUpQuestion(q), q).toBe(true);
-        for (const q of ['Why', 'Right?', 'Hmm?', 'Okay?', 'What is?', 'Really?', 'Why did you', 'Tell me about yourself.'])
+        for (const q of ['Why', 'Right?', 'Hmm?', 'Okay?', 'What is?', 'Really?', 'Why did you', 'Tell me about yourself.', 'Go on?', 'Sorry?', 'Okay, cool.', 'What?'])
             expect(isFollowUpQuestion(q), q).toBe(false);
     });
 });

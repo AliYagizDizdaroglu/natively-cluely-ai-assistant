@@ -87,6 +87,28 @@ describe('hasQuestionSubstance', () => {
   });
 });
 
+describe('hasQuestionSubstance: one-topic questions (2026-12-15 flights)', () => {
+  it.each([
+    'What is overfitting?',
+    "What's the downside?",
+    'Example?',
+    'Redis or Memcached?',
+    'What is a Docker image?',
+    'When is PR AUC better?',
+    'Tell me about yourself.',
+  ])('keeps %s (one content word is enough)', (q) => {
+    expect(hasQuestionSubstance(q), q).toBe(true);
+  });
+
+  it.each([
+    'What is?', 'What?', 'And the?', 'Okay.', 'Hmm?', 'Right?', 'So?', 'Um, so what is',
+    'Okay, cool.', 'Hmm, interesting.', 'Sorry?', 'Really?', 'Go on?',
+    'Why?', 'How so?', 'And then?', 'Then what?', 'Like what?', 'What is not?',
+  ])('still drops contentless %s', (q) => {
+    expect(hasQuestionSubstance(q), q).toBe(false);
+  });
+});
+
 describe('GeminiLiveRouter fragment suppression', () => {
   it('does not emit a question for a contentless fragment, but still acks it', async () => {
     const h = makeHarness();
