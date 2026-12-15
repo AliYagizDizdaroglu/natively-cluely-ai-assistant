@@ -113,7 +113,7 @@ const FUNCTION_WORDS = new Set([
   'ah', 'alright', 'cool', 'else', 'exactly', 'fine', 'go', 'good', 'gotcha', 'great', 'hm', 'hmm',
   'huh', 'indeed', 'interesting', 'mhm', 'mm', 'nice', 'no', 'not', 'oh', 'ok', 'okay', 'one', 'ones',
   'pardon', 'really', 'right', 'sorry', 'such', 'sure', 'thank', 'thanks', 'uh', 'well', 'yeah', 'yep',
-  'yes', 'yup', 'anything', 'something',
+  'yes', 'yup', 'anything', 'something', 'uh-huh', 'mm-hmm', 'mm-hm',
 ]);
 
 /**
@@ -171,14 +171,17 @@ const FOLLOWUP_SHAPES: RegExp[] = [
   /^(?:and )?(?:then )?what happened(?: next)?$/,
   /^and then$/,
   /^then what$/,
-  /^(?:such as|like what|for example|for instance|anything else)$/,
+  /^(?:such as|like what|for example|for instance|(?:is there |was there )?anything else|something else)$/,
   /^(?:and |but |so )?what would you do (?:differently|instead|next)$/,
 ];
+
+/** Discourse words that may open a follow-up ("Okay, what else?"); stripped before matching so the pinned shapes stay anchored. A lone filler ("Okay?") strips to nothing and matches no shape. */
+const LEADING_FILLER = /^(?:(?:okay|ok|alright|right|sure|so|well|yeah|yes|no|hmm|really|interesting|great|good|cool|i see|got it)\s+)+/;
 
 export function isFollowUpQuestion(question: string): boolean {
   const q = question.trim();
   if (!/\?$/.test(q)) return false;
-  const body = q.toLowerCase().replace(/[^a-z' ]/g, ' ').replace(/\s+/g, ' ').trim();
+  const body = q.toLowerCase().replace(/[^a-z' ]/g, ' ').replace(/\s+/g, ' ').trim().replace(LEADING_FILLER, '');
   return FOLLOWUP_SHAPES.some((re) => re.test(body));
 }
 

@@ -113,12 +113,24 @@ describe('short follow-ups after an answered turn', () => {
 });
 
 describe('one-topic questions need no preceding answer', () => {
+    // No followUp flag on a substance pass: these are whole questions, so main.ts's short-question drop
+    // is spared by the transcript-verified verdict (turnDispatch.dropsAsLiveFragment), not by this flag.
     it.each(['What is overfitting?', "What's the downside?", 'Example?'])('keeps %s with no answer before it', async (q) => {
         const h = await started();
         h.fire(q);
         expect(h.questions.map((x) => x.question)).toEqual([q]);
         expect(h.questions[0].followUp).toBeUndefined();
     });
+
+    it.each(['Okay, what else?', 'Right, which one?', 'Is there anything else?', 'Okay, why not?', 'No, why not?', 'So, why that one?', 'Well, how so?', 'Something else?'])(
+        'keeps %s as a follow-up after an answer', async (q) => {
+            const h = await started();
+            h.router.noteAnswered();
+            vi.advanceTimersByTime(5_000);
+            h.fire(q);
+            expect(h.questions.map((x) => x.question)).toEqual([q]);
+            expect(h.questions[0].followUp).toBe(true);
+        });
 });
 
 describe('isFollowUpQuestion', () => {
@@ -126,7 +138,8 @@ describe('isFollowUpQuestion', () => {
         for (const q of ['Why?', 'Why not?', 'Why that one?', 'How so?', 'How come?', 'Which one?', 'And then?', 'Then what?', 'What else?', 'And why?',
             'Such as?', 'Like what?', 'For example?', 'For instance?', 'Anything else?'])
             expect(isFollowUpQuestion(q), q).toBe(true);
-        for (const q of ['Why', 'Right?', 'Hmm?', 'Okay?', 'What is?', 'Really?', 'Why did you', 'Tell me about yourself.', 'Go on?', 'Sorry?', 'Okay, cool.', 'What?'])
+        for (const q of ['Why', 'Right?', 'Hmm?', 'Okay?', 'What is?', 'Really?', 'Why did you', 'Tell me about yourself.', 'Go on?', 'Sorry?', 'Okay, cool.', 'What?',
+            'Okay?', 'Right, so?', 'Yeah, okay?'])
             expect(isFollowUpQuestion(q), q).toBe(false);
     });
 });
