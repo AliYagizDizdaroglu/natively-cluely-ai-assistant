@@ -8,12 +8,15 @@ import { stripUnknownMarkers } from "./unknownMarkerFilter";
 import { tapFirstToken, ANSWER_RESTART } from "./streamTaps";
 import { verbalPrimaryModel } from "./verbalPrimaryModel";
 import { AnswerTimeoutError, throwIfTimeout } from "./AnswerTimeoutError";
+import { answerGuardEnabled, guardAnswerHead, AnswerGuardTrip, type GuardCtl, type GuardDecision, type GuardMode } from "./answerGuard";
+import { qwenTried } from "./qwenFallback";
+import { guardDrillConsume } from "../services/faultDrill";
 import * as fs from "fs";
 import * as path from "path";
 
 // Diagnostic file logger — writes to project root so we can read it from outside electron
 const DIAG_LOG = path.join(process.cwd(), "verbal-diag.log");
-function diagLog(msg: string) {
+export function diagLog(msg: string) {
     // Only from the app's Electron main process. The file is the LIVE app's diagnostic
     // log (cwd of the checkout), and any other process started there appends look-alike
     // lines: a unit test's synthetic "boom"/"socket hang up" landed in the middle of a real
@@ -85,6 +88,8 @@ export class WhatToAnswerLLM {
         } catch (err) {
             if (err instanceof AnswerTimeoutError) throw err;
             if (answerSignal?.aborted) { throwIfTimeout(answerSignal); return; }
+            // The answer guard's final trip (q4-1210): the redirect was already spent, or the answer was shown; the catch in generateStream names it.
+            if (err instanceof AnswerGuardTrip && !err.retry) throw err;
             if (started) throw err;
             const msg = (err as Error)?.message ?? String(err);
             const model = pickFallback();
@@ -171,6 +176,12 @@ export class WhatToAnswerLLM {
             onRestart();
             yield ANSWER_RESTART;
         }
+    }
+
+    /** The guard drill's injection (faultDrill.guardDrillConsume): a prefix before the stream, or the stream replaced (and closed) by the text. */
+    private async *injectAtGuardInput(src: AsyncGenerator<string>, inj: { kind: 'prefix' | 'replace'; text: string }): AsyncGenerator<string> {
+        if (inj.kind === 'prefix') { yield inj.text; yield* src; return; }
+        try { yield inj.text; } finally { await src.return(undefined); }
     }
 
     /**
@@ -439,6 +450,11 @@ ANSWER SHAPE: ${intentResult.answerShape}
                 // contract upstream is exactly one callback per generateStream — so
                 // when the fallback runs a SECOND filtered stream, only the first
                 // callback may escape.
+                // Answer guard (q4-1210, NATIVELY_ANSWER_GUARD, default ON; read per call). Per generateStream call: trips = guard retries spent,
+                // shown = a visible token reached the consumer (tapFirstToken below). A trip with trips === 0 && !shown throws a retry trip (the
+                // redirect asks the other Flash Lite); anything later strips, or ends the answer with a named no-answer.
+                const guardOn = answerGuardEnabled();
+                const gst = { trips: 0, shown: false, redirected: false };   // redirected: the verbal redirect ran, for ANY reason (M1)
                 let suggestionsSent = false;
                 const onSuggestionsOnce = (s: Suggestion[]) => {
                     if (suggestionsSent) return;
@@ -461,15 +477,42 @@ ANSWER SHAPE: ${intentResult.answerShape}
                 };
                 // stripUnknownMarkers is OUTERMOST (spec 7.1): a stray __WORD__ the model invents is
                 // dropped from the display; the model label is re-inserted outside `filtered`.
+                const outer = (inner: AsyncGenerator<string>) =>
+                    stripUnknownMarkers(stripSpokenNotation(stripSuggestionBlock(filterCodeFences(inner), onSuggestionsOnce)));
+                // Guard ON: the cue block is reported into a per-chain buffer, forwarded when the guard decides pass (or strip releases text) and
+                // discarded on a trip, so a dead stream's cues never reach the engine and the retry reports its own (H1). The guard line is
+                // logged AFTER the cues line, so the smoke's `cue block: expected-empty` -> `cues:` adjacency holds.
+                const guarded = (raw: AsyncGenerator<string>) => {
+                    const seg = { cues: null as string[] | null, passed: false };
+                    const ctl: GuardCtl = {
+                        mode: (): GuardMode => (gst.trips === 0 && !gst.shown && !gst.redirected ? 'retry' : 'strip'),
+                        onDecision: (d: GuardDecision) => {
+                            if (d.action === 'pass' || d.action === 'strip') {
+                                seg.passed = true;
+                                if (seg.cues) { const c = seg.cues; seg.cues = null; onCuesOnce(c); }
+                            } else {
+                                seg.cues = null;
+                                if (d.action === 'retry') {
+                                    gst.trips++;
+                                    // The local leg won this stream: the redirect round may start it once more (one leg per answer, qwenTried).
+                                    if (answering === 'qwen-local' && answerSignal) qwenTried.delete(answerSignal);
+                                }
+                            }
+                            const line = d.action === 'pass'
+                                ? `guard: pass held=${d.heldChars}c ${d.heldMs}ms`
+                                : `guard: trip kind=${d.kind} head=${d.heldChars}c held=${d.heldMs}ms model=${answering} action=${d.action}`;
+                            console.log(`[Answer] ${line}`);
+                            diagLog(line);
+                        },
+                    };
+                    const onCue = (c: string[]) => { if (seg.passed) onCuesOnce(c); else seg.cues = c; };
+                    const input = stripCueBlock(this.stripModelSentinel(raw), onCue);
+                    // NATIVELY_DRILL_GUARD (harness only): injected HERE, at the guard's input, so the sentinel and the cue block never leak into prose.
+                    const inj = guardDrillConsume(answerSignal);
+                    return outer(guardAnswerHead(inj ? this.injectAtGuardInput(input, inj) : input, ctl));
+                };
                 const filtered = (raw: AsyncGenerator<string>) =>
-                    stripUnknownMarkers(
-                        stripSpokenNotation(
-                            stripSuggestionBlock(
-                                filterCodeFences(stripCueBlock(this.stripModelSentinel(raw), onCuesOnce)),
-                                onSuggestionsOnce,
-                            ),
-                        ),
-                    );
+                    guardOn ? guarded(raw) : outer(stripCueBlock(this.stripModelSentinel(raw), onCuesOnce));
 
                 // Which model is writing the answer: the primary, until a switch is announced — the
                 // stall race's model id, or 'Gemini Flash' after a Gemma handover (a label, but
@@ -490,6 +533,7 @@ ANSWER SHAPE: ${intentResult.answerShape}
                             // The Flash Lite that did NOT just fail, paired the way the stall race
                             // pairs them (LLMHelper.streamGeminiWithStallFallback).
                             () => {
+                                gst.redirected = true;   // M1: no second redirect exists, so a meta head on this one is stripped, not refused
                                 fallbackModel = answering === GEMINI_FLASH_FALLBACK_MODEL ? GEMINI_FLASH_MODEL : GEMINI_FLASH_FALLBACK_MODEL;
                                 return fallbackModel;
                             },
@@ -517,7 +561,7 @@ ANSWER SHAPE: ${intentResult.answerShape}
                             },
                         },
                     ),
-                    (ms) => diagLog(`first token ${ms}ms`),
+                    (ms) => { gst.shown = true; diagLog(`first token ${ms}ms`); },
                     (head) => diagLog(`answer head: ${JSON.stringify(head)}`),
                     t0,
                 );
@@ -539,6 +583,13 @@ ANSWER SHAPE: ${intentResult.answerShape}
             }
             // A newer generation superseded this one mid-wait: the consumer is gone, there is nothing to say.
             if (answerSignal?.aborted) return;
+            // The answer guard ended the answer (q4-1210): a planning or error-object answer after its one retry, or after text was shown.
+            if (error instanceof AnswerGuardTrip) {
+                console.warn(`[WhatToAnswerLLM] ${error.message}: ending the answer`);
+                diagLog(`answer guard final: ${error.kind}`);
+                yield `${NO_ANSWER_SENTINEL}answer guard: ${error.kind} — ask again]`;
+                return;
+            }
             const msg = (error as Error)?.message ?? String(error);
             console.error("[WhatToAnswerLLM] Stream failed:", error);
             diagLog(`generateStream FAILED (fallback exhausted or unavailable): ${msg}`);
