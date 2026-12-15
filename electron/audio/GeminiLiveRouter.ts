@@ -107,6 +107,13 @@ const FUNCTION_WORDS = new Set([
   'some', 'that', 'the', 'their', 'them', 'then', 'there', 'these', 'they',
   'this', 'to', 'um', 'up', 'us', 'was', 'we', 'were', 'what', 'when', 'where',
   'which', 'who', 'why', 'will', 'with', 'would', 'you', 'your',
+  // Added 2026-12-15 with MIN_CONTENT_WORDS = 1: at one word the floor must also reject words that
+  // carry no subject matter - back-channels ("Okay.", "Hmm?", "Right?", "Okay, cool.", "Sorry?"),
+  // negation and placeholders ("What is not?", "Which one?") and "Go on?".
+  'ah', 'alright', 'cool', 'else', 'exactly', 'fine', 'go', 'good', 'gotcha', 'great', 'hm', 'hmm',
+  'huh', 'indeed', 'interesting', 'mhm', 'mm', 'nice', 'no', 'not', 'oh', 'ok', 'okay', 'one', 'ones',
+  'pardon', 'really', 'right', 'sorry', 'such', 'sure', 'thank', 'thanks', 'uh', 'well', 'yeah', 'yep',
+  'yes', 'yup', 'anything', 'something',
 ]);
 
 /**
@@ -115,11 +122,18 @@ const FUNCTION_WORDS = new Set([
  * Measured 2026-07-28: on a mid-question pause the listener sometimes emits the
  * partial turn as a question — "What is?" — which then gets answered, producing
  * a junk card (realistic-paths V5). Every genuine reported question in a 35-fire
- * corpus carried >= 2 content words; the fragments carried 0. Two is chosen over
- * a word-count floor so a terse-but-real prompt ("Reverse a linked list.")
- * still passes.
+ * corpus carried >= 2 content words; the fragments carried 0. Terse-but-real
+ * prompts ("Reverse a linked list.") pass because the floor counts content
+ * words, not words.
+ *
+ * Lowered 2 -> 1 on 2026-12-15: two flights lost real one-topic questions
+ * ("What is overfitting?", "Example?") to "ignored fragment (no subject matter)".
+ * The 07-28 evidence still holds at 1: the junk fragments carried 0 content
+ * words, and FUNCTION_WORDS now also lists back-channels so "Okay." / "Hmm?" /
+ * "Right?" stay at 0. Contentless follow-ups ("Why?") are kept separately by
+ * FOLLOWUP_SHAPES after an answer.
  */
-const MIN_CONTENT_WORDS = 2;
+const MIN_CONTENT_WORDS = 1;
 
 /** Topic-bearing words in a question, deduped. */
 export function questionContentWords(question: string): string[] {
@@ -157,6 +171,7 @@ const FOLLOWUP_SHAPES: RegExp[] = [
   /^(?:and )?(?:then )?what happened(?: next)?$/,
   /^and then$/,
   /^then what$/,
+  /^(?:such as|like what|for example|for instance|anything else)$/,
   /^(?:and |but |so )?what would you do (?:differently|instead|next)$/,
 ];
 
