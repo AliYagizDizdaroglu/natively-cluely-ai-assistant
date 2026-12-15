@@ -1,4 +1,5 @@
 import { QWEN_SHADOW_DEFAULT_MODEL, OLLAMA_CHAT, OPTIONS } from './qwenShadow';
+import { localLlamaEnabled, startLlama, stopLlama, killLlamaSync } from './llamaServer';
 
 /**
  * The local-Qwen fallback leg (NATIVELY_QWEN_FALLBACK): flag, constants, the once-per-answer allowance, and the startup description.
@@ -240,6 +241,7 @@ export async function releaseQwen(env: NodeJS.ProcessEnv = process.env, fetchImp
 export function qwenMeetingStart(env: NodeJS.ProcessEnv = process.env, fetchImpl?: typeof fetch): Promise<void> | void {
     if (!qwenFallbackEnabled(env)) return;
     qwenBreakerReset();
+    if (localLlamaEnabled(env)) return startLlama(env);   // llama-server instead of Ollama: no Ollama request at all (q4-1210)
     return warmQwen(env, fetchImpl);
 }
 /** endMeeting: with the fallback off ('0'), nothing at all. */
@@ -247,6 +249,7 @@ export function qwenMeetingEnd(env: NodeJS.ProcessEnv = process.env, fetchImpl?:
     if (!qwenFallbackEnabled(env)) return;
     warmCtl?.abort();   // before the release: a warm-up still loading must not outlive it
     qwenBreakerWindowAtEnd();
+    if (localLlamaEnabled(env)) return stopLlama();
     return releaseQwen(env, fetchImpl);
 }
 
@@ -262,6 +265,8 @@ let quitSeenDuringHold = false;   // a second before-quit went through while the
  */
 export function qwenQuitRelease(event: { preventDefault(): void }, quit: () => void, env: NodeJS.ProcessEnv = process.env, fetchImpl?: typeof fetch): boolean {
     if (quitReleaseStarted) { quitSeenDuringHold = true; return false; }
+    // llama-server: the kill is synchronous, so there is nothing to hold the quit for (and the Ollama release is not sent).
+    if (qwenFallbackEnabled(env) && localLlamaEnabled(env)) { qwenBreakerWindowAtEnd(); killLlamaSync(); return false; }
     const release = qwenMeetingEnd(env, fetchImpl);
     if (!release) return false;
     quitReleaseStarted = true;
