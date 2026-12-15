@@ -15,11 +15,11 @@ import path from 'node:path';
 const src = fs.readFileSync(path.join(__dirname, 'interview60.chains.mjs'), 'utf8');
 
 describe('interview60.chains.mjs filters the cue block like the app', () => {
-    it('takes stripCueBlock from the built filter beside the three filters it already used', () => {
-        expect(src).toContain('const { filterVerbalLines, stripSuggestionBlock, stripSpokenNotation, stripCueBlock } =');
+    it('takes stripCueBlock from the built filter beside the two filters it already used', () => {
+        expect(src).toContain('const { stripSuggestionBlock, stripSpokenNotation, stripCueBlock } =');
     });
     it('composes it innermost, as WhatToAnswerLLM places it (the wrap of interview60.answers.mjs)', () => {
-        expect(src).toContain('stripSpokenNotation(stripSuggestionBlock(filterVerbalLines(stripCueBlock(gen(), () => {})), () => {}))');
-        expect(src).not.toContain('filterVerbalLines(gen())');
+        expect(src).toContain('stripSpokenNotation(stripSuggestionBlock(stripCueBlock(gen(), () => {}), () => {}))');
+        expect(src).not.toContain('filterVerbalLines');   // the line filter was deleted; the chain must not name it
     });
 });

@@ -32,7 +32,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PROJ = path.resolve(HERE, '../../..');
 const require = createRequire(path.join(PROJ, 'package.json'));
 const P = require(path.join(PROJ, 'dist-electron/electron/llm/prompts.js'));
-const { filterVerbalLines, stripSuggestionBlock, stripSpokenNotation, filterCodeFences, stripCueBlock } =
+const { stripSuggestionBlock, stripSpokenNotation, filterCodeFences, stripCueBlock } =
     require(path.join(PROJ, 'dist-electron/electron/llm/verbalStreamFilter.js'));
 
 // Keys come from the environment first — a launcher can run `node --env-file=<path>` for a
@@ -198,7 +198,7 @@ async function answerStreamedGemini(question, captured) {
     async function* gen() { for (const ch of raw) yield ch; }
     let spoken = '', offers = null, cues = [];
     // stripCueBlock innermost, exactly as WhatToAnswerLLM composes it (cue mode).
-    for await (const p of stripSpokenNotation(stripSuggestionBlock(filterVerbalLines(filterCodeFences(stripCueBlock(gen(), (c) => { cues = c; }))), (o) => { offers = o; }))) spoken += p;
+    for await (const p of stripSpokenNotation(stripSuggestionBlock(filterCodeFences(stripCueBlock(gen(), (c) => { cues = c; })), (o) => { offers = o; }))) spoken += p;
     spoken = spoken.trim();
     // raw: what the model wrote before the filter chain — the only way to see what the
     // filter removed (lists, notation) when an arm is diagnosing the prompt, not the filter.
@@ -271,7 +271,7 @@ async function answerStreamedGroq(question) {
     async function* gen() { for (const ch of raw) yield ch; }
     let spoken = '', offers = null, cues = [];
     // stripCueBlock innermost, exactly as WhatToAnswerLLM composes it (cue mode).
-    for await (const p of stripSpokenNotation(stripSuggestionBlock(filterVerbalLines(filterCodeFences(stripCueBlock(gen(), (c) => { cues = c; }))), (o) => { offers = o; }))) spoken += p;
+    for await (const p of stripSpokenNotation(stripSuggestionBlock(filterCodeFences(stripCueBlock(gen(), (c) => { cues = c; })), (o) => { offers = o; }))) spoken += p;
     spoken = spoken.trim();
     // raw: what the model wrote before the filter chain — the only way to see what the
     // filter removed (lists, notation) when an arm is diagnosing the prompt, not the filter.

@@ -105,7 +105,7 @@ new one appearing means a new snippet has become recitation-blocked.
 ## Verbal suite — `problems.verbal.mjs`
 
 Six verbal-technical and four behavioral questions. Every response is piped
-through the **real** `filterVerbalLines` → `stripSuggestionBlock` pipeline, fed
+through the **real** `stripCueBlock` → `stripSuggestionBlock` pipeline, fed
 in **adversarial chunks** — including a boundary placed mid-`__MORE__` and a run
 of single-character chunks — because that is the only place a streaming guard
 leaks.

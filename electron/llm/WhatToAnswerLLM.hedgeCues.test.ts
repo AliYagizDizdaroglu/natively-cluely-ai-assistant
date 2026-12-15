@@ -120,8 +120,9 @@ describe('hedge x cue mode', () => {
 
     // The once-guard: a stream that CLOSES its cue block (reports) and then dies before any prose reaches the
     // reader is a pre-token failure, so the redirect runs a second stream that opens with a block too. The
-    // reader must get one report, not two. 'Time:' is a HARD_DROP line: the filter swallows it, so no prose escapes.
-    const DIES_AFTER_BLOCK = { thenFail: ['__CUES__\n1| first stream cue a\n2| first stream cue b\nTime: O(n)\n'] };
+    // reader must get one report, not two. The stream ends on two letters, which
+    // the fence filter's 3-character carry holds back, so no prose escapes (the block alone does not report: the early close needs the first prose character).
+    const DIES_AFTER_BLOCK = { thenFail: ['__CUES__\n1| first stream cue a\n2| first stream cue b\nTe'] };
 
     it('D. the once-guard holds across the fallback: the first stream reports, dies with no prose, the redirect must not report again', async () => {
         plan.push(DIES_AFTER_BLOCK, CHUNKED);
@@ -219,5 +220,13 @@ describe('hedge x cue mode', () => {
         expect(texts[1]).toBe(texts[0]);
         expect(texts[0]).toContain('EARLIER QUESTION (asked earlier');
         expect(texts[0].indexOf('EARLIER QUESTION')).toBeLessThan(texts[0].indexOf('INTERVIEWER JUST SAID'));
+    });
+
+    // The line filter (filterVerbalLines) was deleted 2026-12: it changed 0 of 2,475 in-app answers. A numbered line
+    // used to lose its marker there; now the whole chain leaves it alone.
+    it('G. a numbered answer passes the verbal chain unchanged (no line filter strips the list markers)', async () => {
+        plan.push(['1. First point.\n2. Second point.']);
+        const chunks = await run(vi.fn());
+        expect(spoken(chunks)).toBe('1. First point.\n2. Second point.');
     });
 });
