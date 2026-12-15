@@ -4,10 +4,8 @@ import * as os from 'os';
 import * as path from 'path';
 import type { IntentResult } from './IntentClassifier';
 
-// The rule of verbalStreamFilter.diagLog.test.ts, for WhatToAnswerLLM's own copy of diagLog:
-// only the app's Electron main process writes the live verbal-diag.log. The two copies' guards
-// have drifted apart before: this one had the VITEST check from 3f39fe0 (2026-09-03), the
-// filter's had no guard at all until 2026-09-23.
+// Only the app's Electron main process writes the live verbal-diag.log. (verbalStreamFilter.ts had
+// its own copy of diagLog, with its own test of this rule; both went with the line filter, 2026-12.)
 
 type Runtime = 'plain node' | 'electron as node' | 'electron main';
 
@@ -16,14 +14,14 @@ const CODING: IntentResult = { intent: 'coding', confidence: 0.9, answerShape: '
 /** The last logWrittenIn call, settled or not. */
 let lastCall: Promise<unknown> = Promise.resolve();
 
-/** logWrittenInNow, one call at a time: see verbalStreamFilter.diagLog.test.ts. */
+/** logWrittenInNow, one call at a time. It swaps process-wide state across awaits, and vitest abandons a timed-out test without stopping its body. */
 function logWrittenIn(runtime: Runtime): Promise<string> {
     const call = lastCall.then(() => logWrittenInNow(runtime));
     lastCall = call.catch(() => {});
     return call;
 }
 
-/** As in verbalStreamFilter.diagLog.test.ts, with one coding answer through generateStream. */
+/** One coding answer through generateStream. */
 async function logWrittenInNow(runtime: Runtime): Promise<string> {
     const home = process.cwd();
     const vitest = process.env.VITEST;

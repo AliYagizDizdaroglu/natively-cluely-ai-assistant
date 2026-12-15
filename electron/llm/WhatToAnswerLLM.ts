@@ -2,7 +2,7 @@ import { LLMHelper, GEMINI_FLASH_FALLBACK_MODEL, GEMINI_FLASH_MODEL, VERBAL_PRIM
 import { UNIVERSAL_WHAT_TO_ANSWER_PROMPT, verbalPromptFor, cueRuleApplies } from "./prompts";
 import { TemporalContext } from "./TemporalContextBuilder";
 import { IntentResult } from "./IntentClassifier";
-import { filterVerbalLines, stripSuggestionBlock, stripSpokenNotation, cutAtWordBudget, filterCodeFences, stripCueBlock, SPOKEN_WORD_GUARD, type Suggestion } from "./verbalStreamFilter";
+import { stripSuggestionBlock, stripSpokenNotation, cutAtWordBudget, filterCodeFences, stripCueBlock, SPOKEN_WORD_GUARD, type Suggestion } from "./verbalStreamFilter";
 import { lastInterviewerTurn } from "./lastInterviewerTurn";
 import { stripUnknownMarkers } from "./unknownMarkerFilter";
 import { tapFirstToken, ANSWER_RESTART } from "./streamTaps";
@@ -175,8 +175,8 @@ export class WhatToAnswerLLM {
 
     /**
      * Strip the __model_source:X__ sentinel that LLMHelper emits as the first token.
-     * Must run BEFORE filterVerbalLines because the sentinel concatenates with the
-     * first content token and prevents DROP_PREFIXES from matching the actual opener.
+     * Must run BEFORE the cue and fence filters because the sentinel concatenates with the
+     * first content token and hides the actual opener (a __CUES__ block) from them.
      * Uses a small buffer to handle the sentinel being split across chunk boundaries.
      */
     private async *stripModelSentinel(
@@ -422,15 +422,12 @@ ANSWER SHAPE: ${intentResult.answerShape}
                         );
                     }
                 }
-                // Compose: sentinel strip → fence filter → line filter → offers strip
+                // Compose: sentinel strip → fence filter → offers strip
                 // stripModelSentinel removes __model_source:X__ that LLMHelper prepends —
                 //   otherwise the first content line is "__model_source:Gemma 4__I'll explain..."
-                //   and DROP_PREFIXES can't match against the sentinel-prefixed line.
+                //   and the cue block would not open the stream the cue filter reads.
                 // stripCueBlock (innermost after it) removes the __CUES__ block and reports the cues once.
                 // filterCodeFences suppresses any ``` blocks that slip through.
-                // filterVerbalLines (streaming — see verbalStreamFilter.ts) drops
-                //   coding-format prose (Time:/Space:/Why: bullets, preambles) while
-                //   passing tokens through as soon as each line's prefix is disambiguated.
                 // stripSuggestionBlock is OUTERMOST so the __MORE__ block never reaches
                 //   the bubble even for a token-boundary split; the labels it captures are
                 //   handed to onSuggestions for the UI to render as chips.
@@ -450,7 +447,7 @@ ANSWER SHAPE: ${intentResult.answerShape}
                 };
                 // stripCueBlock is INNERMOST, right after the model-source strip: the cue block
                 // opens the answer, and stripping it first means only prose reaches the fence
-                // filter, the line filter, the word counter and the log. Same once-guard as the
+                // filter, the word counter and the log. Same once-guard as the
                 // offers: the fallback's second stream must not report a second time.
                 let cuesSent = false;
                 const onCuesOnce = (c: string[]) => {
@@ -468,7 +465,7 @@ ANSWER SHAPE: ${intentResult.answerShape}
                     stripUnknownMarkers(
                         stripSpokenNotation(
                             stripSuggestionBlock(
-                                filterVerbalLines(filterCodeFences(stripCueBlock(this.stripModelSentinel(raw), onCuesOnce))),
+                                filterCodeFences(stripCueBlock(this.stripModelSentinel(raw), onCuesOnce)),
                                 onSuggestionsOnce,
                             ),
                         ),

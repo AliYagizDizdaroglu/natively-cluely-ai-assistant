@@ -169,7 +169,7 @@ function adversarialChunks(text, sentinel) {
 
 async function runVerbal(store) {
   const P = prompts();
-  const { filterVerbalLines, stripSuggestionBlock, stripCueBlock } = verbalFilter();
+  const { stripSuggestionBlock, stripCueBlock } = verbalFilter();
   const SENTINEL = P.SUGGESTIONS_SENTINEL;
   const BUDGET = P.SPOKEN_WORD_BUDGET;
 
@@ -204,7 +204,7 @@ async function runVerbal(store) {
         let spoken = '', offers = null, cues = [];
         async function* chunks() { for (const c of adversarialChunks(r.text, SENTINEL)) yield c; }
         // stripCueBlock innermost, exactly as WhatToAnswerLLM composes it (cue mode).
-        for await (const piece of stripSuggestionBlock(filterVerbalLines(stripCueBlock(chunks(), (c) => { cues = c; })), (o) => { offers = o; })) spoken += piece;
+        for await (const piece of stripSuggestionBlock(stripCueBlock(chunks(), (c) => { cues = c; }), (o) => { offers = o; })) spoken += piece;
 
         const ctx = { spoken: spoken.trim(), offers, cues, sentinel: SENTINEL, cuesSentinel: P.CUES_SENTINEL, cueMaxLines: P.CUE_MAX_LINES, cueMaxWords: P.CUE_MAX_WORDS, budget: BUDGET, wordCount: words(spoken) };
         // finish + rawLen are recorded so a truncation can be diagnosed from the
