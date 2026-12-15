@@ -6,6 +6,7 @@ import {
   LIVE_LISTENER_PROMPT,
   HANDLE_QUESTION_TOOL,
   hasQuestionSubstance,
+  parseTimeLeftMs,
   type LiveConnectFn,
   type LiveSessionLike,
 } from './GeminiLiveRouter';
@@ -284,15 +285,17 @@ describe('GeminiLiveRouter connection lifecycle', () => {
     expect(h.router.getState()).toBe('connected');
   });
 
-  it('handles goAway by closing and reconnecting proactively', async () => {
+  it('handles goAway by draining, reconnecting proactively and closing the old session at timeLeft', async () => {
     vi.useFakeTimers();
     const h = makeHarness();
     await h.router.start();
     h.getCbs().onopen();
     h.getCbs().onmessage({ goAway: { timeLeft: '5s' } });
-    expect(h.getCloseCount()).toBe(1);
+    expect(h.getCloseCount()).toBe(0);                 // drain: the old session stays open until timeLeft
     await vi.advanceTimersByTimeAsync(300);
     expect(h.connectCalls.length).toBe(2);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(h.getCloseCount()).toBe(1);
   });
 
   it('stop() closes the session, reports stopped, and never reconnects', async () => {
@@ -442,12 +445,12 @@ describe('GeminiLiveRouter audio write path', () => {
     h.getCbs().onmessage({ goAway: {} }); // session dropped, reconnect pending
     const raw = Buffer.alloc(320);
     raw.writeInt16LE(-77, 0);
-    h.router.write(raw, 16_000); // during the gap → buffered
-    expect(h.sentAudio.length).toBe(0);
+    h.router.write(raw, 16_000); // during the gap → buffered (and tee'd to the draining old session: this harness shares one fake session)
+    expect(h.sentAudio.length).toBe(1);
     await vi.advanceTimersByTimeAsync(300); // reconnect fires
     h.getCbs().onopen(); // → flush
-    expect(h.sentAudio.length).toBe(1);
-    expect(Buffer.from(h.sentAudio[0].audio.data, 'base64').readInt16LE(0)).toBe(-77);
+    expect(h.sentAudio.length).toBe(2);
+    expect(Buffer.from(h.sentAudio[1].audio.data, 'base64').readInt16LE(0)).toBe(-77);
   });
 
   it('caps the gap buffer at 20s, dropping the oldest audio', async () => {
@@ -702,7 +705,7 @@ describe('GeminiLiveRouter generation guard (DIAG Q1)', () => {
     expect(q).not.toHaveBeenCalled();
   });
 
-  it('S4 the goAway-closed session logs stale=yes and its close touches nothing', async () => {
+  it('S4 our own close of the drained session at its end logs stale=yes and touches nothing', async () => {
     vi.useFakeTimers();
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     let cbs: any[] = [];
@@ -711,6 +714,7 @@ describe('GeminiLiveRouter generation guard (DIAG Q1)', () => {
     await router.start();
     cbs[0].onopen();
     cbs[0].onmessage({ goAway: {} });
+    await vi.advanceTimersByTimeAsync(15_000);
     const lines = log.mock.calls.map((c) => String(c[0]));
     log.mockRestore();
     expect(lines.some((l) => /^\[LiveRouter\] close gen=1 code=1000 reason=connection closed stale=yes$/.test(l))).toBe(true);
@@ -724,5 +728,298 @@ describe('GeminiLiveRouter generation guard (DIAG Q1)', () => {
     (router as any).scheduleReconnect('a'); (router as any).scheduleReconnect('b');
     await vi.advanceTimersByTimeAsync(5000);
     expect(connectFn).toHaveBeenCalledTimes(2);
+  });
+});
+
+
+describe('parseTimeLeftMs', () => {
+  it('reads a protobuf Duration in seconds, anything else is null', () => {
+    expect(parseTimeLeftMs('5s')).toBe(5000);
+    expect(parseTimeLeftMs('0.5s')).toBe(500);
+    expect(parseTimeLeftMs('')).toBeNull();
+    expect(parseTimeLeftMs('abc')).toBeNull();
+    expect(parseTimeLeftMs('5')).toBeNull();
+    expect(parseTimeLeftMs(undefined)).toBeNull();
+  });
+});
+
+describe('GeminiLiveRouter goAway drain', () => {
+  interface Rec { cbs: any; closed: number; sent: number; acks: any[]; }
+  /** Sessions whose close() calls onclose synchronously (as the existing generation harness does). */
+  function drainHarness(opts?: { connect?: (n: number, params: any) => Promise<void> | void }) {
+    const sessions: Rec[] = [];
+    const connectFn: LiveConnectFn = vi.fn(async (params: any) => {
+      const rec: Rec = { cbs: params.callbacks, closed: 0, sent: 0, acks: [] };
+      sessions.push(rec);
+      await opts?.connect?.(sessions.length, params);
+      return {
+        sendRealtimeInput: () => { rec.sent++; },
+        sendToolResponse: (p: any) => { rec.acks.push(p); },
+        close: () => { rec.closed++; rec.cbs.onclose({ reason: 'connection closed', code: 1000 }); },
+      } as LiveSessionLike;
+    }) as any;
+    const router = new GeminiLiveRouter(() => 'k', connectFn);
+    const questions: any[] = [];
+    const captions: any[] = [];
+    router.on('question', (q) => questions.push(q));
+    router.on('caption', (c) => captions.push(c));
+    return { router, sessions, connectFn, questions, captions };
+  }
+  const toolCall = (q: string, id = 'fc') => ({
+    toolCall: { functionCalls: [{ id, name: 'handle_question', args: { question: q, category: 'verbal_technical' } }] },
+  });
+  const Q = 'How does a hash map handle collisions?';
+  let logSpy: ReturnType<typeof vi.spyOn>;
+  const lines = () => logSpy.mock.calls.map((c) => String(c[0]));
+  const setup = () => { logSpy = vi.spyOn(console, 'log').mockImplementation(() => {}); vi.spyOn(console, 'warn').mockImplementation(() => {}); };
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  async function drainStarted(timeLeft: string | null = '5s') {
+    vi.useFakeTimers();
+    setup();
+    const h = drainHarness();
+    await h.router.start();
+    h.sessions[0].cbs.onopen();
+    h.sessions[0].cbs.onmessage({ goAway: timeLeft === null ? {} : { timeLeft } });
+    return h;
+  }
+
+  it('a question the old session reports after goAway is emitted once and acked on the OLD session', async () => {
+    const h = await drainStarted();
+    h.sessions[0].cbs.onmessage(toolCall(Q));
+    expect(h.questions.length).toBe(1);
+    expect(h.questions[0].question).toBe(Q);
+    expect(h.sessions[0].acks.length).toBe(1);
+    expect(h.sessions[0].closed).toBe(0);
+  });
+
+  it('a drain question is tagged src=drain, a normal one is not', async () => {
+    const h = await drainStarted();
+    h.sessions[0].cbs.onmessage(toolCall(Q));
+    await vi.advanceTimersByTimeAsync(300);
+    h.sessions[1].cbs.onopen();
+    h.sessions[1].cbs.onmessage(toolCall('Explain eventual consistency to a junior engineer.'));
+    expect(h.questions[0].src).toBe('drain');
+    expect(h.questions[1].src).toBeUndefined();
+  });
+
+  it('the same question from both sessions is emitted once, each acked on its own session', async () => {
+    const h = await drainStarted();
+    await vi.advanceTimersByTimeAsync(300);
+    h.sessions[1].cbs.onopen();
+    h.sessions[0].cbs.onmessage(toolCall(Q, 'a'));
+    h.sessions[1].cbs.onmessage(toolCall(Q, 'b'));
+    expect(h.questions.length).toBe(1);
+    expect(h.sessions[0].acks.length).toBe(1);
+    expect(h.sessions[1].acks.length).toBe(1);
+  });
+
+  it('the drain ends at timeLeft: one close, one end line, the reconnect untouched', async () => {
+    const h = await drainStarted('5s');
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(h.sessions[0].closed).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.sessions[0].closed).toBe(1);
+    expect(h.connectFn).toHaveBeenCalledTimes(2);
+    const ends = lines().filter((l) => l.startsWith('[LiveRouter] drain end'));
+    expect(ends.length).toBe(1);
+    expect(ends[0]).toMatch(/^\[LiveRouter\] drain end gen=1 reason=timeLeft after=5000ms reports=0$/);
+  });
+
+  it('the drain is capped at 30 s; a shorter timeLeft is honoured', async () => {
+    const a = await drainStarted('60s');
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(a.sessions[0].closed).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(a.sessions[0].closed).toBe(1);
+    expect(lines().some((l) => /drain end gen=1 reason=cap after=30000ms/.test(l))).toBe(true);
+    vi.restoreAllMocks();
+    const b = await drainStarted('12s');
+    await vi.advanceTimersByTimeAsync(11_999);
+    expect(b.sessions[0].closed).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(b.sessions[0].closed).toBe(1);
+  });
+
+  it('without timeLeft the drain ends at 15 s', async () => {
+    const h = await drainStarted(null);
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(h.sessions[0].closed).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.sessions[0].closed).toBe(1);
+  });
+
+  it('the log line for goAway names the real timeLeft and whether a drain started', async () => {
+    await drainStarted('50s');
+    expect(lines().some((l) => /^\[LiveRouter\] goAway gen=1 timeLeft=50s drain=on/.test(l))).toBe(true);
+  });
+
+  it('the old session closing by itself (before the new one opens) ends the drain and schedules no reconnect', async () => {
+    const h = await drainStarted();
+    h.sessions[0].cbs.onclose({ reason: 'The operation was aborted.', code: 1006 });
+    await vi.advanceTimersByTimeAsync(300);
+    h.sessions[1].cbs.onopen();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.connectFn).toHaveBeenCalledTimes(2);
+    expect(h.router.getState()).toBe('connected');
+    expect(h.sessions[0].closed).toBe(0);                 // the server closed it, so we do not close again
+    expect(lines().some((l) => /close gen=1 code=1006 reason=The operation was aborted\. stale=drain$/.test(l))).toBe(true);
+    expect(lines().filter((l) => l.startsWith('[LiveRouter] drain end')).length).toBe(1);
+  });
+
+  it('the old session closing by itself (after the new one opens) leaves the new one connected', async () => {
+    const h = await drainStarted();
+    await vi.advanceTimersByTimeAsync(300);
+    h.sessions[1].cbs.onopen();
+    h.sessions[0].cbs.onclose({ reason: 'connection closed', code: 1000 });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.connectFn).toHaveBeenCalledTimes(2);
+    expect(h.router.getState()).toBe('connected');
+    h.router.write(Buffer.alloc(320), 16000);
+    expect(h.sessions[1].sent).toBe(1);
+    expect(lines().some((l) => /stale=drain$/.test(l))).toBe(true);
+  });
+
+  it('audio is tee\'d to the draining session and replayed to the new one; nothing after the drain ends', async () => {
+    const h = await drainStarted('5s');
+    h.router.write(Buffer.alloc(320), 16000);              // new session not assigned yet: buffered
+    expect(h.sessions[0].sent).toBe(1);
+    await vi.advanceTimersByTimeAsync(300);
+    h.sessions[1].cbs.onopen();
+    expect(h.sessions[1].sent).toBe(1);                    // replayed from the gap buffer
+    await vi.advanceTimersByTimeAsync(5000);               // drain ends
+    h.router.write(Buffer.alloc(320), 16000);
+    expect(h.sessions[0].sent).toBe(1);
+    expect(h.sessions[1].sent).toBe(2);
+  });
+
+  it('the tee stops after the old session\'s first report', async () => {
+    const h = await drainStarted('30s');
+    h.router.write(Buffer.alloc(320), 16000);
+    h.sessions[0].cbs.onmessage(toolCall(Q));
+    h.router.write(Buffer.alloc(320), 16000);
+    expect(h.sessions[0].sent).toBe(1);
+    h.sessions[0].cbs.onmessage(toolCall('Explain eventual consistency to a junior engineer.'));   // still listened to
+    expect(h.questions.length).toBe(2);
+  });
+
+  it('the tee stops 10 s into the drain while the listener stays until the drain ends', async () => {
+    const h = await drainStarted('30s');
+    await vi.advanceTimersByTimeAsync(9_999);
+    h.router.write(Buffer.alloc(320), 16000);
+    expect(h.sessions[0].sent).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    h.router.write(Buffer.alloc(320), 16000);
+    expect(h.sessions[0].sent).toBe(1);
+    h.sessions[0].cbs.onmessage(toolCall(Q));
+    expect(h.questions.length).toBe(1);
+  });
+
+  it('drain captions and a drain goAway are ignored', async () => {
+    const h = await drainStarted();
+    h.sessions[0].cbs.onmessage({ serverContent: { inputTranscription: { text: 'hello there' } } });
+    expect(h.captions.length).toBe(0);
+    h.sessions[0].cbs.onmessage({ goAway: { timeLeft: '5s' } });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.connectFn).toHaveBeenCalledTimes(2);
+  });
+
+  it('stop() ends the drain: the old session is closed and a late report emits nothing', async () => {
+    const h = await drainStarted();
+    h.router.stop();
+    expect(h.sessions[0].closed).toBe(1);
+    h.sessions[0].cbs.onmessage(toolCall(Q));
+    expect(h.questions.length).toBe(0);
+    expect(lines().some((l) => /drain end gen=1 reason=stop/.test(l))).toBe(true);
+  });
+
+  it('a goAway on the new session while the old one still drains ends the old one (superseded)', async () => {
+    const h = await drainStarted('30s');
+    await vi.advanceTimersByTimeAsync(300);
+    h.sessions[1].cbs.onopen();
+    h.sessions[1].cbs.onmessage({ goAway: { timeLeft: '30s' } });
+    expect(h.sessions[0].closed).toBe(1);
+    expect(lines().some((l) => /drain end gen=1 reason=superseded/.test(l))).toBe(true);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(h.connectFn).toHaveBeenCalledTimes(3);
+    h.sessions[0].cbs.onmessage(toolCall(Q));              // the ended drain is dead
+    expect(h.questions.length).toBe(0);
+  });
+
+  it('a throwing tee ends the drain and the audio is still buffered for the new session', async () => {
+    vi.useFakeTimers();
+    setup();
+    const sessions: Rec[] = [];
+    const connectFn: LiveConnectFn = vi.fn(async (params: any) => {
+      const rec: Rec = { cbs: params.callbacks, closed: 0, sent: 0, acks: [] };
+      const first = sessions.length === 0;
+      sessions.push(rec);
+      return {
+        sendRealtimeInput: () => { if (first && drainOn) throw new Error('socket gone'); rec.sent++; },
+        sendToolResponse: () => {},
+        close: () => { rec.closed++; rec.cbs.onclose({ reason: 'connection closed', code: 1000 }); },
+      } as LiveSessionLike;
+    }) as any;
+    let drainOn = false;
+    const router = new GeminiLiveRouter(() => 'k', connectFn);
+    await router.start();
+    sessions[0].cbs.onopen();
+    sessions[0].cbs.onmessage({ goAway: { timeLeft: '30s' } });
+    drainOn = true;
+    router.write(Buffer.alloc(320), 16000);
+    expect(lines().some((l) => /drain end gen=1 reason=send-failed/.test(l))).toBe(true);
+    await vi.advanceTimersByTimeAsync(300);
+    sessions[1].cbs.onopen();
+    expect(sessions[1].sent).toBe(1);                      // the gap buffer still got the chunk
+  });
+
+  // S3: the four state tests
+  it('a reconnect that fails during the drain leaves the drain listening', async () => {
+    vi.useFakeTimers();
+    setup();
+    const h = drainHarness({ connect: (n) => { if (n === 2) throw new Error('boom'); } });
+    await h.router.start();
+    h.sessions[0].cbs.onopen();
+    h.sessions[0].cbs.onmessage({ goAway: { timeLeft: '30s' } });
+    await vi.advanceTimersByTimeAsync(300);                // connect #2 throws -> handleClose -> next attempt scheduled
+    h.sessions[0].cbs.onmessage(toolCall(Q));
+    expect(h.questions.length).toBe(1);
+    expect(h.sessions[0].closed).toBe(0);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(h.sessions[0].closed).toBe(1);                  // the drain ended on its own timer
+    expect(h.connectFn.mock.calls.length).toBeGreaterThanOrEqual(3);   // reconnect attempts went on as before
+  });
+
+  it('a quota close of the new session during the drain does not end the drain', async () => {
+    const h = await drainStarted('30s');
+    await vi.advanceTimersByTimeAsync(300);
+    h.sessions[1].cbs.onopen();
+    h.sessions[1].cbs.onclose({ reason: 'You exceeded your current quota', code: 1011 });
+    h.sessions[0].cbs.onmessage(toolCall(Q));
+    expect(h.questions.length).toBe(1);
+    expect(h.sessions[0].closed).toBe(0);
+  });
+
+  it('a goAway that arrives before the new session is assigned starts no drain', async () => {
+    vi.useFakeTimers();
+    setup();
+    const h = drainHarness({ connect: (n, params) => { if (n === 1) { params.callbacks.onopen(); params.callbacks.onmessage({ goAway: { timeLeft: '5s' } }); } } });
+    await h.router.start();
+    expect(lines().some((l) => /^\[LiveRouter\] goAway gen=1 timeLeft=5s drain=off/.test(l))).toBe(true);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(h.connectFn).toHaveBeenCalledTimes(2);
+    expect(lines().some((l) => l.startsWith('[LiveRouter] drain end'))).toBe(false);
+  });
+
+  it('a goAway before the new session is assigned still supersedes the existing drain', async () => {
+    vi.useFakeTimers();
+    setup();
+    const h = drainHarness({ connect: (n, params) => { if (n === 2) { params.callbacks.onopen(); params.callbacks.onmessage({ goAway: { timeLeft: '5s' } }); } } });
+    await h.router.start();
+    h.sessions[0].cbs.onopen();
+    h.sessions[0].cbs.onmessage({ goAway: { timeLeft: '30s' } });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(h.sessions[0].closed).toBe(1);
+    expect(lines().some((l) => /drain end gen=1 reason=superseded/.test(l))).toBe(true);
   });
 });

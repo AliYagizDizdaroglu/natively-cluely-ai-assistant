@@ -53,6 +53,8 @@ export interface LiveQuestionEvent {
   intent: ChipIntent;
   /** Set when a contentless short follow-up ("Why that one?") was kept because an answer was recent. */
   followUp?: true;
+  /** Set when the question came from a session that is draining after a goAway, so doubles can be attributed. */
+  src?: 'drain';
 }
 
 export interface LiveStatusEvent {
@@ -263,11 +265,35 @@ const QUOTA_BACKOFF_MAX_MS = 60_000;
 /** Suppress re-detections of the same question (model may re-fire after a tool response). */
 const DUPLICATE_WINDOW_MS = 10_000;
 /**
+ * goAway drain: the old session keeps listening after a goAway so a question it
+ * already heard is still reported (EF06/RH09 lost this way, 2026-12). It ends at
+ * the server's timeLeft, capped at DRAIN_MAX_MS so a long timeLeft (the real one
+ * is 50 s, 14 of 14 goAways in the 2026-10..12 flight logs) does not double the
+ * Live audio cost for that long. Without a parseable timeLeft: 15 s, which covers
+ * EF06 (goAway 1.9-3.1 s into a short question) and RH09 (about 7 s of a 30 s
+ * question left) with about 2x margin.
+ */
+const DRAIN_MAX_MS = 30_000;
+const DRAIN_FALLBACK_MS = 15_000;
+/**
+ * The old session keeps HEARING audio only this long (or until its first report).
+ * Past that both sessions would hear each new question and could report it in
+ * different words, which the exact-text duplicate check does not catch.
+ * RH09 had about 7 s of question left at goAway.
+ */
+const DRAIN_TEE_MAX_MS = 10_000;
+/**
  * Ring buffer for audio that arrives while disconnected (initial connect,
  * goAway reconnects every ~10 min, network blips). Flushed on reconnect so a
  * question spoken during the gap is still heard. 20s of 16kHz mono PCM16.
  */
 const GAP_BUFFER_MAX_BYTES = 16_000 * 2 * 20;
+
+/** goAway.timeLeft is a protobuf Duration string ("50s", "0.5s"); anything else is null. */
+export function parseTimeLeftMs(raw: unknown): number | null {
+  const m = typeof raw === 'string' ? /^(\d+(?:\.\d+)?)s$/.exec(raw) : null;
+  return m ? Math.round(parseFloat(m[1]) * 1000) : null;
+}
 
 /** Minimal surface of the @google/genai live session we use — injectable for tests. */
 export interface LiveSessionLike {
@@ -313,6 +339,15 @@ export class GeminiLiveRouter extends EventEmitter {
   private gapBufferBytes = 0;
   /** Bumped on every connect, goAway and stop; a callback from an older generation is stale (DIAG Q1). */
   private generation = 0;
+  /** The session a goAway left listening (see DRAIN_*); only its tool calls are handled. At most one. */
+  private drain: {
+    session: LiveSessionLike;
+    gen: number;
+    startedAt: number;
+    timer: NodeJS.Timeout;
+    reports: number;
+    teeStopped: boolean;
+  } | null = null;
 
   constructor(
     private readonly getApiKey: () => string | undefined,
@@ -345,6 +380,7 @@ export class GeminiLiveRouter extends EventEmitter {
     }
     this.gapBuffer = [];
     this.gapBufferBytes = 0;
+    this.endDrain('stop');
     const session = this.session;
     this.session = null;
     try {
@@ -367,16 +403,48 @@ export class GeminiLiveRouter extends EventEmitter {
     try {
       const pcm = resampleTo16kMono(chunk, sampleRate, numChannels);
       if (pcm.length === 0) return;
+      const audio = { data: pcm.toString('base64'), mimeType: 'audio/pcm;rate=16000' };
       if (this.state === 'connected' && this.session) {
-        this.session.sendRealtimeInput({
-          audio: { data: pcm.toString('base64'), mimeType: 'audio/pcm;rate=16000' },
-        });
+        this.session.sendRealtimeInput({ audio });
       } else {
         this.bufferGapAudio(pcm);
       }
+      this.teeToDrain(audio);
     } catch (err: any) {
       console.warn('[LiveRouter] write failed:', err?.message ?? err);
     }
+  }
+
+  /** Keep feeding the draining session so a question it is in the middle of hearing still ends and gets reported. */
+  private teeToDrain(audio: { data: string; mimeType: string }): void {
+    const d = this.drain;
+    if (!d || d.teeStopped) return;
+    if (Date.now() - d.startedAt >= DRAIN_TEE_MAX_MS) {
+      d.teeStopped = true;
+      return;
+    }
+    try {
+      d.session.sendRealtimeInput({ audio });
+    } catch (err: any) {
+      console.warn('[LiveRouter] drain send failed:', err?.message ?? err);
+      this.endDrain('send-failed');
+    }
+  }
+
+  /** Idempotent. Clears the drain state first so a synchronous onclose from close() finds no drain. */
+  private endDrain(reason: 'closed' | 'timeLeft' | 'cap' | 'stop' | 'superseded' | 'send-failed'): void {
+    const d = this.drain;
+    if (!d) return;
+    this.drain = null;
+    clearTimeout(d.timer);
+    if (reason !== 'closed') {
+      try {
+        d.session.close();
+      } catch {
+        /* already closed */
+      }
+    }
+    console.log(`[LiveRouter] drain end gen=${d.gen} reason=${reason} after=${Date.now() - d.startedAt}ms reports=${d.reports}`);
   }
 
   private bufferGapAudio(pcm16k: Buffer): void {
@@ -457,8 +525,8 @@ export class GeminiLiveRouter extends EventEmitter {
             this.maybeFlushGapBuffer();
           },
           onmessage: (msg) => {
-            if (gen !== this.generation) return;
-            this.handleMessage(msg);
+            if (gen === this.generation) this.handleMessage(msg);
+            else if (this.drain && gen === this.drain.gen) this.handleDrainMessage(msg);
           },
           onerror: (e: any) => {
             console.warn('[LiveRouter] ws error:', e?.message ?? e);
@@ -496,24 +564,50 @@ export class GeminiLiveRouter extends EventEmitter {
     // Server is about to drop the connection (10-min cap) — reconnect proactively.
     if (msg?.goAway) {
       const session = this.session;
-      this.session = null;
-      this.generation++; // the closing session's onclose is now stale: one reconnect, not two
-      try {
-        session?.close();
-      } catch {
-        /* noop */
+      const raw = msg.goAway.timeLeft;
+      this.endDrain('superseded'); // one drain at a time
+      if (session) {
+        const timeLeftMs = parseTimeLeftMs(raw);
+        const capped = timeLeftMs !== null && timeLeftMs > DRAIN_MAX_MS;
+        const ms = timeLeftMs === null ? DRAIN_FALLBACK_MS : Math.min(timeLeftMs, DRAIN_MAX_MS);
+        const gen = this.generation;
+        const timer = setTimeout(() => this.endDrain(capped ? 'cap' : 'timeLeft'), ms);
+        timer.unref?.();
+        this.drain = { session, gen, startedAt: Date.now(), timer, reports: 0, teeStopped: false };
       }
+      console.log(`[LiveRouter] goAway gen=${this.generation} timeLeft=${raw ?? '-'} drain=${this.drain ? 'on' : 'off'}`);
+      this.session = null;
+      this.generation++; // the draining session's onclose is now stale for the reconnect: one reconnect, not two
       this.scheduleReconnect('server goAway (connection time limit)');
       return;
     }
 
-    const calls = msg?.toolCall?.functionCalls;
+    this.handleToolCalls(msg?.toolCall?.functionCalls, this.session, false);
+
+    // Streaming transcription of what the model hears (interviewer channel).
+    const captionText = msg?.serverContent?.inputTranscription?.text;
+    if (captionText) {
+      this.emit('caption', { text: captionText });
+    }
+  }
+
+  /** A draining session: only its tool calls count. Captions would double the [LiveCaption] lines, the new session resumed from the pre-goAway handle. */
+  private handleDrainMessage(msg: any): void {
+    if (this.drain) this.handleToolCalls(msg?.toolCall?.functionCalls, this.drain.session, true);
+  }
+
+  private handleToolCalls(calls: any, ackSession: LiveSessionLike | null, fromDrain: boolean): void {
     if (Array.isArray(calls)) {
       for (const fc of calls) {
         if (fc?.name !== 'handle_question') continue;
+        if (fromDrain && this.drain) {
+          this.drain.reports++;
+          this.drain.teeStopped = true;
+          console.log(`[LiveRouter] drain report gen=${this.drain.gen} +${Date.now() - this.drain.startedAt}ms`);
+        }
         // Always ack the tool call so the model's turn can complete.
         try {
-          this.session?.sendToolResponse({
+          ackSession?.sendToolResponse({
             functionResponses: [
               { id: fc.id, name: fc.name, response: { result: 'ok' } },
             ],
@@ -547,15 +641,10 @@ export class GeminiLiveRouter extends EventEmitter {
           category,
           intent: liveCategoryToIntent(category),
           ...(followUp ? { followUp: true as const } : {}),
+          ...(fromDrain ? { src: 'drain' as const } : {}),
         };
         this.emit('question', event);
       }
-    }
-
-    // Streaming transcription of what the model hears (interviewer channel).
-    const captionText = msg?.serverContent?.inputTranscription?.text;
-    if (captionText) {
-      this.emit('caption', { text: captionText });
     }
   }
 
@@ -588,7 +677,12 @@ export class GeminiLiveRouter extends EventEmitter {
   private handleClose(e: any, gen: number): void {
     const stale = gen !== this.generation;
     const reason = e?.reason ? String(e.reason) : 'connection closed';
-    console.log(`[LiveRouter] close gen=${gen} code=${e?.code ?? '-'} reason=${reason} stale=${stale ? 'yes' : 'no'}`);
+    const draining = this.drain !== null && gen === this.drain.gen;
+    console.log(`[LiveRouter] close gen=${gen} code=${e?.code ?? '-'} reason=${reason} stale=${draining ? 'drain' : stale ? 'yes' : 'no'}`);
+    if (draining) {
+      this.endDrain('closed'); // the server closed the old session: nothing to close, nothing to reconnect
+      return;
+    }
     if (stale) return;
     this.session = null;
     if (this.stopping) return; // stop() already set the terminal state
