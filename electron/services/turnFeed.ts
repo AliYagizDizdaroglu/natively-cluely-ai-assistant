@@ -98,7 +98,7 @@ export interface CommitDeps {
     broadcast(channel: string, payload: { question: string; intent: string; source: string; replace: boolean }): void;
     turnAnswered(turnId: number, at: number): void;
     noteAnswered(): void;
-    routerAnswered(turnId: number | undefined): void;
+    routerAnswered(turnId: number | undefined, question: string): void;
     outcomeDispatched(turnId: number, dedupId: number): void;
     answerDetection(d: CommitDetection, opts: { replace?: boolean }): Promise<void>;
     now(): number;
@@ -121,7 +121,7 @@ export function answerStart(deps: CommitDeps, d: CommitDetection, dedupId: numbe
         deps.broadcast('live-question', { question: d.question, intent: d.intent, source: d.source, replace: false });
         if (d.turnId != null) deps.turnAnswered(d.turnId, deps.now());   // D2: the one place an answer is committed to the screen
         deps.noteAnswered();
-        deps.routerAnswered(d.turnId);
+        deps.routerAnswered(d.turnId, d.question);
         if (d.turnId != null) deps.outcomeDispatched(d.turnId, dedupId);
         void deps.answerDetection(d, {}).catch((err: any) => deps.logError(`[Main] auto-answer failed: ${err?.message ?? err}`));
     };
