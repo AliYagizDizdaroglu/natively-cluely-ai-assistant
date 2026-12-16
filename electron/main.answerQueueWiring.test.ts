@@ -104,3 +104,16 @@ describe('Live-fragment drop wiring in main.ts', () => {
         expect(b).not.toContain("d.source === 'live' && !d.followUp && isFragment(d.question)");
     });
 });
+
+describe('stuck-Live watchdog wiring in main.ts', () => {
+    it('the dispatch case notes a detector-only question only when the turn has no Live text; the supersede case does not', () => {
+        const b = body(main, /private actOnTurn\(d: TurnDecision\): void \{/);
+        const dispatchAt = b.indexOf("case 'dispatch'");
+        const supersedeAt = b.indexOf("case 'supersede'");
+        expect(dispatchAt).toBeGreaterThan(-1);
+        expect(supersedeAt).toBeGreaterThan(dispatchAt);
+        const call = 'if (d.live.length === 0) this.liveRouter?.noteDetectorOnlyQuestion()';
+        expect(b.slice(dispatchAt, supersedeAt)).toContain(call);
+        expect(b.slice(supersedeAt)).not.toContain('noteDetectorOnlyQuestion');
+    });
+});

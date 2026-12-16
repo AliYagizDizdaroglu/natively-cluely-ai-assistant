@@ -283,6 +283,18 @@ const DRAIN_FALLBACK_MS = 15_000;
  */
 const DRAIN_TEE_MAX_MS = 10_000;
 /**
+ * Stuck-Live watchdog (2026-11-30: captions kept arriving, Live made 0 tool calls for the rest of the hour).
+ * Main reports each dispatched question Live had not claimed. Live normally reports 1.4-2.6 s AFTER the
+ * dispatch (p50 1.7, p90 2.6 s over 2400 flight dispatches), so a question counts as missed only after
+ * WATCHDOG_GRACE_MS with no Live report; replayed over 68 flight logs, 6 s fires 0 times in the 16 healthy
+ * hours and twice in the 11-30 stuck tail (3 s still fired in 2 healthy hours; natively-lab n5-1216/calib).
+ * 2 missed questions in a row (the user-approved threshold) reconnect fresh, at most every 2 min
+ * (more than 2x the span of 2 roster questions; a false fire costs one connect and the old context).
+ */
+const WATCHDOG_GRACE_MS = 6_000;
+const WATCHDOG_MISSES = 2;
+const WATCHDOG_MIN_INTERVAL_MS = 120_000;
+/**
  * Ring buffer for audio that arrives while disconnected (initial connect,
  * goAway reconnects every ~10 min, network blips). Flushed on reconnect so a
  * question spoken during the gap is still heard. 20s of 16kHz mono PCM16.
@@ -339,6 +351,13 @@ export class GeminiLiveRouter extends EventEmitter {
   private gapBufferBytes = 0;
   /** Bumped on every connect, goAway and stop; a callback from an older generation is stale (DIAG Q1). */
   private generation = 0;
+  /** Stuck-Live watchdog state (see WATCHDOG_*). */
+  private detectorOnly = 0;
+  private pendingMisses: NodeJS.Timeout[] = [];
+  private lastLiveReportAt: number | null = null;
+  private lastWatchdogAt: number | null = null;
+  private lastResumable: boolean | null = null;
+  private lastTurnCompleteAt: number | null = null;
   /** The session a goAway left listening (see DRAIN_*); only its tool calls are handled. At most one. */
   private drain: {
     session: LiveSessionLike;
@@ -381,6 +400,9 @@ export class GeminiLiveRouter extends EventEmitter {
     this.gapBuffer = [];
     this.gapBufferBytes = 0;
     this.endDrain('stop');
+    this.clearPendingMisses();
+    this.detectorOnly = 0;
+    this.lastWatchdogAt = null;
     const session = this.session;
     this.session = null;
     try {
@@ -560,6 +582,14 @@ export class GeminiLiveRouter extends EventEmitter {
     if (update?.resumable && update?.newHandle) {
       this.resumptionHandle = update.newHandle;
     }
+    if (typeof update?.resumable === 'boolean' && update.resumable !== this.lastResumable) {
+      this.lastResumable = update.resumable;
+      console.log(`[LiveRouter] resumable=${update.resumable} gen=${this.generation}`); // never the handle
+    }
+    if (msg?.serverContent?.turnComplete) {
+      this.lastTurnCompleteAt = Date.now();
+      console.log(`[LiveRouter] turnComplete gen=${this.generation}`);
+    }
 
     // Server is about to drop the connection (10-min cap) — reconnect proactively.
     if (msg?.goAway) {
@@ -575,7 +605,7 @@ export class GeminiLiveRouter extends EventEmitter {
         timer.unref?.();
         this.drain = { session, gen, startedAt: Date.now(), timer, reports: 0, teeStopped: false };
       }
-      console.log(`[LiveRouter] goAway gen=${this.generation} timeLeft=${raw ?? '-'} drain=${this.drain ? 'on' : 'off'}`);
+      console.log(`[LiveRouter] goAway gen=${this.generation} timeLeft=${raw ?? '-'} drain=${this.drain ? 'on' : 'off'} resumable=${this.lastResumable ?? '-'} sinceTurnComplete=${this.lastTurnCompleteAt === null ? '-' : Date.now() - this.lastTurnCompleteAt + 'ms'}`);
       this.session = null;
       this.generation++; // the draining session's onclose is now stale for the reconnect: one reconnect, not two
       this.scheduleReconnect('server goAway (connection time limit)');
@@ -600,6 +630,12 @@ export class GeminiLiveRouter extends EventEmitter {
     if (Array.isArray(calls)) {
       for (const fc of calls) {
         if (fc?.name !== 'handle_question') continue;
+        if (!fromDrain) {
+          // Any report, even one the filters drop below, proves the session still calls tools.
+          this.detectorOnly = 0;
+          this.lastLiveReportAt = Date.now();
+          this.clearPendingMisses();
+        }
         if (fromDrain && this.drain) {
           this.drain.reports++;
           this.drain.teeStopped = true;
@@ -646,6 +682,70 @@ export class GeminiLiveRouter extends EventEmitter {
         this.emit('question', event);
       }
     }
+  }
+
+  private clearPendingMisses(): void {
+    for (const t of this.pendingMisses) clearTimeout(t);
+    this.pendingMisses = [];
+  }
+
+  /**
+   * main.ts calls this when the turn dispatches a question Live had not claimed. Counted only after
+   * WATCHDOG_GRACE_MS with no Live report, and only while connected: a miss during a reconnect gap is no
+   * evidence of a stuck session (the count is kept, not reset).
+   */
+  public noteDetectorOnlyQuestion(): void {
+    const why = this.unwatchable();
+    if (why) {
+      console.log(`[LiveRouter] watchdog: detector-only question ${this.detectorOnly}/${WATCHDOG_MISSES} counted=no reason=${why}`);
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.pendingMisses = this.pendingMisses.filter((t) => t !== timer);
+      this.confirmDetectorOnly();
+    }, WATCHDOG_GRACE_MS);
+    timer.unref?.();
+    this.pendingMisses.push(timer);
+  }
+
+  /** Why a miss cannot count right now, or null while a session is up. */
+  private unwatchable(): string | null {
+    if (this.stopping) return 'stopped';
+    if (this.state !== 'connected') return this.state;
+    return this.session ? null : 'reconnecting';
+  }
+
+  private confirmDetectorOnly(): void {
+    const now = Date.now();
+    const since = this.lastLiveReportAt === null ? 'never' : `${now - this.lastLiveReportAt}ms`;
+    const why = this.unwatchable();
+    if (why) {
+      console.log(`[LiveRouter] watchdog: detector-only question ${this.detectorOnly}/${WATCHDOG_MISSES} counted=no reason=${why}`);
+      return;
+    }
+    this.detectorOnly++;
+    console.log(`[LiveRouter] watchdog: detector-only question ${this.detectorOnly}/${WATCHDOG_MISSES} counted=yes sinceLiveReport=${since}`);
+    if (this.detectorOnly < WATCHDOG_MISSES) return;
+    if (this.lastWatchdogAt !== null && now - this.lastWatchdogAt < WATCHDOG_MIN_INTERVAL_MS) {
+      console.log(`[LiveRouter] watchdog: suppressed (rate limit, last fire ${now - this.lastWatchdogAt}ms ago)`);
+      return;
+    }
+    console.log(
+      `[LiveRouter] watchdog: reconnecting fresh (${this.detectorOnly} detector-only questions, no Live report for ${since}, resumable=${this.lastResumable ?? '-'}, sinceTurnComplete=${this.lastTurnCompleteAt === null ? '-' : now - this.lastTurnCompleteAt + 'ms'})`
+    );
+    this.lastWatchdogAt = now;
+    this.detectorOnly = 0;
+    this.clearPendingMisses();
+    this.resumptionHandle = null; // fresh: a resumed session may be the stuck one
+    const stuck = this.session;
+    this.session = null;
+    this.generation++; // the stuck session's onclose is stale: one reconnect, not two
+    try {
+      stuck?.close(); // close, do not drain: it is stuck
+    } catch {
+      /* already closed */
+    }
+    this.scheduleReconnect('watchdog: stuck session');
   }
 
   private lastAnsweredAt: number | null = null;
