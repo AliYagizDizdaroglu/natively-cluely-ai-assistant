@@ -670,6 +670,18 @@ describe('QuestionDetector', () => {
                 }
             });
 
+            it('a coding opener at the start of a later sentence of the joined text is coding (SF2)', async () => {
+                const { events } = await feed([['Okay so here is the setup.', 0], ['Write a function that reverses a linked list.', 2000]]);
+                expect(events.length).toBeGreaterThan(0);
+                expect(events[events.length - 1].chip.intent).toBe('coding');
+            });
+
+            it('"write" in the middle of a sentence is not a coding opener (SF2)', async () => {
+                const { events } = await feed([['Okay so here is the setup.', 0], ['How do you write good unit tests for this?', 2000]]);
+                expect(events.length).toBeGreaterThan(0);
+                expect(events.map(e => e.chip.intent).every(i => i === 'verbal')).toBe(true);
+            });
+
             it('a non-coding long question stays verbal', async () => {
                 const { events } = await feed([['How would you design a rate limiter?', 0]]);
                 expect(events.map(e => e.chip.intent)).toEqual(['verbal']);

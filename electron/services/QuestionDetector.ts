@@ -406,7 +406,8 @@ export class QuestionDetector {
         const joined = (usePrev ? prev!.text + ' ' : '') + cur.text;
         const text = normalizeQuestionText(joined);
 
-        const coding = looksLikeCodingRequest(text);
+        // The opener may start any sentence of the join (prev final + cur); split before normalizing, which strips the periods.
+        const coding = joined.split(/(?<=[.?!])\s+/).some(looksLikeCodingRequest);
         const rule = this.degradedRule(text, coding, detectedAt);
         if (!rule) {
             console.log(`[QuestionDetector] degraded: no chip (not question-shaped): ${JSON.stringify(text)}`);

@@ -903,6 +903,20 @@ describe('GeminiLiveRouter goAway drain', () => {
     expect(h.questions.length).toBe(2);
   });
 
+  it('a dropped fragment report from the old session does not stop the tee; the next real question is emitted (SF1)', async () => {
+    const h = await drainStarted('30s');
+    h.router.write(Buffer.alloc(320), 16000);
+    expect(h.sessions[0].sent).toBe(1);
+    h.sessions[0].cbs.onmessage(toolCall('um okay so'));
+    expect(h.questions.length).toBe(0);
+    h.router.write(Buffer.alloc(320), 16000);
+    expect(h.sessions[0].sent).toBe(2);                   // still tee'd
+    h.sessions[0].cbs.onmessage(toolCall(Q));
+    expect(h.questions.length).toBe(1);
+    h.router.write(Buffer.alloc(320), 16000);
+    expect(h.sessions[0].sent).toBe(2);                   // stopped once a question was emitted
+  });
+
   it('the tee stops 10 s into the drain while the listener stays until the drain ends', async () => {
     const h = await drainStarted('30s');
     await vi.advanceTimersByTimeAsync(9_999);
@@ -1151,16 +1165,30 @@ describe('GeminiLiveRouter stuck-Live watchdog', () => {
     expect(lines().some((l) => /counted=yes/.test(l))).toBe(false);
   });
 
-  it('drain reports do not reset the count', async () => {
+  it('a question the old session claims during a drain is not counted as a watchdog miss (N1)', async () => {
     const h = await connected();
     h.sessions[0].cbs.onmessage({ goAway: { timeLeft: '30s' } });
     await vi.advanceTimersByTimeAsync(300);
     h.sessions[1].cbs.onopen();
     h.router.noteDetectorOnlyQuestion();
-    h.router.noteDetectorOnlyQuestion();
     await vi.advanceTimersByTimeAsync(1_000);
-    h.sessions[0].cbs.onmessage(toolCall(Q));             // the old session reports: not proof the new one works
+    h.sessions[0].cbs.onmessage(toolCall(Q));             // the old session claims it
     expect(h.questions.length).toBe(1);
+    await vi.advanceTimersByTimeAsync(GRACE);
+    h.router.noteDetectorOnlyQuestion();                  // one real miss afterwards
+    await vi.advanceTimersByTimeAsync(GRACE);
+    expect(h.sessions[1].closed).toBe(0);                 // 1 miss, not 2
+  });
+
+  it('drain reports do not reset the count of misses already confirmed', async () => {
+    const h = await connected();
+    h.sessions[0].cbs.onmessage({ goAway: { timeLeft: '30s' } });
+    await vi.advanceTimersByTimeAsync(300);
+    h.sessions[1].cbs.onopen();
+    h.router.noteDetectorOnlyQuestion();
+    await vi.advanceTimersByTimeAsync(GRACE);             // confirmed: count 1
+    h.sessions[0].cbs.onmessage(toolCall(Q));
+    h.router.noteDetectorOnlyQuestion();
     await vi.advanceTimersByTimeAsync(GRACE);
     expect(h.sessions[1].closed).toBe(1);
   });
