@@ -987,7 +987,7 @@ describe('GeminiLiveRouter goAway drain', () => {
     expect(h.sessions[0].closed).toBe(0);
     await vi.advanceTimersByTimeAsync(30_000);
     expect(h.sessions[0].closed).toBe(1);                  // the drain ended on its own timer
-    expect(h.connectFn.mock.calls.length).toBeGreaterThanOrEqual(3);   // reconnect attempts went on as before
+    expect((h.connectFn as any).mock.calls.length).toBeGreaterThanOrEqual(3);   // reconnect attempts went on as before
   });
 
   it('a quota close of the new session during the drain does not end the drain', async () => {
@@ -1146,7 +1146,7 @@ describe('GeminiLiveRouter stuck-Live watchdog', () => {
     await vi.advanceTimersByTimeAsync(GRACE);
     h.router.noteDetectorOnlyQuestion();                  // in the gap: session null
     await vi.advanceTimersByTimeAsync(GRACE);
-    expect(h.connectFn.mock.calls.length).toBe(2);        // only the goAway reconnect
+    expect((h.connectFn as any).mock.calls.length).toBe(2);        // only the goAway reconnect
     expect(lines().filter((l) => /watchdog: detector-only question .* counted=no reason=/.test(l)).length).toBeGreaterThanOrEqual(5);
     expect(lines().some((l) => /counted=yes/.test(l))).toBe(false);
   });
