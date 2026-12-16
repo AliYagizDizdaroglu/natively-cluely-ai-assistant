@@ -1,5 +1,36 @@
 import { describe, it, expect } from 'vitest';
-import { isFragment, looksLikeQuestion, looksFragmentary } from './questionShape';
+import { isFragment, looksLikeQuestion, looksFragmentary, looksLikeCodingRequest, isDegradedTagQuestion } from './questionShape';
+
+describe('looksLikeCodingRequest (degraded path: a coding opener is routed as coding)', () => {
+    it('write / implement / code up openers, also after can you, please, let\'s and leading filler', () => {
+        for (const t of [
+            'Write a function that reverses a linked list.',
+            'Can you implement an LRU cache?',
+            'Implement quicksort.',
+            'Please code up a rate limiter.',
+            "Let's write a binary search.",
+            'Okay, so can you write a debounce helper?',
+            "I'd like you to implement a queue.",
+        ]) expect(looksLikeCodingRequest(t), t).toBe(true);
+    });
+
+    it('bare "code", other verbs and past-tense mentions are not coding requests', () => {
+        for (const t of ['Code review process?', 'Rewrite history?', 'I wrote it in Go.', 'How would you design a rate limiter?', 'Design a cache.'])
+            expect(looksLikeCodingRequest(t), t).toBe(false);
+    });
+});
+
+describe('isDegradedTagQuestion (an interviewer tag question is never answered hands-free)', () => {
+    it('the pinned tag questions, with or without leading filler and punctuation', () => {
+        for (const t of ['Makes sense?', 'Any questions?', 'Sound good?', 'Okay, makes sense?', 'So, ready?', 'You know?', 'Got it?', 'Correct?', 'Still there?', 'Right, sounds good?'])
+            expect(isDegradedTagQuestion(t), t).toBe(true);
+    });
+
+    it('real short questions are not tag questions', () => {
+        for (const t of ['What is overfitting?', 'Example?', 'Why?', 'Why that one?', 'Overfitting?'])
+            expect(isDegradedTagQuestion(t), t).toBe(false);
+    });
+});
 // @ts-ignore — untyped ESM harness module
 import { SPOKEN } from '../test/golden/interview60.questions.mjs';
 
