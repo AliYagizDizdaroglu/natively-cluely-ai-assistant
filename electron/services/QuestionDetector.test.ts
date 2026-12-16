@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { QuestionDetector, DetectedQuestionChip } from './QuestionDetector';
 import { DetectionResponse } from '../llm/prompts/questionDetection';
+import { FOLLOWUP_CAP_MS } from '../audio/GeminiLiveRouter';
 
 const makeClientWith = (responses: (DetectionResponse | null)[]) => {
     let i = 0;
@@ -603,6 +604,114 @@ describe('QuestionDetector', () => {
             await vi.runAllTimersAsync();
 
             expect(chips).toHaveLength(0);
+        });
+
+        describe('n5-1216 item 2: short questions, follow-ups and coding openers while Groq is down', () => {
+            // Feeds finals at the given gaps (ms) into a detector whose client always answers null, and
+            // collects what the detector emitted. A gap > 6 s keeps the degraded join from pulling the
+            // previous final in.
+            // A "?" parent detects at once (fast path), then the loop waits 1500 ms and the follow-up's debounce another 1500: chip-to-detect = gap + 3000.
+            const feed = async (steps: [string, number][]) => {
+                const events: { type: 'new' | 'update'; chip: DetectedQuestionChip }[] = [];
+                const det = new QuestionDetector({
+                    client: makeClientWith([null]),
+                    snapshotProvider: stubSnapshotProvider('i', 'c'),
+                    onChip: chip => events.push({ type: 'new', chip }),
+                    onChipUpdate: chip => events.push({ type: 'update', chip }),
+                });
+                let ts = 0;
+                for (const [text, gap] of steps) {
+                    await vi.advanceTimersByTimeAsync(gap);
+                    ts += gap;
+                    det.onTranscriptFinal({ speaker: 'interviewer', text, timestamp: ts, final: true });
+                    await vi.advanceTimersByTimeAsync(1500);
+                    await vi.runAllTimersAsync();
+                }
+                return { events, det };
+            };
+            const PARENT = 'What is overfitting in practice?';
+
+            it('a short one-topic question with "?" is chipped, as verbal', async () => {
+                for (const t of ['What is overfitting?', 'Example?']) {
+                    const { events } = await feed([[t, 0]]);
+                    expect(events.map(e => e.chip.question), t).toEqual([t]);
+                    expect(events[0].chip.intent).toBe('verbal');
+                }
+            });
+
+            it('a short contentless follow-up is chipped only within FOLLOWUP_CAP_MS of the last chip', async () => {
+                const within = await feed([[PARENT, 0], ['Why?', 30_000]]);
+                expect(within.events.map(e => e.chip.question)).toEqual([PARENT, 'Why?']);
+                expect(await feed([['Why?', 0]]).then(r => r.events)).toHaveLength(0);
+                const edge = await feed([[PARENT, 0], ['Why?', FOLLOWUP_CAP_MS - 3000]]);
+                expect(edge.events).toHaveLength(2);
+                const past = await feed([[PARENT, 0], ['Why?', FOLLOWUP_CAP_MS - 2999]]);
+                expect(past.events).toHaveLength(1);
+            });
+
+            it('the follow-up text is not prefixed with its parent', async () => {
+                const { events } = await feed([[PARENT, 0], ['Why?', 30_000]]);
+                expect(events[1].chip.question).toBe('Why?');
+            });
+
+            it('a short text without "?" is still dropped', async () => {
+                for (const t of ['yeah okay', 'Overfitting.']) expect((await feed([[t, 0]])).events, t).toHaveLength(0);
+            });
+
+            it('back-channels and tag questions stay dropped, also after filler', async () => {
+                for (const t of ['Okay?', 'Right?', 'Hmm?', 'Makes sense?', 'Any questions?', 'Sound good?', 'Okay, makes sense?', 'So, ready?'])
+                    expect((await feed([[t, 0]])).events, t).toHaveLength(0);
+            });
+
+            it('a coding opener is admitted and routed as coding', async () => {
+                for (const t of ['Write a function that reverses a linked list.', 'Can you implement an LRU cache?', 'Implement quicksort.']) {
+                    const { events } = await feed([[t, 0]]);
+                    expect(events.map(e => e.chip.intent), t).toEqual(['coding']);
+                }
+            });
+
+            it('a non-coding long question stays verbal', async () => {
+                const { events } = await feed([['How would you design a rate limiter?', 0]]);
+                expect(events.map(e => e.chip.intent)).toEqual(['verbal']);
+            });
+
+            it('the update path carries the same intent', async () => {
+                const { events } = await feed([
+                    ['Write a function that reverses a linked list.', 0],
+                    ['Write a function that reverses a linked list in place.', 10_000],
+                ]);
+                expect(events.map(e => [e.type, e.chip.intent])).toEqual([['new', 'coding'], ['update', 'coding']]);
+            });
+
+            it('logs the admission rule and intent after the chip line', async () => {
+                const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+                await feed([[PARENT, 0], ['Why?', 30_000], ['Example?', 10_000], ['Implement quicksort.', 10_000]]);
+                const logged = logSpy.mock.calls.map(c => c.join(' ')).join('\n');
+                logSpy.mockRestore();
+                expect(logged).toContain('[QuestionDetector] degraded: rule=shape intent=verbal');
+                expect(logged).toMatch(/\[QuestionDetector\] degraded: rule=follow-up intent=verbal sinceChip=\d+ms/);
+                expect(logged).toContain('[QuestionDetector] degraded: rule=short intent=verbal');
+                expect(logged).toContain('[QuestionDetector] degraded: rule=coding intent=coding');
+            });
+
+            it('detectNow (the turn classify path) admits a short question while degraded', async () => {
+                const det = new QuestionDetector({
+                    client: makeClientWith([null]),
+                    snapshotProvider: stubSnapshotProvider('i', 'c'),
+                    onChip: () => {},
+                });
+                await expect(det.detectNow("What's the downside?")).resolves.toBe('question');
+                await expect(det.detectNow('Makes sense?')).resolves.toBe('not-a-question');
+            });
+
+            it('clear() forgets the last chip, so a follow-up after a meeting boundary is dropped', async () => {
+                const { det, events } = await feed([[PARENT, 0]]);
+                det.clear();
+                det.onTranscriptFinal({ speaker: 'interviewer', text: 'Why?', timestamp: 60_000, final: true });
+                await vi.advanceTimersByTimeAsync(1500);
+                await vi.runAllTimersAsync();
+                expect(events).toHaveLength(1);
+            });
         });
 
         it('a degraded chip deduplicates against an existing similar chip (update, not a new chip)', async () => {

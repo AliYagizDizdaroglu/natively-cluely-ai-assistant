@@ -3,7 +3,8 @@ import { IDetectionClient } from './GroqDetectionClient';
 import { jaccardSimilarity } from './jaccardSimilarity';
 import { mergeScenarioSentence } from './mergeScenarioSentence';
 import { DetectionResponse } from '../llm/prompts/questionDetection';
-import { isFragment, looksLikeQuestion, normalizeQuestionText } from './questionShape';
+import { isFragment, looksLikeQuestion, looksLikeCodingRequest, isDegradedTagQuestion, normalizeQuestionText } from './questionShape';
+import { FOLLOWUP_CAP_MS, hasQuestionSubstance, isFollowUpQuestion } from '../audio/GeminiLiveRouter';
 
 /**
  * Subset of TranscriptSegment used by the detector. Defined inline to avoid
@@ -72,6 +73,9 @@ export class QuestionDetector {
     private inflightDetection: Promise<unknown> | null = null;
     private queuedTrigger = false;
     private dedupCache: { id: string; text: string }[] = [];
+    // When the last chip (new or update, either path) was emitted; the degraded path admits a contentless
+    // short follow-up ("Why?") only within FOLLOWUP_CAP_MS of it. Reset by clear().
+    private lastChipAt: number | null = null;
     // Last TWO interviewer finals, for the deterministic scenario-sentence merge
     // (mergeScenarioSentence.ts) — the detection prompt asks the model to return
     // the question complete with the sentence it depends on, but the model is
@@ -191,6 +195,7 @@ export class QuestionDetector {
         }
         this.queuedTrigger = false;
         this.dedupCache = [];
+        this.lastChipAt = null;
         this.recentFinals = [];
         this.recentFinalsUnfiltered = [];
         this.generation++;
@@ -354,6 +359,7 @@ export class QuestionDetector {
             // refresh dedup cache entry text
             const cacheEntry = this.dedupCache.find(e => e.id === match.id);
             if (cacheEntry) cacheEntry.text = mergedQuestion;
+            this.lastChipAt = detectedAt;
             this.opts.onChipUpdate(updated);
             return true;
         }
@@ -372,6 +378,7 @@ export class QuestionDetector {
         if (this.dedupCache.length > this.opts.dedupCacheSize) {
             this.dedupCache.shift();
         }
+        this.lastChipAt = detectedAt;
         this.opts.onChip(chip);
         return true;
     }
@@ -399,25 +406,30 @@ export class QuestionDetector {
         const joined = (usePrev ? prev!.text + ' ' : '') + cur.text;
         const text = normalizeQuestionText(joined);
 
-        if (isFragment(text) || !looksLikeQuestion(text)) {
+        const coding = looksLikeCodingRequest(text);
+        const rule = this.degradedRule(text, coding, detectedAt);
+        if (!rule) {
             console.log(`[QuestionDetector] degraded: no chip (not question-shaped): ${JSON.stringify(text)}`);
             return false;
         }
+        const intent = coding ? 'coding' : 'verbal';
 
         console.log(`[QuestionDetector] degraded: chip from heuristic (detector unavailable): ${JSON.stringify(text)}`);
+        console.log(`[QuestionDetector] degraded: rule=${rule.name} intent=${intent}${rule.name === 'follow-up' ? ` sinceChip=${rule.sinceChip}ms` : ''}`);
 
         const match = this.findSimilarChip(text);
         if (match) {
             const updated: DetectedQuestionChip = {
                 id: match.id,
                 question: text,
-                intent: 'verbal',
+                intent,
                 confidence: this.opts.confidenceThreshold,
                 contextSnapshot: fullContext,
                 detectedAt,
             };
             const cacheEntry = this.dedupCache.find(e => e.id === match.id);
             if (cacheEntry) cacheEntry.text = text;
+            this.lastChipAt = detectedAt;
             this.opts.onChipUpdate(updated);
             return true;
         }
@@ -425,7 +437,7 @@ export class QuestionDetector {
         const chip: DetectedQuestionChip = {
             id: randomUUID(),
             question: text,
-            intent: 'verbal',
+            intent,
             confidence: this.opts.confidenceThreshold,
             contextSnapshot: fullContext,
             detectedAt,
@@ -434,8 +446,26 @@ export class QuestionDetector {
         if (this.dedupCache.length > this.opts.dedupCacheSize) {
             this.dedupCache.shift();
         }
+        this.lastChipAt = detectedAt;
         this.opts.onChip(chip);
         return true;
+    }
+
+    /**
+     * The degraded admit rule (n5-1216 item 2), on the joined and normalized text. Calibrated on past flight finals
+     * (GROQDOWN-CALIB.md). 4+ words: question-shaped or a coding opener (today's rule plus the opener). 2-3 words:
+     * a coding opener, or a "?" question that is not a tag question and has one content word, or a contentless
+     * follow-up ("Why?") within FOLLOWUP_CAP_MS of the last chip. Anything else: no chip.
+     */
+    private degradedRule(text: string, coding: boolean, detectedAt: number): { name: string; sinceChip?: number } | null {
+        if (!isFragment(text)) return looksLikeQuestion(text) ? { name: 'shape' } : coding ? { name: 'coding' } : null;
+        if (text.trim().split(/\s+/).filter(Boolean).length >= 2 && coding) return { name: 'coding' };
+        const bare = text.replace(/[")\]'’”»›]+$/, '').replace(/？$/, '?');
+        if (!bare.endsWith('?') || isDegradedTagQuestion(text)) return null;
+        if (hasQuestionSubstance(text)) return { name: 'short' };
+        const sinceChip = this.lastChipAt === null ? null : detectedAt - this.lastChipAt;
+        if (sinceChip !== null && sinceChip <= FOLLOWUP_CAP_MS && isFollowUpQuestion(bare)) return { name: 'follow-up', sinceChip };
+        return null;
     }
 
     private findSimilarChip(text: string): { id: string; text: string } | null {

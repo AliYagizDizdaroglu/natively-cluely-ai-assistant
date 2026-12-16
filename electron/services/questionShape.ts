@@ -132,3 +132,41 @@ export function looksFragmentary(text: string): boolean {
     const first = words[0].toLowerCase().replace(/^[^a-z]+/, '').replace(/[^a-z].*$/, '');
     return !FRAGMENT_OPENERS.has(first);
 }
+
+/**
+ * Discourse words that may open a degraded-path text ("Okay, makes sense?", "So, can you write ..."). Same idea as
+ * GeminiLiveRouter's LEADING_FILLER, kept local because that one is private and this list also strips "now"/"next".
+ */
+const DEGRADED_FILLER = /^(?:(?:okay|ok|alright|right|sure|so|well|yeah|yes|now|next|great|good|cool|i see|got it)\s+)+/;
+
+const degradedBody = (text: string): string =>
+    text.toLowerCase().replace(/[^a-z' ]/g, ' ').replace(/\s+/g, ' ').trim().replace(DEGRADED_FILLER, '');
+
+const CODING_OPENER = /^(?:(?:can|could|would|will) you |please |let'?s |i(?:'d| would) like you to |i want you to )?(?:write|implement|code up)\b/;
+
+/**
+ * A text that opens with a coding verb (write / implement / code up, optionally after can you, please, let's and
+ * filler) is a coding request. Bare "code" is excluded ("Code review process?"), and so is "design" (system-design
+ * questions are spoken answers; n5-1216 ruling Q2). A heuristic: a coding question with no opener ("How would you
+ * reverse a linked list in place?") stays verbal.
+ */
+export function looksLikeCodingRequest(text: string): boolean {
+    return CODING_OPENER.test(degradedBody(text));
+}
+
+/**
+ * Interviewer tag questions that carry a content word but ask for agreement, not an answer. A pinned English list
+ * (add an entry when a run shows a new one, the same policy as smallTalk.ts), matched against the whole text after
+ * filler and punctuation are stripped. Applied only to the <4-word branch of the degraded path, so 4-word forms
+ * ("does that make sense") are not listed: they could never be reached. The scripted flight roster has no tag
+ * questions, so the list is seeded by hand (n5-1216 GROQDOWN-CALIB.md).
+ */
+const DEGRADED_TAG_QUESTIONS = new Set([
+    'makes sense', 'make sense', 'sound good', 'sounds good', 'any questions', 'ready', 'you know', 'got it',
+    'clear', 'with me', 'you with me', 'all good', 'is that clear',
+    'agreed', 'correct', 'fair', 'understood', 'done', 'finished', 'thoughts', 'still there',
+]);
+
+export function isDegradedTagQuestion(text: string): boolean {
+    return DEGRADED_TAG_QUESTIONS.has(degradedBody(text));
+}
