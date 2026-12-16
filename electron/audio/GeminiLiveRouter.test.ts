@@ -1023,3 +1023,206 @@ describe('GeminiLiveRouter goAway drain', () => {
     expect(lines().some((l) => /drain end gen=1 reason=superseded/.test(l))).toBe(true);
   });
 });
+
+
+describe('GeminiLiveRouter stuck-Live watchdog', () => {
+  interface Rec { cbs: any; config: any; closed: number; }
+  function wdHarness() {
+    const sessions: Rec[] = [];
+    const connectFn: LiveConnectFn = vi.fn(async (params: any) => {
+      const rec: Rec = { cbs: params.callbacks, config: params.config, closed: 0 };
+      sessions.push(rec);
+      return {
+        sendRealtimeInput: () => {},
+        sendToolResponse: () => {},
+        close: () => { rec.closed++; rec.cbs.onclose({ reason: 'connection closed', code: 1000 }); },
+      } as LiveSessionLike;
+    }) as any;
+    const router = new GeminiLiveRouter(() => 'k', connectFn);
+    const questions: any[] = [];
+    router.on('question', (q) => questions.push(q));
+    return { router, sessions, connectFn, questions };
+  }
+  const toolCall = (q: string) => ({
+    toolCall: { functionCalls: [{ id: 'fc', name: 'handle_question', args: { question: q, category: 'verbal_technical' } }] },
+  });
+  const Q = 'How does a hash map handle collisions?';
+  let logSpy: ReturnType<typeof vi.spyOn>;
+  const lines = () => logSpy.mock.calls.map((c) => String(c[0]));
+  const GRACE = 6_000;
+  async function connected() {
+    vi.useFakeTimers();
+    logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const h = wdHarness();
+    await h.router.start();
+    h.sessions[0].cbs.onopen();
+    return h;
+  }
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('two detector-only questions with no Live report reconnect fresh, once, without the stored handle', async () => {
+    const h = await connected();
+    h.sessions[0].cbs.onmessage({ sessionResumptionUpdate: { resumable: true, newHandle: 'handle-secret-1' } });
+    h.router.noteDetectorOnlyQuestion();
+    await vi.advanceTimersByTimeAsync(20_000);
+    h.router.noteDetectorOnlyQuestion();
+    await vi.advanceTimersByTimeAsync(GRACE - 1);
+    expect(h.sessions[0].closed).toBe(0);                 // the second question is not counted until its grace ends
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.sessions[0].closed).toBe(1);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(h.connectFn).toHaveBeenCalledTimes(2);
+    expect(h.sessions[1].config.sessionResumption).toEqual({});
+    expect(lines().some((l) => /^\[LiveRouter\] watchdog: reconnecting fresh \(2 detector-only questions/.test(l))).toBe(true);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.connectFn).toHaveBeenCalledTimes(2);          // once
+  });
+
+  it('a question whose Live report lands inside the grace window is not counted (Live reports 1.4-2.6 s after the dispatch)', async () => {
+    const h = await connected();
+    h.router.noteDetectorOnlyQuestion();
+    h.router.noteDetectorOnlyQuestion();
+    await vi.advanceTimersByTimeAsync(2_000);
+    h.sessions[0].cbs.onmessage(toolCall(Q));
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(h.sessions[0].closed).toBe(0);
+    expect(h.connectFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('a Live tool call between two counted misses resets the count', async () => {
+    const h = await connected();
+    h.router.noteDetectorOnlyQuestion();
+    await vi.advanceTimersByTimeAsync(GRACE);             // miss 1 counted
+    h.sessions[0].cbs.onmessage(toolCall(Q));
+    h.router.noteDetectorOnlyQuestion();
+    await vi.advanceTimersByTimeAsync(GRACE);             // miss 1 again, not 2
+    expect(h.sessions[0].closed).toBe(0);
+  });
+
+  it('a fragment tool call (filtered, not emitted) also resets', async () => {
+    const h = await connected();
+    h.router.noteDetectorOnlyQuestion();
+    await vi.advanceTimersByTimeAsync(GRACE);
+    h.sessions[0].cbs.onmessage(toolCall('What is?'));
+    expect(h.questions.length).toBe(0);
+    h.router.noteDetectorOnlyQuestion();
+    await vi.advanceTimersByTimeAsync(GRACE);
+    expect(h.sessions[0].closed).toBe(0);
+  });
+
+  it('rate limit: a second fire inside 120 s is suppressed and logged, one after it fires', async () => {
+    const h = await connected();
+    h.router.noteDetectorOnlyQuestion();
+    h.router.noteDetectorOnlyQuestion();
+    await vi.advanceTimersByTimeAsync(GRACE);             // fire at T
+    await vi.advanceTimersByTimeAsync(300);
+    h.sessions[1].cbs.onopen();
+    h.router.noteDetectorOnlyQuestion();
+    h.router.noteDetectorOnlyQuestion();
+    await vi.advanceTimersByTimeAsync(GRACE);
+    expect(h.connectFn).toHaveBeenCalledTimes(2);
+    expect(lines().some((l) => /^\[LiveRouter\] watchdog: suppressed \(rate limit, last fire \d+ms ago\)$/.test(l))).toBe(true);
+    await vi.advanceTimersByTimeAsync(120_000 - 2 * GRACE - 300);   // now T + 120 s - GRACE
+    h.router.noteDetectorOnlyQuestion();
+    await vi.advanceTimersByTimeAsync(GRACE);             // confirm at T + 120 s
+    await vi.advanceTimersByTimeAsync(300);
+    expect(h.connectFn).toHaveBeenCalledTimes(3);
+  });
+
+  it('is not counted before the first connect, nor in the goAway gap, nor when the gap opens inside the grace window', async () => {
+    vi.useFakeTimers();
+    logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const h = wdHarness();
+    h.router.noteDetectorOnlyQuestion();                  // idle
+    await h.router.start();
+    h.router.noteDetectorOnlyQuestion();
+    h.router.noteDetectorOnlyQuestion();                  // connecting, session just assigned but not open: state is connecting
+    h.sessions[0].cbs.onopen();
+    h.router.noteDetectorOnlyQuestion();
+    h.router.noteDetectorOnlyQuestion();                  // connected: pending
+    h.sessions[0].cbs.onmessage({ goAway: { timeLeft: '30s' } });   // the gap opens inside the grace window
+    await vi.advanceTimersByTimeAsync(GRACE);
+    h.router.noteDetectorOnlyQuestion();                  // in the gap: session null
+    await vi.advanceTimersByTimeAsync(GRACE);
+    expect(h.connectFn.mock.calls.length).toBe(2);        // only the goAway reconnect
+    expect(lines().filter((l) => /watchdog: detector-only question .* counted=no reason=/.test(l)).length).toBeGreaterThanOrEqual(5);
+    expect(lines().some((l) => /counted=yes/.test(l))).toBe(false);
+  });
+
+  it('drain reports do not reset the count', async () => {
+    const h = await connected();
+    h.sessions[0].cbs.onmessage({ goAway: { timeLeft: '30s' } });
+    await vi.advanceTimersByTimeAsync(300);
+    h.sessions[1].cbs.onopen();
+    h.router.noteDetectorOnlyQuestion();
+    h.router.noteDetectorOnlyQuestion();
+    await vi.advanceTimersByTimeAsync(1_000);
+    h.sessions[0].cbs.onmessage(toolCall(Q));             // the old session reports: not proof the new one works
+    expect(h.questions.length).toBe(1);
+    await vi.advanceTimersByTimeAsync(GRACE);
+    expect(h.sessions[1].closed).toBe(1);
+  });
+
+  it('a watchdog fire during a drain closes the new session, reconnects, and the drain keeps listening', async () => {
+    const h = await connected();
+    h.sessions[0].cbs.onmessage({ goAway: { timeLeft: '30s' } });
+    await vi.advanceTimersByTimeAsync(300);
+    h.sessions[1].cbs.onopen();
+    h.router.noteDetectorOnlyQuestion();
+    h.router.noteDetectorOnlyQuestion();
+    await vi.advanceTimersByTimeAsync(GRACE);
+    expect(h.sessions[1].closed).toBe(1);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(h.connectFn).toHaveBeenCalledTimes(3);
+    expect(h.sessions[0].closed).toBe(0);
+    h.sessions[0].cbs.onmessage(toolCall(Q));
+    expect(h.questions.length).toBe(1);
+  });
+
+  it('turnComplete and resumable transitions are logged on change, the handle never', async () => {
+    const h = await connected();
+    h.sessions[0].cbs.onmessage({ serverContent: { turnComplete: true } });
+    h.sessions[0].cbs.onmessage({ sessionResumptionUpdate: { resumable: true, newHandle: 'handle-secret-1' } });
+    h.sessions[0].cbs.onmessage({ sessionResumptionUpdate: { resumable: true, newHandle: 'handle-secret-2' } });
+    h.sessions[0].cbs.onmessage({ sessionResumptionUpdate: { resumable: false } });
+    expect(lines().filter((l) => /^\[LiveRouter\] turnComplete gen=1$/.test(l)).length).toBe(1);
+    expect(lines().filter((l) => /^\[LiveRouter\] resumable=true gen=1$/.test(l)).length).toBe(1);
+    expect(lines().filter((l) => /^\[LiveRouter\] resumable=false gen=1$/.test(l)).length).toBe(1);
+    expect(lines().some((l) => /handle-secret/.test(l))).toBe(false);
+  });
+
+  it('the goAway line carries resumable and the time since the last turnComplete', async () => {
+    const h = await connected();
+    h.sessions[0].cbs.onmessage({ sessionResumptionUpdate: { resumable: false } });
+    h.sessions[0].cbs.onmessage({ serverContent: { turnComplete: true } });
+    await vi.advanceTimersByTimeAsync(2_000);
+    h.sessions[0].cbs.onmessage({ goAway: { timeLeft: '50s' } });
+    expect(lines().some((l) => /^\[LiveRouter\] goAway gen=1 timeLeft=50s drain=on resumable=false sinceTurnComplete=2000ms$/.test(l))).toBe(true);
+  });
+
+  it('stop() resets: pending questions and the count are gone', async () => {
+    const h = await connected();
+    h.router.noteDetectorOnlyQuestion();
+    h.router.noteDetectorOnlyQuestion();
+    h.router.stop();
+    await vi.advanceTimersByTimeAsync(GRACE * 2);
+    h.router.noteDetectorOnlyQuestion();
+    await vi.advanceTimersByTimeAsync(GRACE * 2);
+    expect(h.connectFn).toHaveBeenCalledTimes(1);
+    expect(h.sessions[0].closed).toBe(1);                  // only stop()'s own close
+  });
+
+  it('stop() then start() counts from zero', async () => {
+    const h = await connected();
+    h.router.noteDetectorOnlyQuestion();
+    await vi.advanceTimersByTimeAsync(GRACE);              // miss 1 counted
+    h.router.stop();
+    await h.router.start();
+    h.sessions[1].cbs.onopen();
+    h.router.noteDetectorOnlyQuestion();
+    await vi.advanceTimersByTimeAsync(GRACE);              // miss 1 of the new run, not 2
+    expect(h.sessions[1].closed).toBe(0);
+  });
+});

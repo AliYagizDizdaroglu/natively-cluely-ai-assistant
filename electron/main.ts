@@ -1107,6 +1107,7 @@ export class AppState {
         console.log(`[Main] turn: gate=${gate} finals=${d.finals} live=${d.live.length} finished=${d.finished}`);
         { const sealed = sealedLine(d, this.turn.snapshot().id); if (sealed) console.log(sealed); }
         this.liveRouter?.noteInterviewerQuestion();   // the answered question is no longer the topic (an answer commit reopens the follow-up window)
+        if (d.live.length === 0) this.liveRouter?.noteDetectorOnlyQuestion();   // stuck-Live watchdog: Live did not claim this turn
         this.dispatchDetection(turnDispatchInput(base, d, this.turn.snapshot().id));
         return;
       }
