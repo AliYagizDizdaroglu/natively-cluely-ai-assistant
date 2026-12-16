@@ -13,7 +13,7 @@ vi.mock('@google/genai', async () => (await import('./hedgeTestKit')).sdkModule(
 import { LLMHelper, GEMINI_FLASH_MODEL, GEMINI_FLASH_FALLBACK_MODEL } from '../LLMHelper';
 import { WhatToAnswerLLM, NO_ANSWER_SENTINEL } from './WhatToAnswerLLM';
 import { AnswerTimeoutError } from './AnswerTimeoutError';
-import { QWEN_FIRST_TOKEN_MS, QWEN_STALL_MS, stallFire, qwenBreakerReset } from './qwenFallback';
+import { QWEN_FIRST_TOKEN_MS, QWEN_STALL_MS, stallFire, qwenBreakerReset, qwenBreakerSnapshot } from './qwenFallback';
 import {
     plan, resetSdk, generateContentStream, sdkModels, captureConsole, ollamaFetch, ollamaPlan, resetOllama, chatCalls,
     type SdkStep, type OllamaStep,
@@ -371,6 +371,84 @@ describe('start 6 s, mark 10 s', () => {
         await h.finished;
         expect(chatCalls().length).toBe(1);
         expect(marks()).toBe(1);
+    });
+});
+
+// n5-1216 item 6: NATIVELY_QWEN_START_MS=2500 (the hedge trigger) starts Qwen beside the back, with no production change; unset keeps 6000
+// (the describe above). B2 (amendment A1): a back cut by an EARLY Qwen win is not evidence of a stall, so the 10 s mark counts a cut leg
+// only if it was cut at 6 s or later; at start=2500 every Qwen win would otherwise count a false 3.1-lite failure.
+describe('start at the trigger (NATIVELY_QWEN_START_MS=2500)', () => {
+    const MARK = /qwen breaker: 3\.1-lite failure \d+\/3 \(stall\)$/;
+    const marks = () => lines().filter((l) => MARK.test(l)).length;
+    beforeEach(() => { process.env.NATIVELY_QWEN_START_MS = '2500'; });
+
+    it('front and back silent: Qwen starts at 2500 ms (2501 on the fake clock: a 0 ms timer), beside the back, and wins', async () => {
+        const h = await runHedge({ sdk: ['stall', 'stall'], ollama: [{ pieces: ['Qwen answered.'] }] }, 20000);
+        expect(has(/verbal hedge: back started at 2500ms reason=trigger/)).toBe(true);
+        expect(has(/qwen leg: start reason=stall round=first model=\S+ at 2501ms$/)).toBe(true);
+        expect(has(/verbal hedge: won by qwen-local at 2501ms; other=aborted$/)).toBe(true);
+        expect(spoken(h.chunks)).toBe('Qwen answered.');
+    });   // mutation: the start timer ignoring the env (Qwen at 6000)
+    it("3.1-lite's first token before Qwen's wins; Qwen is aborted (reason=lost)", async () => {
+        const h = await runHedge({ sdk: ['stall', { delay: 1000, chunks: ['Back first.'] }], ollama: [{ delay: 3000, pieces: ['never'] }] }, 20000);
+        expect(has(/qwen leg: start reason=stall round=first model=\S+ at 2501ms$/)).toBe(true);
+        expect(has(/qwen leg: aborted reason=lost$/)).toBe(true);
+        expect(has(/verbal hedge: won by gemini-3\.1-flash-lite at 3500ms; other=aborted$/)).toBe(true);
+        expect(spoken(h.chunks)).toBe('Back first.');
+        expect(marks()).toBe(0);
+    });
+    it('a front token in the trigger tick keeps Qwen out', async () => {
+        const h = await runHedge({ sdk: [{ delay: 2500, chunks: ['Front at the trigger.'] }, 'stall'], ollama: [{ pieces: ['must not run'] }] }, 20000);
+        expect(spoken(h.chunks)).toBe('Front at the trigger.');
+        expect(chatCalls().length).toBe(0);
+        expect(has(/qwen leg: start/)).toBe(false);
+    });   // two guards, each masks the other: the timer is cleared when a leg wins, and stallFire re-checks for a token at fire time
+    it('a front 503 at 1000 ms starts the back at once, and Qwen at 2500 ms, not 1000', async () => {
+        const h = hedge({ sdk: [{ delay: 1000, failWith: 'got status: 503 Service Unavailable' }, 'stall'], ollama: [{ delay: 60000, pieces: ['never'] }], capMs: 60000 });
+        await h.advance(2499);
+        expect(has(/verbal hedge: back started at 1000ms/)).toBe(true);
+        expect(chatCalls().length).toBe(0);
+        await h.advance(1);
+        expect(chatCalls().length).toBe(1);
+        expect(has(/qwen leg: start reason=stall round=first model=\S+ at 2500ms$/)).toBe(true);
+        await h.advance(60000);
+        await h.finished;
+    });   // pins open question Q4: Qwen is timed from the answer start, not from the back
+    it('B2: a Qwen win about 1.3 s into the back (3801 ms) does not count a breaker stall', async () => {
+        const h = await runHedge({ sdk: ['stall', 'stall'], ollama: [{ delay: 1300, pieces: ['Qwen at 3.8.'] }] }, 20000);
+        expect(has(/verbal hedge: won by qwen-local at 3801ms; other=aborted$/)).toBe(true);
+        expect(spoken(h.chunks)).toBe('Qwen at 3.8.');
+        expect(marks()).toBe(0);
+        expect(qwenBreakerSnapshot().count).toBe(0);
+    });   // mutation: the mark counts every cut leg (today's code at start=2500)
+    it('B2: a Qwen win cut at 6 s or later still counts the stalled back, once, at 10 s', async () => {
+        const h = hedge({ sdk: ['stall', 'stall'], ollama: [{ delay: 3499, pieces: ['Qwen at six.'] }], capMs: 60000 });
+        await h.advance(6000);
+        expect(has(/verbal hedge: won by qwen-local at 6000ms; other=aborted$/)).toBe(true);
+        expect(marks()).toBe(0);
+        await h.advance(4000);
+        expect(marks()).toBe(1);
+        await h.advance(30000);
+        await h.finished;
+        expect(marks()).toBe(1);
+    });   // mutation: the threshold raised above 6000, or the cut time never recorded
+    it('B2: just before 6 s (5999 ms) does not count', async () => {
+        const h = hedge({ sdk: ['stall', 'stall'], ollama: [{ delay: 3498, pieces: ['Qwen just before six.'] }], capMs: 60000 });
+        await h.advance(20000);
+        await h.finished;
+        expect(has(/verbal hedge: won by qwen-local at 5999ms/)).toBe(true);
+        expect(marks()).toBe(0);
+    });
+    it('B2: three early Qwen wins in a row leave the breaker closed', async () => {
+        for (let i = 0; i < 3; i++) {
+            await runHedge({ sdk: ['stall', 'stall'], ollama: [{ delay: 1300, pieces: ['Qwen early.'] }] }, 20000);
+        }
+        expect(marks()).toBe(0);
+        expect(qwenBreakerSnapshot()).toMatchObject({ state: 'CLOSED', count: 0 });
+        // a fourth round-1 entry would flip a count of 3 to OPEN: it must stay closed and still race the real back
+        await runHedge({ sdk: ['stall', { delay: 1000, chunks: ['Back is still the back.'] }], ollama: [{ delay: 60000, pieces: ['never'] }] }, 20000);
+        expect(qwenBreakerSnapshot().state).toBe('CLOSED');
+        expect(has(/qwen breaker: OPEN/)).toBe(false);
     });
 });
 
