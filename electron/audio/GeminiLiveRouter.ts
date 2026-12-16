@@ -638,7 +638,7 @@ export class GeminiLiveRouter extends EventEmitter {
         }
         if (fromDrain && this.drain) {
           this.drain.reports++;
-          this.drain.teeStopped = true;
+          this.clearPendingMisses();   // a question the old session claims is no watchdog miss; detectorOnly is kept
           console.log(`[LiveRouter] drain report gen=${this.drain.gen} +${Date.now() - this.drain.startedAt}ms`);
         }
         // Always ack the tool call so the model's turn can complete.
@@ -679,6 +679,7 @@ export class GeminiLiveRouter extends EventEmitter {
           ...(followUp ? { followUp: true as const } : {}),
           ...(fromDrain ? { src: 'drain' as const } : {}),
         };
+        if (fromDrain && this.drain) this.drain.teeStopped = true;   // only an emitted question proves the old session heard it
         this.emit('question', event);
       }
     }
