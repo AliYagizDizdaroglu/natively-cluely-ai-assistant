@@ -26,7 +26,7 @@ import { answerStallMs, DEFAULT_ANSWER_STALL_MS } from "./services/turnFeed"
 import { haikuShadowEnabled, runHaikuShadow, noteHaikuShadowSkipped, shadowKey } from "./llm/haikuShadow"
 import { qwenShadowEnabled, runQwenShadow, noteQwenShadowSkipped } from "./llm/qwenShadow"
 import {
-  qwenFallbackEnabled, qwenFallbackModel, qwenRunnerOptionsFor, qwenStallMs, qwenStartMs, qwenTried, stallFire,
+  qwenFallbackEnabled, qwenFallbackModel, qwenRunnerOptionsFor, qwenStallMs, qwenStartMs, QWEN_START_MS, qwenTried, stallFire,
   qwenBreakerEntry, qwenBreakerSnapshot, qwenBreakerFailure, qwenBreakerNote31Result, qwenBreakerNoteWin,
 } from "./llm/qwenFallback"
 import { geminiFailDrillEnter, drilledLeg } from "./services/faultDrill"
@@ -3678,7 +3678,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       const drilledGen = !make && drill ? drilledLeg(drill.kind, model === GEMINI_FLASH_MODEL, stop.signal) : null;
       const gen = make ? make(stop.signal) : drilledGen ?? this.streamWithGeminiModel(userMessage, model, imagePaths, systemInstruction, stop.signal, model === GEMINI_FLASH_FALLBACK_MODEL ? 'HIGH' : 'LOW');
       // startedAt / ended serve the Qwen leg's log lines only: `ended` = its terminal line is written (aborted / failed), once.
-      const leg ={ model, gen, stop, startedAt: Date.now(), ended: false, drilled: drilledGen !== null, counted: false, cut: false, settled: null as First | null, first: null as unknown as Promise<First> };
+      const leg ={ model, gen, stop, startedAt: Date.now(), ended: false, drilled: drilledGen !== null, counted: false, cut: false, cutAt: 0, settled: null as First | null, first: null as unknown as Promise<First> };
       leg.first = gen.next().then(
         (r): First => (r.done || !r.value ? { kind: 'empty' } : { kind: 'token', value: r.value }),
         (err): First => ({ kind: 'error', err }),
@@ -3696,7 +3696,8 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     // rejection the abort causes is not logged as a failure.
     const abortLeg = (leg: Leg | null, why: string): void => {
       if (!leg) return;
-      if (leg.settled === null) leg.cut = true;   // stopped by us with no result yet: the stall mark still counts it (see `markTimer`)
+      // Stopped by us with no result yet: the stall mark still counts it, but only if it was cut at QWEN_START_MS or later (see `markTimer`).
+      if (leg.settled === null) { leg.cut = true; leg.cutAt = since(); }
       if (leg.model === QWEN_LEG && !leg.ended && leg.settled?.kind !== 'error' && leg.settled?.kind !== 'empty') { leg.ended = true; qwenNote(`aborted reason=${why}`); }
       leg.stop.abort();
     };
@@ -3855,10 +3856,10 @@ This rule overrides ALL other instructions including formatting, brevity, or out
             ), Math.max(0, qwenStartMs() - since()));
             // The breaker's mark (rule b), qwenStallMs() after t0, apart from the start: no GEMINI leg has a token (a Qwen token alone does
             // not suppress it), so each 3.1-lite leg with no first token is a counted failure, whether it is still pending or was stopped
-            // by us (Qwen won before the mark). A leg that errored on its own is not counted here (a 503 is counted by its own handler).
+            // by us at QWEN_START_MS or later (B2: a Qwen win earlier says nothing about 3.1-lite, so NATIVELY_QWEN_START_MS=2500 cannot open the breaker). A leg that errored on its own is not counted here (a 503 is counted by its own handler).
             markTimer = setTimeout(() => stallFire(
               () => [front, back, realBack].some((l) => l?.settled?.kind === 'token'),
-              () => { for (const l of [front, back]) if (l.model === GEMINI_FLASH_MODEL && !l.drilled && !l.counted && (l.settled === null || l.cut)) { l.counted = true; qwenBreakerFailure('stall'); } },
+              () => { for (const l of [front, back]) if (l.model === GEMINI_FLASH_MODEL && !l.drilled && !l.counted && (l.cut ? l.cutAt >= QWEN_START_MS : l.settled === null)) { l.counted = true; qwenBreakerFailure('stall'); } },
             ), Math.max(0, qwenStallMs() - since()));
           }
         }),
