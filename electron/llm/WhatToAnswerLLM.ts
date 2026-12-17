@@ -78,6 +78,9 @@ export class WhatToAnswerLLM {
         // Bundle-2 R16: an abort of the answer is never a model failure. The cap's AnswerTimeoutError is rethrown (the redirect would
         // only start a second wait); a newer generation superseding this one ends it quietly.
         answerSignal?: AbortSignal,
+        // RH09: the primary's RAW stream (before the filters) carried model text. A clean empty end redirects only then — the filters
+        // removed everything (an offers-only reply). A raw stream with no model text is the hedge's deliberate "no answer", kept as is.
+        rawText?: { seen: boolean },
     ): AsyncGenerator<string> {
         let started = false;
         // Visible text only: a model-source label (the hedge's re-announcement rides just ahead of the first filtered chunk), the
@@ -106,12 +109,20 @@ export class WhatToAnswerLLM {
         }
         // A clean end with nothing to show takes the same redirect as a pre-token failure. Outside the try, so the fallback's own
         // failure is not redirected again; one redirect only, the fallback's own empty end is today's handling.
-        if (!visible && !answerSignal?.aborted) {
+        if (!visible && rawText?.seen && !answerSignal?.aborted) {
             const model = pickFallback();
             console.warn(`[WhatToAnswerLLM] verbal primary ended with no answer text — redirecting to ${model}`);
             diagLog(`verbal primary ended with no answer text -> redirect ${model}`);
             yield `__model_source:${model} (fallback)__`;
             yield* makeFallback(model);
+        }
+    }
+
+    /** Passes the raw stream through unchanged; sets `seen` on the first chunk with model text (labels, the restart sentinel and whitespace are not text). */
+    private async *tapRawText(raw: AsyncGenerator<string>, rawText: { seen: boolean }): AsyncGenerator<string> {
+        for await (const chunk of raw) {
+            if (!rawText.seen && chunk !== ANSWER_RESTART && chunk.replace(/__model_source:[^_]*__/g, '').trim()) rawText.seen = true;
+            yield chunk;
         }
     }
 
@@ -532,6 +543,7 @@ ANSWER SHAPE: ${intentResult.answerShape}
                 // stall race's model id, or 'Gemini Flash' after a Gemma handover (a label, but
                 // pickFallback never sees it: streamWithGemmaGuarded swallows Flash's own errors).
                 let answering = primaryModel;
+                const rawText = { seen: false };   // the PRIMARY raw stream carried model text (see tapRawText)
                 const filteredAndNamed = (raw: AsyncGenerator<string>) =>
                     this.restartable(
                         raw,
@@ -543,7 +555,7 @@ ANSWER SHAPE: ${intentResult.answerShape}
                 yield* tapFirstToken(
                     cutAtWordBudget(
                         this.withVerbalFallback(
-                            filteredAndNamed(rawStream),
+                            filteredAndNamed(this.tapRawText(rawStream, rawText)),
                             // The Flash Lite that did NOT just fail, paired the way the stall race
                             // pairs them (LLMHelper.streamGeminiWithStallFallback).
                             () => {
@@ -563,6 +575,7 @@ ANSWER SHAPE: ${intentResult.answerShape}
                                 ),
                             ),
                             answerSignal,
+                            rawText,
                         ),
                         {
                             ...SPOKEN_WORD_GUARD,

@@ -128,12 +128,29 @@ describe('the verbal redirect when the primary ends with no answer text', () => 
         }
     });
 
-    it('2. a whitespace-only primary is redirected the same way', async () => {
-        plan.push(['   \n  '], ['The redirect answered.']);
-        const chunks = await ask();
-        expect(asked()).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
-        expect(spoken(chunks)).toBe('The redirect answered.');
-        expect(named(chunks)).toContain('gemini-3.1-flash-lite (fallback)');
+    // Whitespace is not model text: the raw stream carried none, so this is not RH09 (the filters removed nothing) and today's handling stays.
+    it('2. a whitespace-only primary is NOT redirected (the raw stream carried no model text)', async () => {
+        const warn = vi.spyOn(console, 'warn');
+        try {
+            plan.push(['   \n  '], ['must not be asked']);
+            await ask();
+            expect(asked()).toEqual(['gemini-3.5-flash-lite']);
+            expect(endedEmpty(warn)).toEqual([]);
+        } finally {
+            warn.mockRestore();
+        }
+    });
+
+    it('2b. a raw stream with no chunks at all (the hedge\'s both-empty): its own two legs only, no redirect', async () => {
+        const warn = vi.spyOn(console, 'warn');
+        try {
+            plan.push([], [], ['must not be asked']);
+            await ask();
+            expect(asked()).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
+            expect(endedEmpty(warn)).toEqual([]);
+        } finally {
+            warn.mockRestore();
+        }
     });
 
     it('3. the fallback ends empty too: no third request, and nothing is spoken', async () => {
