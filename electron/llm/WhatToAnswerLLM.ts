@@ -80,9 +80,13 @@ export class WhatToAnswerLLM {
         answerSignal?: AbortSignal,
     ): AsyncGenerator<string> {
         let started = false;
+        // Visible text only: a model-source label (the hedge's re-announcement rides just ahead of the first filtered chunk), the
+        // restart sentinel and whitespace are not an answer. RH09 (flight n5, 2026-12-16): a hedge winner that wrote only an offers block.
+        let visible = false;
         try {
             for await (const chunk of primary) {
                 if (chunk) started = true;
+                if (!visible && chunk && chunk !== ANSWER_RESTART && chunk.replace(/__model_source:[^_]*__/g, '').trim()) visible = true;
                 yield chunk;
             }
         } catch (err) {
@@ -96,6 +100,16 @@ export class WhatToAnswerLLM {
             console.warn(`[WhatToAnswerLLM] verbal primary failed before first token (${msg}) — redirecting to ${model}`);
             diagLog(`verbal primary FAILED pre-token: ${msg} -> redirect ${model}`);
             // Label carries no "_" — consumers match /__model_source:([^_]+)__/.
+            yield `__model_source:${model} (fallback)__`;
+            yield* makeFallback(model);
+            return;
+        }
+        // A clean end with nothing to show takes the same redirect as a pre-token failure. Outside the try, so the fallback's own
+        // failure is not redirected again; one redirect only, the fallback's own empty end is today's handling.
+        if (!visible && !answerSignal?.aborted) {
+            const model = pickFallback();
+            console.warn(`[WhatToAnswerLLM] verbal primary ended with no answer text — redirecting to ${model}`);
+            diagLog(`verbal primary ended with no answer text -> redirect ${model}`);
             yield `__model_source:${model} (fallback)__`;
             yield* makeFallback(model);
         }

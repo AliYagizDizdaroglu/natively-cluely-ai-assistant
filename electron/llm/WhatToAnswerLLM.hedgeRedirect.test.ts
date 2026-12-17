@@ -16,6 +16,7 @@ vi.mock('electron', () => ({
  * SDK's does), { thenFail } streams its chunks and then drops the connection, anything else is the chunks.
  */
 const plan: Array<'error' | string[] | { thenFail: string[] }> = [];
+let afterFirstLeg: (() => void) | undefined;   // runs once the first SDK call has streamed all its chunks
 const generateContentStream = vi.fn(async (_params: { model: string; config?: { thinkingConfig?: { thinkingLevel?: string } } }) => {
     const step = plan[generateContentStream.mock.calls.length - 1] ?? ['unplanned call'];
     if (step === 'error') throw new Error('got status: 503 Service Unavailable');
@@ -26,6 +27,7 @@ const generateContentStream = vi.fn(async (_params: { model: string; config?: { 
             throw new Error('socket hang up');
         }
         for (const text of streamed) yield { text: () => text };
+        if (afterFirstLeg && generateContentStream.mock.calls.length === 1) afterFirstLeg();
     }
     return stream();
 });
@@ -55,6 +57,7 @@ const saved = Object.fromEntries(ENV.map((k) => [k, process.env[k]]));
 beforeEach(() => {
     generateContentStream.mockClear();
     plan.length = 0;
+    afterFirstLeg = undefined;
     for (const k of ENV) delete process.env[k];   // NATIVELY_VERBAL_HEDGE unset = ON, the shipped default
 });
 afterEach(() => {
@@ -98,5 +101,67 @@ describe('the verbal redirect under the hedge', () => {
         plan.push('error', ['The back answered.']);
         await drain(new WhatToAnswerLLM(new LLMHelper('fake-gemini-key')).generateStream('How would you shard this?', undefined, TECHNICAL));
         expect(levels()).toEqual(['gemini-3.5-flash-lite:HIGH', 'gemini-3.1-flash-lite:LOW']);
+    });
+});
+
+// RH09 (flight n5, 2026-12-16): the hedge's winner wrote only an offers block. The filters removed it and the
+// stream ended normally with no visible text, which withVerbalFallback did not treat as a failure: the user got
+// "Could you repeat that?". An empty normal end now takes the same redirect a pre-token failure takes.
+describe('the verbal redirect when the primary ends with no answer text', () => {
+    const OFFERS_ONLY = ['__MORE__\n1| trade-offs of vnode count\n2| hot-key handling on the ring\n'];
+    const ask = async (onSuggestions?: (s: unknown[]) => void, signal?: AbortSignal) =>
+        drain(new WhatToAnswerLLM(new LLMHelper('fake-gemini-key')).generateStream(
+            'How would you shard this?', undefined, TECHNICAL, undefined, undefined, onSuggestions as any, undefined, undefined, undefined, signal));
+    const endedEmpty = (spy: { mock: { calls: unknown[][] } }) => spy.mock.calls.map((c) => c.join(' ')).filter((l) => l.includes('ended with no answer text'));
+
+    it('1. an offers-only primary: the other Flash Lite is asked, its text is the answer, the (fallback) label is yielded, the line is logged', async () => {
+        plan.push(OFFERS_ONLY, ['The redirect answered.']);
+        const warn = vi.spyOn(console, 'warn');
+        try {
+            const chunks = await ask();
+            expect(asked()).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
+            expect(spoken(chunks)).toBe('The redirect answered.');
+            expect(named(chunks)).toContain('gemini-3.1-flash-lite (fallback)');
+            expect(endedEmpty(warn).join('\n')).toMatch(/\[WhatToAnswerLLM\] verbal primary ended with no answer text — redirecting to gemini-3\.1-flash-lite$/m);
+        } finally {
+            warn.mockRestore();
+        }
+    });
+
+    it('2. a whitespace-only primary is redirected the same way', async () => {
+        plan.push(['   \n  '], ['The redirect answered.']);
+        const chunks = await ask();
+        expect(asked()).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
+        expect(spoken(chunks)).toBe('The redirect answered.');
+        expect(named(chunks)).toContain('gemini-3.1-flash-lite (fallback)');
+    });
+
+    it('3. the fallback ends empty too: no third request, and nothing is spoken', async () => {
+        plan.push(OFFERS_ONLY, OFFERS_ONLY, ['must not be asked']);
+        const chunks = await ask();
+        expect(asked()).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
+        expect(spoken(chunks)).toBe('');
+    });
+
+    it('4. a primary with real text is not redirected', async () => {
+        plan.push(['The primary answered.'], ['must not be asked']);
+        const chunks = await ask();
+        expect(asked()).toEqual(['gemini-3.5-flash-lite']);
+        expect(spoken(chunks)).toBe('The primary answered.');
+    });
+
+    it('5. an aborted answer with an empty primary is not redirected', async () => {
+        const ctl = new AbortController();
+        afterFirstLeg = () => ctl.abort();
+        plan.push(OFFERS_ONLY, ['must not be asked']);
+        await ask(undefined, ctl.signal).catch((): void => undefined);
+        expect(asked()).toEqual(['gemini-3.5-flash-lite']);
+    });
+
+    it('6. onSuggestions fires at most once when the primary was offers-only', async () => {
+        plan.push(OFFERS_ONLY, ['The redirect answered.\n__MORE__\n1| second offers block\n']);
+        const onSuggestions = vi.fn();
+        await ask(onSuggestions);
+        expect(onSuggestions.mock.calls.length).toBeLessThanOrEqual(1);
     });
 });
