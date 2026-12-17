@@ -175,10 +175,27 @@ describe('the verbal redirect when the primary ends with no answer text', () => 
         expect(asked()).toEqual(['gemini-3.5-flash-lite']);
     });
 
-    it('6. onSuggestions fires at most once when the primary was offers-only', async () => {
+    // Pins today's behaviour: the once-guard keeps the PRIMARY's offers (reported first); the fallback's own offers block is dropped.
+    it("6. onSuggestions fires exactly once, with the offers-only primary's offers (the fallback's are dropped)", async () => {
         plan.push(OFFERS_ONLY, ['The redirect answered.\n__MORE__\n1| second offers block\n']);
         const onSuggestions = vi.fn();
         await ask(onSuggestions);
-        expect(onSuggestions.mock.calls.length).toBeLessThanOrEqual(1);
+        expect(onSuggestions).toHaveBeenCalledTimes(1);
+        expect(JSON.stringify(onSuggestions.mock.calls[0][0])).toContain('vnode count');
+        expect(JSON.stringify(onSuggestions.mock.calls[0][0])).not.toContain('second offers block');
+    });
+
+    // Review finding 1: the offers-only primary had already reported an EMPTY cue list, and the cue once-guard then dropped the fallback's real cues.
+    it("7. cue rule sent: the offers-only primary's empty cues do not swallow the fallback's cue block; onCues gets the fallback's cues once", async () => {
+        plan.push(OFFERS_ONLY, ['__CUES__\n1| thirty gigabytes in float32\n2| int8, then shard\nThe redirect answered.']);
+        const onCues = vi.fn();
+        const chunks = await drain(new WhatToAnswerLLM(new LLMHelper('fake-gemini-key')).generateStream(
+            '[INTERVIEWER]: Name the layers, the caches, the queues', undefined, TECHNICAL, undefined, undefined, undefined, undefined, onCues));
+        expect(asked()).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
+        expect(spoken(chunks)).toBe('The redirect answered.');
+        // The primary's empty report comes first (as on the restart path); the fallback's real cues arrive once, last.
+        const real = onCues.mock.calls.map((c) => c[0] as string[]).filter((c) => c.length > 0);
+        expect(real).toEqual([['thirty gigabytes in float32', 'int8, then shard']]);
+        expect(onCues.mock.calls.at(-1)![0]).toEqual(real[0]);
     });
 });
