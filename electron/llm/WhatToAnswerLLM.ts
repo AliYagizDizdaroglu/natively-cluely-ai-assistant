@@ -81,6 +81,9 @@ export class WhatToAnswerLLM {
         // RH09: the primary's RAW stream (before the filters) carried model text. A clean empty end redirects only then — the filters
         // removed everything (an offers-only reply). A raw stream with no model text is the hedge's deliberate "no answer", kept as is.
         rawText?: { seen: boolean },
+        // Called just before the empty-end redirect: the primary already reported an empty cue list, which the cue once-guard would
+        // otherwise keep ahead of the fallback's real cue block (same re-open as the restart path). Offers stay once-only.
+        onEmptyEndRedirect?: () => void,
     ): AsyncGenerator<string> {
         let started = false;
         // Visible text only: a model-source label (the hedge's re-announcement rides just ahead of the first filtered chunk), the
@@ -111,6 +114,7 @@ export class WhatToAnswerLLM {
         // failure is not redirected again; one redirect only, the fallback's own empty end is today's handling.
         if (!visible && rawText?.seen && !answerSignal?.aborted) {
             const model = pickFallback();
+            onEmptyEndRedirect?.();
             console.warn(`[WhatToAnswerLLM] verbal primary ended with no answer text — redirecting to ${model}`);
             diagLog(`verbal primary ended with no answer text -> redirect ${model}`);
             yield `__model_source:${model} (fallback)__`;
@@ -576,6 +580,7 @@ ANSWER SHAPE: ${intentResult.answerShape}
                             ),
                             answerSignal,
                             rawText,
+                            () => { cuesSent = false; },
                         ),
                         {
                             ...SPOKEN_WORD_GUARD,
