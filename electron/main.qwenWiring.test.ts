@@ -13,7 +13,11 @@ const count = (re: RegExp) => lines.filter((l) => re.test(l)).length;
 describe('main.ts wiring: qwen fallback meeting scope (T20)', () => {
     it('startMeeting calls qwenMeetingStart (not awaited) right after the warmth heartbeat starts; endMeeting calls qwenMeetingEnd after it stops', () => {
         const s = lines.findIndex((l) => l === 'this.processingHelper.getLLMHelper().startWarmthHeartbeat();');
-        expect(lines.slice(s + 1, s + 8)).toContain('void qwenMeetingStart();');
+        expect(lines.slice(s + 1, s + 11)).toContain('void qwenMeetingStart();');
+        // q4-default C8: the resources line at every meeting start is fire-and-forget (an await would put the probe on the critical path)
+        expect(lines.slice(s + 1, s + 11)).toContain('void meetingResourcesLine().then((line) => console.log(line));');
+        expect(count(/^void meetingResourcesLine\(\)\.then\(\(line\) => console\.log\(line\)\);$/)).toBe(1);
+        expect(count(/await meetingResourcesLine/)).toBe(0);
         const e = lines.findIndex((l) => l === 'this.processingHelper.getLLMHelper().stopWarmthHeartbeat();');
         expect(lines.slice(e + 1, e + 5)).toContain('void qwenMeetingEnd();');
         expect(count(/^void qwenMeetingStart\(\);$/)).toBe(1);

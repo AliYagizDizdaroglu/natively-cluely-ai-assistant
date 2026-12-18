@@ -250,9 +250,11 @@ let backend: Backup = 'llama';
 let meetingGen = 0;
 /** A warm-up was started this meeting, whatever its result: the end and the quit then release Ollama (releaseQwen is idempotent). */
 let warmStarted = false;
+/** The release the last end sent (fire-and-forget in main.ts): a quit right after the end holds for it too (R2). */
+let releasing: Promise<void> | null = null;
 export const backupBackend = (env: NodeJS.ProcessEnv = process.env): Backup => (localLlamaEnabled(env) ? backend : 'ollama');
 /** Test hook: the backend ('ollama' and 'none' mean a warm-up was started), and the quit latch cleared (a held quit would otherwise leak into the next test). */
-export function setBackupForTest(b: Backup): void { backend = b; warmStarted = b !== 'llama'; quitReleaseStarted = false; quitSeenDuringHold = false; }
+export function setBackupForTest(b: Backup): void { backend = b; warmStarted = b !== 'llama'; releasing = null; quitReleaseStarted = false; quitSeenDuringHold = false; }
 
 /** Unload the model (keep_alive 0) at the end of the meeting. */
 export async function releaseQwen(env: NodeJS.ProcessEnv = process.env, fetchImpl: typeof fetch = globalFetch): Promise<void> {
@@ -297,8 +299,9 @@ export function qwenMeetingStart(env: NodeJS.ProcessEnv = process.env, fetchImpl
     if (!qwenFallbackEnabled(env)) return;
     qwenBreakerReset();
     if (!localLlamaEnabled(env)) return warmQwen(env, fetchImpl).then((): void => undefined);   // flag '0': a failed warm writes no `local backup:` line (today's behaviour)
+    warmCtl?.abort();   // R1: a start with no end between (calendar or IPC): an Ollama warm-up still loading must not finish beside llama; warmStarted stays set, so the end still releases
     const gen = ++meetingGen;
-    backend = 'llama'; warmStarted = false;   // N2: before the first await, so a leg during the load sees llama's own state, never a stale 'ollama'
+    backend = 'llama';   // N2: before the first await, so a leg during the load sees llama's own state, never a stale 'ollama'
     return chooseBackup(env, fetchImpl, gen);
 }
 /** endMeeting: with the fallback off ('0'), nothing at all. */
@@ -311,7 +314,9 @@ export function qwenMeetingEnd(env: NodeJS.ProcessEnv = process.env, fetchImpl?:
     const stop = stopLlama();   // always (idempotent): whichever backend was chosen, llama must not outlive the meeting
     if (!warmStarted) return stop;
     warmStarted = false;   // N3: a warm-up was started this meeting, whatever its result: release (idempotent, cheap)
-    return Promise.all([stop, releaseQwen(env, fetchImpl)]).then((): void => undefined);
+    const mine = releasing = releaseQwen(env, fetchImpl);
+    void mine.finally(() => { if (releasing === mine) releasing = null; });
+    return Promise.all([stop, mine]).then((): void => undefined);
 }
 
 /** Cap on the quit-time release: Ollama down or slow must not hold the app open longer than this. */
@@ -331,9 +336,9 @@ export function qwenQuitRelease(event: { preventDefault(): void }, quit: () => v
         // llama-server: the kill is synchronous, so it never holds the quit. Only an Ollama warm-up started this meeting does (N3).
         qwenBreakerWindowAtEnd(); meetingGen++; backend = 'llama'; killLlamaSync();
         const warmed = warmStarted; warmStarted = false;
-        if (!warmed) return false;
+        if (!warmed && !releasing) return false;
         warmCtl?.abort();
-        release = releaseQwen(env, fetchImpl);
+        release = warmed ? releaseQwen(env, fetchImpl) : releasing!;   // R2: an end's release still in flight is waited for too
     } else release = qwenMeetingEnd(env, fetchImpl);
     if (!release) return false;
     quitReleaseStarted = true;

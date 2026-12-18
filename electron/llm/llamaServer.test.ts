@@ -321,15 +321,15 @@ describe('lifecycle: start', () => {
         await startLlama(ON1, noModel.deps);
         expect(lines(noModel)).toEqual(['UNAVAILABLE missing model']);
     });
-    it('q4-default: llamaWhy() is the last log line of the latest start (the reason a backup line quotes), and a new start clears it', async () => {
+    it('q4-default: llamaWhy() is the last log line of the latest start (the reason a backup line quotes), and a later start replaces it', async () => {
         const noModel = world({ files: [CFG.exe] });
         await startLlama(ON1, noModel.deps);
         expect(llamaWhy()).toBe('UNAVAILABLE missing model');
-        const ok = world();
+        const noExe = world({ files: [CFG.model] });
+        await startLlama(ON1, noExe.deps);   // no reset in between: the second start's own last line is the reason now
+        expect(llamaWhy()).toBe('UNAVAILABLE missing exe');
         resetLlamaForTest();
         expect(llamaWhy()).toBe('');
-        await startLlama(ON1, ok.deps);
-        expect(llamaState()).toBe('ready');
     });
     it('not win32: unavailable, nothing spawned', async () => {
         const w = world();

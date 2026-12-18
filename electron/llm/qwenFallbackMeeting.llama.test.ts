@@ -237,6 +237,41 @@ describe('q4-default T8: end and quit release only what was loaded (N3: whenever
         await first;
         expect(backupLines()).toEqual([]);
     });
+    it('R1 a second start WITHOUT an end during a cold Ollama warm-up: the warm is aborted, and the end still releases (never both loaded, never held)', async () => {
+        settleLlama('unavailable', 'UNAVAILABLE commit');
+        const gate = deferred();
+        const signals: AbortSignal[] = [];
+        const f = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+            const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+            if (String(url).endsWith('/api/generate') && body?.keep_alive !== 0) { order.push('ollama:warm'); signals.push(init!.signal as AbortSignal); await gate.promise; }
+            else order.push(String(url).endsWith('/api/generate') ? 'ollama:release' : 'ollama:ps');
+            return new Response('{"done":true}', { status: 200 });
+        }) as unknown as typeof fetch;
+        const a = qwenMeetingStart(DEFAULT, f);
+        await vi.waitFor(() => expect(order).toContain('ollama:warm'));
+        settleLlama('ready');   // meeting B (no end between): llama gets ready
+        const b = qwenMeetingStart(DEFAULT, f);
+        expect(signals[0].aborted).toBe(true);
+        gate.resolve();
+        await Promise.all([a, b]);
+        order.length = 0;
+        await qwenMeetingEnd(DEFAULT, f);
+        expect(order).toContain('ollama:release');
+    });
+    it('R2 end, then a quit before the end\'s release has landed: the quit is HELD for it', async () => {
+        settleLlama('unavailable', 'UNAVAILABLE commit');
+        const f0 = ollamaFetch();
+        await qwenMeetingStart(DEFAULT, f0);
+        const gate = deferred();
+        const f = vi.fn(async () => { await gate.promise; return new Response('{"done":true}', { status: 200 }); }) as unknown as typeof fetch;
+        const ended = qwenMeetingEnd(DEFAULT, f);
+        const event = { preventDefault: vi.fn() }, quit = vi.fn();
+        expect(qwenQuitRelease(event, quit, DEFAULT, f)).toBe(true);
+        expect(event.preventDefault).toHaveBeenCalledTimes(1);
+        gate.resolve();
+        await ended;
+        await vi.waitFor(() => expect(quit).toHaveBeenCalledTimes(1));
+    });
     it('a meeting that ends during the OLLAMA warm-up drops the result: no line, and the release is sent (the warm was started)', async () => {
         settleLlama('unavailable', 'UNAVAILABLE missing model');
         const gate = deferred();
