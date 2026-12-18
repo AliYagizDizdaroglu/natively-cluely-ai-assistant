@@ -1,5 +1,5 @@
 import { QWEN_SHADOW_DEFAULT_MODEL, OLLAMA_CHAT, OPTIONS } from './qwenShadow';
-import { localLlamaEnabled, startLlama, stopLlama, killLlamaSync } from './llamaServer';
+import { localLlamaEnabled, startLlama, stopLlama, killLlamaSync, llamaState, llamaWhy, meetingResourcesLine } from './llamaServer';
 
 /**
  * The local-Qwen fallback leg (NATIVELY_QWEN_FALLBACK): flag, constants, the once-per-answer allowance, and the startup description.
@@ -211,21 +211,48 @@ let warmCtl: AbortController | null = null;
  * shadow's exported object). Any future change to what a leg sends in `options` must reach this request too.
  *
  * Load the model and keep it (keep_alive -1; no prompt), then read its VRAM from /api/ps. One line: `qwen warm: ok <ms> vram=<MB>` or `failed <msg>`. */
-export async function warmQwen(env: NodeJS.ProcessEnv = process.env, fetchImpl: typeof fetch = globalFetch): Promise<void> {
+export type WarmResult = { ok: true; ms: number; vram: string } | { ok: false; msg: string };
+/**
+ * q4-default C11 / REVIEW N3: returns its outcome. `ok` is decided by /api/generate ALONE (that call loads the model); an /api/ps failure
+ * only makes the vram `unknown`, so a model that IS loaded is never reported as failed (and never left unreleased).
+ */
+export async function warmQwen(env: NodeJS.ProcessEnv = process.env, fetchImpl: typeof fetch = globalFetch): Promise<WarmResult> {
     const model = qwenFallbackModel(env), t0 = Date.now();
     const mine = warmCtl = new AbortController();
     try {
         await (await ollamaPost('/api/generate', { model, keep_alive: -1, options: OPTIONS }, QWEN_WARMUP_TIMEOUT_MS, fetchImpl, mine.signal)).text();
-        const ps = await fetchImpl(`${OLLAMA_BASE}/api/ps`, { signal: mine.signal });
-        const info = ps.ok ? (await ps.json() as { models?: Array<{ name?: string; model?: string; size_vram?: number }> }).models?.find((x) => x.name === model || x.model === model) : undefined;
-        const vram = info?.size_vram ? `${Math.round(info.size_vram / 1048576)}` : 'unknown';
-        console.log(`[LLMHelper] qwen warm: ok ${Date.now() - t0}ms vram=${vram}`);
+        let vram = 'unknown';
+        try {
+            const ps = await fetchImpl(`${OLLAMA_BASE}/api/ps`, { signal: mine.signal });
+            const info = ps.ok ? (await ps.json() as { models?: Array<{ name?: string; model?: string; size_vram?: number }> }).models?.find((x) => x.name === model || x.model === model) : undefined;
+            if (info?.size_vram) vram = `${Math.round(info.size_vram / 1048576)}`;
+        } catch { /* the model is loaded; only its VRAM figure is unknown */ }
+        const ms = Date.now() - t0;
+        console.log(`[LLMHelper] qwen warm: ok ${ms}ms vram=${vram}`);
+        return { ok: true, ms, vram };
     } catch (e) {
-        console.warn(`[LLMHelper] qwen warm: failed ${((e as Error)?.message ?? String(e)).slice(0, 160)}`);
+        const msg = ((e as Error)?.message ?? String(e)).slice(0, 160);
+        console.warn(`[LLMHelper] qwen warm: failed ${msg}`);
+        return { ok: false, msg };
     } finally {
         if (warmCtl === mine) warmCtl = null;
     }
 }
+
+/**
+ * q4-default: which backend serves the Qwen leg THIS meeting. 'llama' at every meeting start (before the first await), end and quit, and
+ * with no meeting (REVIEW N2: a stale 'ollama' must never let a leg load Ollama beside a llama server that is still loading); only the
+ * start coroutine sets 'ollama' or 'none' once llama has settled. With the flag '0' (or the fallback off) it is always 'ollama': today's path.
+ */
+export type Backup = 'llama' | 'ollama' | 'none';
+let backend: Backup = 'llama';
+/** The meeting the coroutine belongs to: bumped by every start, end and quit, so a stale coroutine sets nothing and warms nothing. */
+let meetingGen = 0;
+/** A warm-up was started this meeting, whatever its result: the end and the quit then release Ollama (releaseQwen is idempotent). */
+let warmStarted = false;
+export const backupBackend = (env: NodeJS.ProcessEnv = process.env): Backup => (localLlamaEnabled(env) ? backend : 'ollama');
+/** Test hook: the backend ('ollama' and 'none' mean a warm-up was started), and the quit latch cleared (a held quit would otherwise leak into the next test). */
+export function setBackupForTest(b: Backup): void { backend = b; warmStarted = b !== 'llama'; quitReleaseStarted = false; quitSeenDuringHold = false; }
 
 /** Unload the model (keep_alive 0) at the end of the meeting. */
 export async function releaseQwen(env: NodeJS.ProcessEnv = process.env, fetchImpl: typeof fetch = globalFetch): Promise<void> {
@@ -237,20 +264,54 @@ export async function releaseQwen(env: NodeJS.ProcessEnv = process.env, fetchImp
     }
 }
 
-/** startMeeting: with the fallback off ('0'), nothing at all (no fetch, no line). */
+/** The `local backup:` line is written once the backend has settled; its resource figures follow when the probe returns (never awaited). */
+function backupSettled(line: string): void {
+    console.log(`[LLMHelper] local backup: ${line}`);
+    void meetingResourcesLine(undefined, '[LLMHelper] local backup resources:').then((l) => console.log(l));
+}
+
+/**
+ * The section 3 rule (q4-default PLAN), flag on: llama ready -> 'llama'; llama unavailable or down -> stop it, then warm Ollama: ok -> 'ollama',
+ * failed -> 'none' (logged loudly). A mid-meeting crash switches nothing (the next meeting retries). Every await is followed by a
+ * generation check: a meeting that ended, a quit, or a newer start makes this coroutine return without setting or warming anything.
+ */
+async function chooseBackup(env: NodeJS.ProcessEnv, fetchImpl: typeof fetch | undefined, gen: number): Promise<void> {
+    await startLlama(env);
+    if (gen !== meetingGen) return;
+    const st = llamaState();
+    if (st === 'ready') { backend = 'llama'; backupSettled('llama'); return; }
+    if (st !== 'unavailable' && st !== 'down') return;   // loading/warming/off cannot follow a settled start; leave the backend as it is
+    const why = llamaWhy() || st;
+    await stopLlama();
+    if (gen !== meetingGen) return;
+    warmStarted = true;
+    const warm = await warmQwen(env, fetchImpl);
+    if (gen !== meetingGen) return;
+    if (warm.ok) { backend = 'ollama'; backupSettled(`ollama (llama ${why})`); return; }
+    backend = 'none';
+    backupSettled(`NONE (llama ${why}; ollama warm failed ${(warm as { msg: string }).msg})`);   // the cast: this tsconfig is not strict, so `ok` does not narrow
+}
+
+/** startMeeting: with the fallback off ('0'), nothing at all (no fetch, no line). With the llama flag '0': Ollama as before. */
 export function qwenMeetingStart(env: NodeJS.ProcessEnv = process.env, fetchImpl?: typeof fetch): Promise<void> | void {
     if (!qwenFallbackEnabled(env)) return;
     qwenBreakerReset();
-    if (localLlamaEnabled(env)) return startLlama(env);   // llama-server instead of Ollama: no Ollama request at all (q4-1210)
-    return warmQwen(env, fetchImpl);
+    if (!localLlamaEnabled(env)) return warmQwen(env, fetchImpl).then((): void => undefined);   // flag '0': a failed warm writes no `local backup:` line (today's behaviour)
+    const gen = ++meetingGen;
+    backend = 'llama'; warmStarted = false;   // N2: before the first await, so a leg during the load sees llama's own state, never a stale 'ollama'
+    return chooseBackup(env, fetchImpl, gen);
 }
 /** endMeeting: with the fallback off ('0'), nothing at all. */
 export function qwenMeetingEnd(env: NodeJS.ProcessEnv = process.env, fetchImpl?: typeof fetch): Promise<void> | void {
     if (!qwenFallbackEnabled(env)) return;
     warmCtl?.abort();   // before the release: a warm-up still loading must not outlive it
     qwenBreakerWindowAtEnd();
-    if (localLlamaEnabled(env)) return stopLlama();
-    return releaseQwen(env, fetchImpl);
+    if (!localLlamaEnabled(env)) return releaseQwen(env, fetchImpl);
+    meetingGen++; backend = 'llama';
+    const stop = stopLlama();   // always (idempotent): whichever backend was chosen, llama must not outlive the meeting
+    if (!warmStarted) return stop;
+    warmStarted = false;   // N3: a warm-up was started this meeting, whatever its result: release (idempotent, cheap)
+    return Promise.all([stop, releaseQwen(env, fetchImpl)]).then((): void => undefined);
 }
 
 /** Cap on the quit-time release: Ollama down or slow must not hold the app open longer than this. */
@@ -265,9 +326,15 @@ let quitSeenDuringHold = false;   // a second before-quit went through while the
  */
 export function qwenQuitRelease(event: { preventDefault(): void }, quit: () => void, env: NodeJS.ProcessEnv = process.env, fetchImpl?: typeof fetch): boolean {
     if (quitReleaseStarted) { quitSeenDuringHold = true; return false; }
-    // llama-server: the kill is synchronous, so there is nothing to hold the quit for (and the Ollama release is not sent).
-    if (qwenFallbackEnabled(env) && localLlamaEnabled(env)) { qwenBreakerWindowAtEnd(); killLlamaSync(); return false; }
-    const release = qwenMeetingEnd(env, fetchImpl);
+    let release: Promise<void> | void;
+    if (qwenFallbackEnabled(env) && localLlamaEnabled(env)) {
+        // llama-server: the kill is synchronous, so it never holds the quit. Only an Ollama warm-up started this meeting does (N3).
+        qwenBreakerWindowAtEnd(); meetingGen++; backend = 'llama'; killLlamaSync();
+        const warmed = warmStarted; warmStarted = false;
+        if (!warmed) return false;
+        warmCtl?.abort();
+        release = releaseQwen(env, fetchImpl);
+    } else release = qwenMeetingEnd(env, fetchImpl);
     if (!release) return false;
     quitReleaseStarted = true;
     event.preventDefault();

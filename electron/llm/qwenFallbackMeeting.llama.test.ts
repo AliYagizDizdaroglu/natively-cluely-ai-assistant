@@ -2,18 +2,25 @@
 // end stops it, a quit kills it synchronously and is never held. OFF (the default): the Ollama path of qwenFallbackMeeting.test.ts, unchanged.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-const llama = vi.hoisted(() => ({ startLlama: vi.fn(async () => undefined), stopLlama: vi.fn(async () => undefined), killLlamaSync: vi.fn() }));
+const llama = vi.hoisted(() => ({
+    startLlama: vi.fn(async (..._a: unknown[]) => undefined as void), stopLlama: vi.fn(async () => undefined), killLlamaSync: vi.fn(),
+    llamaState: vi.fn(() => 'off' as string), llamaWhy: vi.fn(() => ''),
+}));
 vi.mock('./llamaServer', async (orig) => ({ ...(await orig<typeof import('./llamaServer')>()), ...llama }));
 
-import { qwenMeetingStart, qwenMeetingEnd, qwenQuitRelease, qwenBreakerFailure, qwenBreakerEntry, qwenBreakerSnapshot, qwenBreakerReset } from './qwenFallback';
+import { qwenMeetingStart, qwenMeetingEnd, qwenQuitRelease, qwenBreakerFailure, qwenBreakerEntry, qwenBreakerSnapshot, qwenBreakerReset, backupBackend, setBackupForTest } from './qwenFallback';
 import { captureConsole } from './hedgeTestKit';
 
 const LLAMA = { NATIVELY_QWEN_FALLBACK: '1', NATIVELY_LOCAL_LLAMA: '1' } as NodeJS.ProcessEnv;
-const OLLAMA = { NATIVELY_QWEN_FALLBACK: '1' } as NodeJS.ProcessEnv;
+// q4-default: an unset llama flag is ON, so the Ollama path names its '0'.
+const OLLAMA = { NATIVELY_QWEN_FALLBACK: '1', NATIVELY_LOCAL_LLAMA: '0' } as NodeJS.ProcessEnv;
+const DEFAULT = { NATIVELY_QWEN_FALLBACK: '1' } as NodeJS.ProcessEnv;   // the flag UNSET: the shipped default
 let cons: ReturnType<typeof captureConsole>;
 const fetchStub = vi.fn(async () => new Response('{"done":true}', { status: 200 })) as unknown as typeof fetch;
 beforeEach(() => {
-    llama.startLlama.mockClear(); llama.stopLlama.mockClear(); llama.killLlamaSync.mockClear();
+    llama.startLlama.mockReset(); llama.startLlama.mockImplementation(async () => undefined); llama.stopLlama.mockReset(); llama.stopLlama.mockImplementation(async () => undefined); llama.killLlamaSync.mockClear();
+    llama.llamaState.mockReset(); llama.llamaState.mockReturnValue('off'); llama.llamaWhy.mockReset(); llama.llamaWhy.mockReturnValue('');
+    setBackupForTest('llama');
     (fetchStub as unknown as ReturnType<typeof vi.fn>).mockClear();
     cons = captureConsole();
     qwenBreakerReset();
@@ -76,8 +83,176 @@ describe('llama OFF: today\'s Ollama path', () => {
     });
     it('quit with the llama flag explicit "0": the Ollama release holds the quit as before; the kill is never called', async () => {
         const event = { preventDefault: vi.fn() };
-        expect(qwenQuitRelease(event, vi.fn(), { ...OLLAMA, NATIVELY_LOCAL_LLAMA: '0' } as NodeJS.ProcessEnv, fetchStub)).toBe(true);
+        expect(qwenQuitRelease(event, vi.fn(), OLLAMA, fetchStub)).toBe(true);
         expect(event.preventDefault).toHaveBeenCalledTimes(1);
         await vi.waitFor(() => expect(fetchStub).toHaveBeenCalled());
         expect(llama.killLlamaSync).not.toHaveBeenCalled();
     });});
+
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// q4-default section 3: the decision rule at a meeting start (flag UNSET = the shipped default). Order matters, so every effect is logged.
+// ---------------------------------------------------------------------------------------------------------------------------
+const order: string[] = [];
+const ollamaFetch = (opts: { generate?: 'ok' | 'fail'; ps?: 'ok' | 'fail' } = {}) => vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+    const u = String(url);
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    order.push(u.endsWith('/api/generate') ? (body?.keep_alive === 0 ? 'ollama:release' : 'ollama:warm') : `ollama:${u.split('/').pop()}`);
+    if (u.endsWith('/api/generate') && body?.keep_alive !== 0 && opts.generate === 'fail') throw new Error('fetch failed: ECONNREFUSED');
+    if (u.endsWith('/api/ps')) { if (opts.ps === 'fail') throw new Error('ps boom'); return new Response(JSON.stringify({ models: [] }), { status: 200 }); }
+    return new Response('{"done":true}', { status: 200 });
+}) as unknown as typeof fetch;
+const backupLines = () => cons.lines.filter((l) => /local backup: /.test(l));
+const settleLlama = (state: string, why = '') => llama.startLlama.mockImplementation(async () => { order.push('start'); llama.llamaState.mockReturnValue(state); llama.llamaWhy.mockReturnValue(why); });
+beforeEach(() => { order.length = 0; });
+const deferred = () => { let resolve!: () => void; const promise = new Promise<void>((r) => { resolve = r; }); return { promise, resolve }; };
+
+describe('q4-default T3-T6: the backend chosen at a meeting start', () => {
+    it('T3 default flag, llama ready -> "llama", ZERO Ollama requests, one `local backup: llama` line', async () => {
+        settleLlama('ready');
+        const f = ollamaFetch();
+        await qwenMeetingStart(DEFAULT, f);
+        expect(backupBackend(DEFAULT)).toBe('llama');
+        expect(f).not.toHaveBeenCalled();
+        expect(llama.startLlama).toHaveBeenCalledTimes(1);
+        expect(backupLines()).toEqual(['[LLMHelper] local backup: llama']);
+    });
+    it('T4 llama UNAVAILABLE (missing model): stopLlama lands BEFORE the first Ollama request, then "ollama"; the line names why', async () => {
+        settleLlama('unavailable', 'UNAVAILABLE missing model');
+        llama.stopLlama.mockImplementation(async () => { order.push('stop'); });
+        await qwenMeetingStart(DEFAULT, ollamaFetch());
+        expect(order.slice(0, 3)).toEqual(['start', 'stop', 'ollama:warm']);
+        expect(backupBackend(DEFAULT)).toBe('ollama');
+        expect(backupLines()).toEqual(['[LLMHelper] local backup: ollama (llama UNAVAILABLE missing model)']);
+    });
+    it('T5 llama DOWN at its warm-up: the kill (stopLlama) lands before warmQwen', async () => {
+        settleLlama('down', 'warm failed boom -> down');
+        llama.stopLlama.mockImplementation(async () => { order.push('stop'); });
+        await qwenMeetingStart(DEFAULT, ollamaFetch());
+        expect(order.indexOf('stop')).toBeGreaterThan(order.indexOf('start'));
+        expect(order.indexOf('stop')).toBeLessThan(order.indexOf('ollama:warm'));
+        expect(backupBackend(DEFAULT)).toBe('ollama');
+        expect(backupLines()).toEqual(['[LLMHelper] local backup: ollama (llama warm failed boom -> down)']);
+    });
+    it('T6 Ollama absent (the warm fetch errors): "none"; the NONE line names both reasons', async () => {
+        settleLlama('unavailable', 'UNAVAILABLE commit 40,000+16,400 > 90% of 60,117 MB');
+        await qwenMeetingStart(DEFAULT, ollamaFetch({ generate: 'fail' }));
+        expect(backupBackend(DEFAULT)).toBe('none');
+        expect(backupLines()).toEqual(['[LLMHelper] local backup: NONE (llama UNAVAILABLE commit 40,000+16,400 > 90% of 60,117 MB; ollama warm failed fetch failed: ECONNREFUSED)']);
+    });
+    it('T6b N3: /api/generate ok but /api/ps throws -> still "ollama" (ok is decided by generate alone)', async () => {
+        settleLlama('unavailable', 'UNAVAILABLE missing exe');
+        await qwenMeetingStart(DEFAULT, ollamaFetch({ ps: 'fail' }));
+        expect(backupBackend(DEFAULT)).toBe('ollama');
+        expect(backupLines()).toEqual(['[LLMHelper] local backup: ollama (llama UNAVAILABLE missing exe)']);
+    });
+    it('the backend is "llama" the moment a meeting starts (before any await) and with no meeting; flag "0" is always "ollama"', () => {
+        setBackupForTest('ollama');
+        settleLlama('ready');
+        void qwenMeetingStart(DEFAULT, ollamaFetch());
+        expect(backupBackend(DEFAULT)).toBe('llama');
+        setBackupForTest('none');
+        expect(backupBackend(OLLAMA)).toBe('ollama');
+        expect(backupBackend({ NATIVELY_QWEN_FALLBACK: '0' } as NodeJS.ProcessEnv)).toBe('ollama');
+    });
+});
+
+describe('q4-default T8: end and quit release only what was loaded (N3: whenever a warm-up was STARTED)', () => {
+    it('backend llama: end stops llama and sends NO Ollama release', async () => {
+        settleLlama('ready');
+        const f = ollamaFetch();
+        await qwenMeetingStart(DEFAULT, f);
+        await qwenMeetingEnd(DEFAULT, f);
+        expect(llama.stopLlama).toHaveBeenCalledTimes(1);
+        expect(f).not.toHaveBeenCalled();
+    });
+    it('backend ollama: end stops llama (idempotent) AND releases Ollama once; the backend is back to "llama"', async () => {
+        settleLlama('unavailable', 'UNAVAILABLE missing model');
+        const f = ollamaFetch();
+        await qwenMeetingStart(DEFAULT, f);
+        order.length = 0;
+        await qwenMeetingEnd(DEFAULT, f);
+        expect(llama.stopLlama).toHaveBeenCalled();
+        expect(order).toEqual(['ollama:release']);
+        expect(backupBackend(DEFAULT)).toBe('llama');
+        await qwenMeetingEnd(DEFAULT, f);   // a second end: nothing is loaded any more
+        expect(order).toEqual(['ollama:release']);
+    });
+    it('backend none (the warm FAILED): end still releases Ollama (a model may be loaded)', async () => {
+        settleLlama('down', 'exited code=1');
+        const f = ollamaFetch({ generate: 'fail' });
+        await qwenMeetingStart(DEFAULT, f);
+        expect(backupBackend(DEFAULT)).toBe('none');
+        order.length = 0;
+        await qwenMeetingEnd(DEFAULT, f);
+        expect(order).toEqual(['ollama:release']);
+    });
+    it('quit with the backend ollama holds the quit for the release (true, preventDefault, then quit); the kill is still called', async () => {
+        settleLlama('unavailable', 'UNAVAILABLE missing model');
+        const f = ollamaFetch();
+        await qwenMeetingStart(DEFAULT, f);
+        order.length = 0;
+        const event = { preventDefault: vi.fn() }, quit = vi.fn();
+        expect(qwenQuitRelease(event, quit, DEFAULT, f)).toBe(true);
+        expect(event.preventDefault).toHaveBeenCalledTimes(1);
+        expect(llama.killLlamaSync).toHaveBeenCalledTimes(1);
+        await vi.waitFor(() => expect(quit).toHaveBeenCalledTimes(1));
+        expect(order).toEqual(['ollama:release']);
+    });
+    it('T8b quit DURING the llama start: no Ollama request ever, the backend stays "llama"', async () => {
+        const d = deferred();
+        llama.startLlama.mockImplementation(async () => { await d.promise; llama.llamaState.mockReturnValue('unavailable'); });
+        const f = ollamaFetch();
+        const started = qwenMeetingStart(DEFAULT, f);
+        expect(qwenQuitRelease({ preventDefault: vi.fn() }, vi.fn(), DEFAULT, f)).toBe(false);
+        d.resolve();
+        await started;
+        expect(f).not.toHaveBeenCalled();
+        expect(backupBackend(DEFAULT)).toBe('llama');
+        expect(backupLines()).toEqual([]);
+    });
+    it('T8c end -> start during the first start: the first start result is dropped (no Ollama, no backend change, no line)', async () => {
+        const a = deferred(), b = deferred();
+        llama.startLlama.mockImplementationOnce(async () => { await a.promise; llama.llamaState.mockReturnValue('unavailable'); });
+        llama.startLlama.mockImplementationOnce(async () => { await b.promise; llama.llamaState.mockReturnValue('ready'); });
+        const f = ollamaFetch();
+        const first = qwenMeetingStart(DEFAULT, f);
+        await qwenMeetingEnd(DEFAULT, f);
+        const second = qwenMeetingStart(DEFAULT, f);
+        a.resolve();
+        await first;
+        expect(f).not.toHaveBeenCalled();
+        expect(backupLines()).toEqual([]);
+        b.resolve();
+        await second;
+        expect(backupBackend(DEFAULT)).toBe('llama');
+        expect(backupLines()).toEqual(['[LLMHelper] local backup: llama']);
+    });
+    it('T8d a stale start that resolves READY after its meeting ended writes no `local backup: llama` line', async () => {
+        const a = deferred();
+        llama.startLlama.mockImplementationOnce(async () => { await a.promise; llama.llamaState.mockReturnValue('ready'); });
+        const first = qwenMeetingStart(DEFAULT, ollamaFetch());
+        await qwenMeetingEnd(DEFAULT, ollamaFetch());
+        a.resolve();
+        await first;
+        expect(backupLines()).toEqual([]);
+    });
+    it('a meeting that ends during the OLLAMA warm-up drops the result: no line, and the release is sent (the warm was started)', async () => {
+        settleLlama('unavailable', 'UNAVAILABLE missing model');
+        const gate = deferred();
+        const f = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+            const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+            if (String(url).endsWith('/api/generate') && body?.keep_alive !== 0) { order.push('ollama:warm'); await gate.promise; }
+            else order.push(String(url).endsWith('/api/generate') ? 'ollama:release' : 'ollama:ps');
+            return new Response('{"done":true}', { status: 200 });
+        }) as unknown as typeof fetch;
+        const started = qwenMeetingStart(DEFAULT, f);
+        await vi.waitFor(() => expect(order).toContain('ollama:warm'));
+        await qwenMeetingEnd(DEFAULT, f);
+        gate.resolve();
+        await started;
+        expect(order).toContain('ollama:release');
+        expect(backupBackend(DEFAULT)).toBe('llama');
+        expect(backupLines()).toEqual([]);
+    });
+});

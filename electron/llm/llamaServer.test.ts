@@ -1,4 +1,4 @@
-// q4-1210 Task 6 ("config") and Task 7 ("lifecycle"): llama-server as the local backup behind NATIVELY_LOCAL_LLAMA (default OFF).
+// q4-1210 Task 6 ("config") and Task 7 ("lifecycle"): llama-server as the local backup behind NATIVELY_LOCAL_LLAMA (default ON since q4-default).
 // No process is spawned and no port is touched here: every effect is injected.
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import * as path from 'path';
@@ -8,21 +8,30 @@ import * as cp from 'child_process';
 import { VERBAL_WHAT_TO_ANSWER_PROMPT } from './prompts';
 import {
     localLlamaEnabled, llamaConfig, llamaArgs, describeLocalLlamaAtStartup, LLAMA_LOAD_MODE_NONE, LLAMA_LOAD_TIMEOUT_MS, LLAMA_SAMPLING,
-    startLlama, stopLlama, killLlamaSync, llamaStartupCleanup, llamaState, resetLlamaForTest, LLAMA_COMMIT_MB, LLAMA_COMMIT_CEILING, LLAMA_VRAM_MB, parseCommit, parseVram, probeResources, WATCHDOG_SRC, watchdogImageCheck, watchdogDecision, type LlamaDeps,
+    startLlama, stopLlama, killLlamaSync, llamaStartupCleanup, llamaState, llamaWhy, resetLlamaForTest, LLAMA_COMMIT_MB, LLAMA_COMMIT_CEILING, LLAMA_VRAM_MB, parseCommit, parseVram, probeResources, meetingResourcesLine, WATCHDOG_SRC, watchdogImageCheck, watchdogDecision, type LlamaDeps,
 } from './llamaServer';
 
 const HOME = 'C:\\Users\\tester';
 const j = (...p: string[]) => path.join(HOME, ...p);
 
-describe('config: the flag', () => {
-    it('unset, empty and "0" are off; "1" is on', () => {
-        expect(localLlamaEnabled({})).toBe(false);
-        expect(localLlamaEnabled({ NATIVELY_LOCAL_LLAMA: '' })).toBe(false);
-        expect(localLlamaEnabled({ NATIVELY_LOCAL_LLAMA: ' 0 ' })).toBe(false);
+describe('config: the flag (q4-default C1: default ON)', () => {
+    it('unset, empty and "1" are on; "0" (also padded) is off', () => {
+        expect(localLlamaEnabled({})).toBe(true);
+        expect(localLlamaEnabled({ NATIVELY_LOCAL_LLAMA: '' })).toBe(true);
         expect(localLlamaEnabled({ NATIVELY_LOCAL_LLAMA: '1' })).toBe(true);
+        expect(localLlamaEnabled({ NATIVELY_LOCAL_LLAMA: '0' })).toBe(false);
+        expect(localLlamaEnabled({ NATIVELY_LOCAL_LLAMA: ' 0 ' })).toBe(false);
     });
     it('anything else throws, naming the variable', () => {
         expect(() => localLlamaEnabled({ NATIVELY_LOCAL_LLAMA: 'yes' })).toThrow(/NATIVELY_LOCAL_LLAMA="yes"/);
+    });
+    it('the Qwen fallback OFF turns it off (unset flag), and so does the shadow run (fallback 0 + shadow 1)', () => {
+        expect(localLlamaEnabled({ NATIVELY_QWEN_FALLBACK: '0' })).toBe(false);
+        expect(localLlamaEnabled({ NATIVELY_QWEN_FALLBACK: '0', NATIVELY_QWEN_SHADOW: '1' })).toBe(false);
+        expect(localLlamaEnabled({ NATIVELY_QWEN_FALLBACK: '1' })).toBe(true);
+    });
+    it('a typo still throws when the fallback is off (it must not fly silently)', () => {
+        expect(() => localLlamaEnabled({ NATIVELY_LOCAL_LLAMA: 'yes', NATIVELY_QWEN_FALLBACK: '0' })).toThrow(/NATIVELY_LOCAL_LLAMA="yes"/);
     });
     it('is read per call (a flip between two calls is seen)', () => {
         const env: NodeJS.ProcessEnv = { NATIVELY_LOCAL_LLAMA: '1' };
@@ -82,17 +91,27 @@ describe('config: the startup lines', () => {
         expect(() => describeLocalLlamaAtStartup({ NATIVELY_LOCAL_LLAMA: '1', [QWEN_FALLBACK_ENV]: '0' }, () => true, HOME)).toThrow(/needs the Qwen fallback on/);
     });
     const both = () => true;
-    it('flag off: one line, nothing read', () => {
-        expect(describeLocalLlamaAtStartup({}, () => { throw new Error('must not touch the disk'); }, HOME)).toEqual(['[Main] local llama: off']);
+    it('flag "0": one line, nothing read', () => {
+        expect(describeLocalLlamaAtStartup({ NATIVELY_LOCAL_LLAMA: '0' }, () => { throw new Error('must not touch the disk'); }, HOME)).toEqual(['[Main] local llama: off']);
         expect(describeLocalLlamaAtStartup({ NATIVELY_LOCAL_LLAMA: '0', NATIVELY_LLAMA_PORT: 'junk' }, both, HOME)).toEqual(['[Main] local llama: off']);   // overrides are read only with the flag on
+        expect(describeLocalLlamaAtStartup({ NATIVELY_LOCAL_LLAMA: '0', NATIVELY_QWEN_FALLBACK: '0' }, both, HOME)).toEqual(['[Main] local llama: off']);
     });
-    it('flag on, both files present: model basename, port and the exact args', () => {
+    it('unset flag with the fallback off: "off (qwen fallback off)", no throw, nothing read', () => {
+        expect(describeLocalLlamaAtStartup({ NATIVELY_QWEN_FALLBACK: '0' }, () => { throw new Error('must not touch the disk'); }, HOME)).toEqual(['[Main] local llama: off (qwen fallback off)']);
+    });
+    it('unset flag, both files present: "on (default)" with model basename, port and the exact args', () => {
+        const [line, ...rest] = describeLocalLlamaAtStartup({}, both, HOME);
+        expect(rest).toEqual([]);
+        const cfg = llamaConfig({}, HOME);
+        expect(line).toBe(`[Main] local llama: on (default) model=Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf port=8092 args=${llamaArgs(cfg).join(' ')}`);
+    });
+    it('flag "1", both files present: "on" (explicit), same fields', () => {
         const [line, ...rest] = describeLocalLlamaAtStartup({ NATIVELY_LOCAL_LLAMA: '1' }, both, HOME);
         expect(rest).toEqual([]);
         const cfg = llamaConfig({}, HOME);
         expect(line).toBe(`[Main] local llama: on model=Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf port=8092 args=${llamaArgs(cfg).join(' ')}`);
     });
-    it('flag on, the exe or the model missing: UNAVAILABLE naming which (the exe first)', () => {
+    it('on (default or explicit), the exe or the model missing: UNAVAILABLE naming which (the exe first)', () => {
         const cfg = llamaConfig({}, HOME);
         expect(describeLocalLlamaAtStartup({ NATIVELY_LOCAL_LLAMA: '1' }, (p) => p !== cfg.exe, HOME)).toEqual(['[Main] local llama: UNAVAILABLE missing exe']);
         expect(describeLocalLlamaAtStartup({ NATIVELY_LOCAL_LLAMA: '1' }, (p) => p !== cfg.model, HOME)).toEqual(['[Main] local llama: UNAVAILABLE missing model']);
@@ -302,6 +321,16 @@ describe('lifecycle: start', () => {
         await startLlama(ON1, noModel.deps);
         expect(lines(noModel)).toEqual(['UNAVAILABLE missing model']);
     });
+    it('q4-default: llamaWhy() is the last log line of the latest start (the reason a backup line quotes), and a new start clears it', async () => {
+        const noModel = world({ files: [CFG.exe] });
+        await startLlama(ON1, noModel.deps);
+        expect(llamaWhy()).toBe('UNAVAILABLE missing model');
+        const ok = world();
+        resetLlamaForTest();
+        expect(llamaWhy()).toBe('');
+        await startLlama(ON1, ok.deps);
+        expect(llamaState()).toBe('ready');
+    });
     it('not win32: unavailable, nothing spawned', async () => {
         const w = world();
         await startLlama(ON1, { ...w.deps, platform: 'linux' });
@@ -464,6 +493,14 @@ describe('resource probe: parsers and runner', () => {
     it('probeResources rejects when a command fails', async () => {
         await expect(probeResources(async () => { throw new Error('spawn nvidia-smi ENOENT'); })).rejects.toThrow(/ENOENT/);
     });
+    it('T11 meetingResourcesLine: a good probe gives the numbers, with the percentage of the commit limit', async () => {
+        const line = await meetingResourcesLine(async () => ({ commitUsedMB: 36_901, commitLimitMB: 60_117, vramFreeMB: 1_908 }));
+        expect(line).toBe('[Main] meeting resources: commit 36,901/60,117 MB (61%) vram free 1908 MiB');
+    });
+    it('T11 meetingResourcesLine: a probe that throws gives `probe failed <msg>` and never throws; the tag is the callers own', async () => {
+        await expect(meetingResourcesLine(async () => { throw new Error('nvidia-smi ENOENT'); })).resolves.toBe('[Main] meeting resources: probe failed nvidia-smi ENOENT');
+        await expect(meetingResourcesLine(async () => { throw new Error('x'); }, '[LLMHelper] local backup resources:')).resolves.toBe('[LLMHelper] local backup resources: probe failed x');
+    });
     it.skipIf(process.platform !== 'win32' || process.env.NATIVELY_LIVE_PROBE !== '1')('LIVE read-only: the real probe returns sane numbers on this machine', async () => {
         const r = await probeResources();
         console.log(`LIVE PROBE ${JSON.stringify(r)}`);
@@ -545,8 +582,8 @@ describe('lifecycle: stale and foreign listeners (H4, N6)', () => {
 describe('lifecycle: startup cleanup (app start)', () => {
     it('flag OFF and no pid file: NO child process at all (nothing is run, nothing spawned, nothing logged)', async () => {
         const w = world();
-        await llamaStartupCleanup({}, w.deps);
         await llamaStartupCleanup({ NATIVELY_LOCAL_LLAMA: '0' }, w.deps);
+        await llamaStartupCleanup({ NATIVELY_QWEN_FALLBACK: '0' }, w.deps);   // q4-default: unset is ON, so the off cases are '0' and the fallback off
         expect(w.runs).toEqual([]);
         expect(w.spawns).toEqual([]);
         expect(w.syncs).toEqual([]);
@@ -561,7 +598,7 @@ describe('lifecycle: startup cleanup (app start)', () => {
     });
     it('flag OFF but a pid file exists: the orphan is found through the file (and no netstat is run)', async () => {
         const w = world({ pidFile: JSON.stringify({ pid: 777, exe: CFG.exe, port: 8092, electronPid: 5 }), cmdlines: { 777: SERVER_CMD }, alive: [777] });
-        await llamaStartupCleanup({}, w.deps);
+        await llamaStartupCleanup({ NATIVELY_LOCAL_LLAMA: '0' }, w.deps);
         expect(w.killed).toEqual([777]);
         expect(w.runs.some((r) => r.file === 'netstat')).toBe(false);
         expect(w.fileMap.has(CFG.pidFile)).toBe(false);

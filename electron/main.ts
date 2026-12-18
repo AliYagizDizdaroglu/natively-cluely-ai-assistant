@@ -281,7 +281,7 @@ import {
 } from './services/turnFeed'
 import { describeVerbalHedgeAtStartup } from './llm/verbalHedge'
 import { describeAnswerGuardAtStartup } from './llm/answerGuard'
-import { describeLocalLlamaAtStartup, llamaStartupCleanup, killLlamaSync } from './llm/llamaServer'
+import { describeLocalLlamaAtStartup, llamaStartupCleanup, killLlamaSync, meetingResourcesLine } from './llm/llamaServer'
 import { describeQwenFallbackAtStartup, qwenMeetingStart, qwenMeetingEnd, qwenQuitRelease, qwenFallbackEnabled, qwenBreakerN } from './llm/qwenFallback'
 import { describeFollowUpParentAtStartup } from './llm/followUpParent'
 import { describeEarlierQuestionAtStartup } from './llm/earlierQuestion'
@@ -2124,8 +2124,11 @@ export class AppState {
     // scale-to-zero cold start, then re-pings periodically. Stopped in endMeeting().
     this.processingHelper.getLLMHelper().startWarmthHeartbeat();
 
-    // NATIVELY_QWEN_FALLBACK on by default (a no-op with it '0'): reset the breaker and load + hold the local model. Fire-and-forget:
-    // Gemini never waits on it, and it never throws.
+    // q4-default C8: commit and free VRAM at EVERY meeting start (fallback on or off), so a refused llama start or a pagefile growth shows in the log.
+    // Fire-and-forget (a PowerShell + nvidia-smi probe, ~1 s); a failed probe is a `probe failed` line, never a throw.
+    void meetingResourcesLine().then((line) => console.log(line));
+    // NATIVELY_QWEN_FALLBACK on by default (a no-op with it '0'): reset the breaker and pick + load the local backup (llama-server, else Ollama).
+    // Fire-and-forget: Gemini never waits on it, and it never throws.
     void qwenMeetingStart();
     // NATIVELY_DRILL_GEMINI_FAIL (harness only; refused unless the fallback is on): armed for every live mode, ordinal back to 0.
     if (process.env.NATIVELY_DRILL_GEMINI_FAIL) {
@@ -3856,7 +3859,7 @@ async function initializeApp() {
   }
 
   // q4-1210: a llama-server a crashed run left (pid file, or ours on the port) is killed now, not awaited; a hard exit kills the live one.
-  // Both are no-ops with NATIVELY_LOCAL_LLAMA off and no pid file.
+  // Both are no-ops with NATIVELY_LOCAL_LLAMA '0' (or the Qwen fallback off) and no pid file; with the default (unset) the cleanup runs netstat + a CIM lookup at every app start.
   void llamaStartupCleanup()
   process.on('exit', () => killLlamaSync())
 

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-const ON = { NATIVELY_QWEN_FALLBACK: '1' } as NodeJS.ProcessEnv;
+const ON = { NATIVELY_QWEN_FALLBACK: '1', NATIVELY_LOCAL_LLAMA: '0' } as NodeJS.ProcessEnv;   // q4-default: an unset llama flag is ON; this file tests the Ollama release
 const OFF = { NATIVELY_QWEN_FALLBACK: '0' } as NodeJS.ProcessEnv;
 
 // The helper keeps one module-level 'already released' flag; each test gets a fresh module.

@@ -27,12 +27,12 @@ import { haikuShadowEnabled, runHaikuShadow, noteHaikuShadowSkipped, shadowKey }
 import { qwenShadowEnabled, runQwenShadow, noteQwenShadowSkipped } from "./llm/qwenShadow"
 import {
   qwenFallbackEnabled, qwenFallbackModel, qwenRunnerOptionsFor, qwenStallMs, qwenStartMs, QWEN_START_MS, qwenTried, stallFire,
-  qwenBreakerEntry, qwenBreakerSnapshot, qwenBreakerFailure, qwenBreakerNote31Result, qwenBreakerNoteWin,
+  qwenBreakerEntry, qwenBreakerSnapshot, qwenBreakerFailure, qwenBreakerNote31Result, qwenBreakerNoteWin, backupBackend,
 } from "./llm/qwenFallback"
 import { geminiFailDrillEnter, drilledLeg } from "./services/faultDrill"
 import { ollamaChatStream, QwenDeadlineError, QwenTotalTimeoutError } from "./llm/qwenLocal"
 import { llamaChatStream, cueRuleToUser } from "./llm/llamaLocal"
-import { localLlamaEnabled, llamaState, llamaConfig } from "./llm/llamaServer"
+import { llamaState, llamaConfig } from "./llm/llamaServer"
 import { deepVariableReplacer, getByPath, injectImageIntoMessages } from './utils/curlUtils';
 import curl2Json from "@bany/curl-to-json";
 import { CustomProvider, CurlProvider } from './services/CredentialsManager';
@@ -3632,8 +3632,16 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     const QWEN_LEG = 'qwen-local';
     const qwenNote = (msg: string) => console.log(`[LLMHelper] qwen leg: ${msg}`);
     // The gates every Qwen leg of any kind must pass (spec section 1); the hedge-off gate is the stall race's, which never gets here.
-    // With NATIVELY_LOCAL_LLAMA=1 the leg also needs llama-server READY (q4-1210): a loading, warming, down or unavailable server declines it, with the state as the reason.
-    const qwenGate = (): string | null => imagePaths?.length ? 'images' : !answerSignal ? 'no-signal' : qwenTried.has(answerSignal) ? 'tried' : localLlamaEnabled() && llamaState() !== 'ready' ? `llama-${llamaState()}` : null;
+    // q4-default: the leg follows the backend chosen at the meeting start. 'ollama' passes (today's ungated path); 'none' (the Ollama warm-up failed) declines
+    // with `backup-none`; 'llama' needs llama-server READY (q4-1210): a loading, warming, down, unavailable or off server declines it, with the state as the reason.
+    const qwenGate = (): string | null => {
+      if (imagePaths?.length) return 'images'
+      if (!answerSignal) return 'no-signal'
+      if (qwenTried.has(answerSignal)) return 'tried'
+      const backup = backupBackend()
+      if (backup === 'none') return 'backup-none'
+      return backup === 'llama' && llamaState() !== 'ready' ? `llama-${llamaState()}` : null
+    };
     // The breaker (spec section 2) is evaluated here, at round-1 hedge entry and never on a timer. While OPEN, a hedge whose back would be 3.1-lite
     // starts the Qwen leg as its back, if the gates hold. A round whose FRONT is 3.1-lite has a 3.5 back: the breaker leaves it alone.
     // The Gemini-fail drill (NATIVELY_DRILL_GEMINI_FAIL, harness only; armed only with the fallback on). Its b31 entry record is made BEFORE the
@@ -3720,7 +3728,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       const gate = qwenGate();
       if (gate) { qwenNote(`skipped reason=${gate} want=${want}`); return null; }
       qwenTried.add(answerSignal!);
-      const llama = localLlamaEnabled();
+      const llama = backupBackend() === 'llama';
       const llamaCfg = llama ? llamaConfig() : null;
       const qwenModel = llamaCfg ? (llamaCfg.model.split(/[\\/]/).pop() ?? llamaCfg.model) : qwenFallbackModel();   // llama: the gguf's file name
       qwenNote(`start reason=${want} round=${round} model=${qwenModel} at ${since()}ms`);

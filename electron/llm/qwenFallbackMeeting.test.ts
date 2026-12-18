@@ -4,7 +4,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-    qwenMeetingStart, qwenMeetingEnd, qwenBreakerFailure, qwenBreakerEntry, qwenBreakerSnapshot, qwenBreakerReset, QWEN_WARMUP_TIMEOUT_MS,
+    warmQwen, qwenMeetingStart, qwenMeetingEnd, qwenBreakerFailure, qwenBreakerEntry, qwenBreakerSnapshot, qwenBreakerReset, QWEN_WARMUP_TIMEOUT_MS,
 } from './qwenFallback';
 import { QWEN_SHADOW_DEFAULT_MODEL, OPTIONS } from './qwenShadow';
 import { ollamaChatStream } from './qwenLocal';
@@ -34,7 +34,7 @@ beforeEach(() => {
 });
 afterEach(() => { cons.restore(); vi.useRealTimers(); });
 
-const ON = { NATIVELY_QWEN_FALLBACK: '1' };
+const ON = { NATIVELY_QWEN_FALLBACK: '1', NATIVELY_LOCAL_LLAMA: '0' };   // q4-default: an unset llama flag is ON, so this file's Ollama path names its '0'
 const OFF = { NATIVELY_QWEN_FALLBACK: '0' };
 const lines = () => cons.lines;
 const openIt = () => { for (let i = 0; i < 3; i++) qwenBreakerFailure('overload'); qwenBreakerEntry(); };
@@ -110,7 +110,7 @@ describe('T20: meeting scope', () => {
         await qwenMeetingEnd(ON, fetchStub);
         expect(lines().filter((l) => /\(meeting end\)/.test(l)).length).toBe(1);
     });   // mutation: qwenMeetingEnd does not print it
-    it.each([['1', ON], ['unset = default ON', {}]])('a failed warm-up is one line and never throws (NATIVELY_QWEN_FALLBACK %s)', async (_n, env) => {
+    it.each([['1', ON], ['unset = default ON', { NATIVELY_LOCAL_LLAMA: '0' }]])('a failed warm-up is one line and never throws (NATIVELY_QWEN_FALLBACK %s)', async (_n, env) => {
         mode = 'down';
         await expect(qwenMeetingStart(env, fetchStub)).resolves.toBeUndefined();
         expect(lines().some((l) => /qwen warm: failed .*ECONNREFUSED/.test(l))).toBe(true);
@@ -127,4 +127,23 @@ describe('T20: meeting scope', () => {
         expect(calls[0].signal!.aborted).toBe(true);
         expect(lines().some((l) => /qwen warm: failed/.test(l))).toBe(true);
     });   // mutation: the 120 s timeout of the first spec text
+});
+
+describe('q4-default C11 / N3: warmQwen returns its outcome (the log lines are unchanged)', () => {
+    it('ok: {ok:true, ms, vram} from /api/generate, with the vram read from /api/ps', async () => {
+        const r = await warmQwen(ON, fetchStub);
+        expect(r).toEqual({ ok: true, ms: 0, vram: String(Math.round(14131511950 / 1048576)) });
+    });
+    it('generate fails: {ok:false, msg}', async () => {
+        mode = 'down';
+        const r = await warmQwen(ON, fetchStub);
+        expect(r).toEqual({ ok: false, msg: 'fetch failed: ECONNREFUSED' });
+        expect(lines().some((l) => /qwen warm: failed fetch failed: ECONNREFUSED$/.test(l))).toBe(true);
+    });
+    it('generate ok but /api/ps throws: still ok (the model IS loaded), vram unknown', async () => {
+        const f = vi.fn(async (url: string | URL | Request) => { if (String(url).endsWith('/api/ps')) throw new Error('ps boom'); return new Response('{"done":true}', { status: 200 }); }) as unknown as typeof fetch;
+        const r = await warmQwen(ON, f);
+        expect(r).toEqual({ ok: true, ms: 0, vram: 'unknown' });
+        expect(lines().some((l) => /qwen warm: ok 0ms vram=unknown$/.test(l))).toBe(true);
+    });
 });

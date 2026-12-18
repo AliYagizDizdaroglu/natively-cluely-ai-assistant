@@ -1,7 +1,8 @@
 /**
  * The local backup on llama.cpp (q4-1210 DESIGN section a): llama-server + the GSQ Qwen4 Q2_K_XL gguf, one server per meeting, behind
- * NATIVELY_LOCAL_LLAMA (default OFF). With it off nothing here runs: no file is read, no process started, no line logged but the one
- * startup line. A LEAF module: it imports neither qwenFallback nor llamaLocal (both import it), and nothing from electron.
+ * NATIVELY_LOCAL_LLAMA (default ON since q4-default: unset/''/'1' on, '0' off, and off whenever NATIVELY_QWEN_FALLBACK=0). With it off no
+ * meeting-scope process is started and no model file is read; at app start the cleanup still looks for a stale server (a pid file, and with
+ * the flag on the port too). A LEAF module: it imports neither qwenFallback nor llamaLocal (both import it), and nothing from electron.
  */
 import * as fs from 'fs';
 import * as os from 'os';
@@ -50,12 +51,16 @@ export const LLAMA_COMMIT_CEILING = 0.90;
 /** VRAM the load needs: measured peak 14,311 MiB from a 919 MiB baseline = 13,392, plus a 500 MiB margin. */
 export const LLAMA_VRAM_MB = 13_900;
 
-/** Unset, empty or '0' is off; exactly '1' is on; anything else is refused (a typo must not fly silently, on or off). Read per call. */
+/**
+ * q4-default: unset, empty or '1' is on; exactly '0' is off; anything else is refused (a typo must not fly silently, on or off). Also off
+ * whenever the Qwen fallback is off ('0'): the server is the fallback's backend, and with the fallback off the qwen shadow owns the GPU.
+ * Read per call.
+ */
 export function localLlamaEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
     const raw = env[LOCAL_LLAMA_ENV]?.trim();
-    if (!raw || raw === '0') return false;
-    if (raw === '1') return true;
-    throw new Error(`${LOCAL_LLAMA_ENV}="${raw}" is not "1" (on) or unset/"0" (off); a typo must not fly silently on or off`);
+    if (raw === '0') return false;
+    if (raw && raw !== '1') throw new Error(`${LOCAL_LLAMA_ENV}="${raw}" is not "1"/unset (on) or "0" (off); a typo must not fly silently on or off`);
+    return env[QWEN_FALLBACK_FLAG_ENV]?.trim() !== '0';
 }
 
 export interface LlamaConfig { exe: string; model: string; port: number; pidFile: string; logFile: string }
@@ -93,22 +98,25 @@ export function llamaArgs(cfg: LlamaConfig, loadModeNone: boolean = LLAMA_LOAD_M
 }
 
 /**
- * The startup line(s) for main.ts, or a throw so the caller can refuse to start (a bad flag value; the flag on with the Qwen fallback off:
- * the llama server is the fallback's backend, with the fallback off nothing would ever call it). Off -> one line and nothing else is read.
+ * The startup line(s) for main.ts, or a throw so the caller can refuse to start (a bad flag value; an explicit '1' with the Qwen fallback
+ * off: the llama server is the fallback's backend, with the fallback off nothing would ever call it). Off -> one line and nothing else is read.
  */
 export function describeLocalLlamaAtStartup(
     env: NodeJS.ProcessEnv = process.env,
     exists: (p: string) => boolean = fs.existsSync,
     home: string = os.homedir(),
 ): string[] {
-    if (!localLlamaEnabled(env)) return ['[Main] local llama: off'];
-    if (env[QWEN_FALLBACK_FLAG_ENV]?.trim() === '0') {
+    // The RAW flag first: an explicit '1' with the fallback off is a contradiction to refuse; localLlamaEnabled() alone would say "off" there.
+    const fallbackOff = env[QWEN_FALLBACK_FLAG_ENV]?.trim() === '0';
+    if (env[LOCAL_LLAMA_ENV]?.trim() === '1' && fallbackOff) {
         throw new Error(`${LOCAL_LLAMA_ENV}=1 needs the Qwen fallback on, but ${QWEN_FALLBACK_FLAG_ENV}=0; the llama backend is a leg of the fallback`);
     }
+    if (!localLlamaEnabled(env)) return [fallbackOff && env[LOCAL_LLAMA_ENV]?.trim() !== '0' ? '[Main] local llama: off (qwen fallback off)' : '[Main] local llama: off'];
     const cfg = llamaConfig(env, home);
     if (!exists(cfg.exe)) return ['[Main] local llama: UNAVAILABLE missing exe'];
     if (!exists(cfg.model)) return ['[Main] local llama: UNAVAILABLE missing model'];
-    return [`[Main] local llama: on model=${path.basename(cfg.model)} port=${cfg.port} args=${llamaArgs(cfg).join(' ')}`];
+    const mode = env[LOCAL_LLAMA_ENV]?.trim() ? 'on' : 'on (default)';
+    return [`[Main] local llama: ${mode} model=${path.basename(cfg.model)} port=${cfg.port} args=${llamaArgs(cfg).join(' ')}`];
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -155,6 +163,19 @@ export async function probeResources(run: RunFn = realRun): Promise<ResourceSnap
         run('nvidia-smi', ['--query-gpu=memory.free', '--format=csv,noheader,nounits'], PROBE_TIMEOUT_MS),
     ]);
     return { ...parseCommit(commit), vramFreeMB: parseVram(vram) };
+}
+
+/**
+ * q4-default C8 / N5: one resources line for a meeting start, from the probe. Never throws: a failed probe is the line `probe failed <msg>`.
+ * main.ts calls it with `void` at every meeting start; qwenFallback calls it with its own tag once the backup has settled.
+ */
+export async function meetingResourcesLine(probe: () => Promise<ResourceSnapshot> = () => probeResources(), tag = '[Main] meeting resources:'): Promise<string> {
+    try {
+        const r = await probe();
+        return `${tag} commit ${r.commitUsedMB.toLocaleString('en-US')}/${r.commitLimitMB.toLocaleString('en-US')} MB (${Math.round(100 * r.commitUsedMB / r.commitLimitMB)}%) vram free ${r.vramFreeMB} MiB`;
+    } catch (e) {
+        return `${tag} probe failed ${errMsg(e)}`;
+    }
 }
 
 export interface LlamaDeps {
@@ -227,9 +248,12 @@ let gen = 0;
 let prevRun: Promise<void> | null = null;
 const setState = (s: LlamaState) => { state = s; };
 
+/** The last log line of the latest start (`UNAVAILABLE missing model`, `exited code=1`, `warm failed ... -> down`): the reason for a backup line. */
+let why = '';
 export const llamaState = (): LlamaState => state;
+export const llamaWhy = (): string => why;
 /** Test hook: the module state. */
-export function resetLlamaForTest(): void { state = 'off'; session = null; starting = null; startupCleanup = null; stopping = null; prevRun = null; }
+export function resetLlamaForTest(): void { why = ''; state = 'off'; session = null; starting = null; startupCleanup = null; stopping = null; prevRun = null; }
 
 const merge = (partial?: Partial<LlamaDeps>): LlamaDeps => ({ ...defaultLlamaDeps(), ...partial });
 const errMsg = (e: unknown) => String((e as Error)?.message ?? e).slice(0, 160);
@@ -315,8 +339,8 @@ async function cleanStale(cfg: LlamaConfig, d: LlamaDeps, checkPort: boolean): P
 
 /**
  * App start (main.ts, not awaited, never throws): with the llama flag ON, clean a stale server of ours; with it OFF, only when a pid
- * file exists (a previous run with the flag on left a server). With the flag OFF and no pid file NOTHING runs: no child process, so the
- * both-flags-off app stays byte-identical to the base.
+ * file exists (a previous run with the flag on left a server). With the flag OFF and no pid file NOTHING runs. q4-default: the flag is ON when
+ * unset, so a default app start now runs netstat and a CIM command-line lookup (the "byte-identical with the flag off" promise is gone).
  */
 export async function llamaStartupCleanup(env: NodeJS.ProcessEnv = process.env, partial?: Partial<LlamaDeps>): Promise<void> {
     try {
@@ -339,6 +363,9 @@ export function startLlama(env: NodeJS.ProcessEnv = process.env, partial?: Parti
     if (starting) return starting;
     if (state === 'ready') return Promise.resolve();
     const d = merge(partial);
+    why = '';
+    const baseLog = d.log;
+    d.log = (m) => { why = m; baseLog(m); };   // the last line of a start is the reason it ended unavailable or down
     setState('loading');
     const myGen = gen, waitPrev = prevRun;   // waitPrev is read NOW: a later stop may set prevRun to this very run
     const mine = starting = (async () => {

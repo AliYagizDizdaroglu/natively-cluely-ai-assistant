@@ -9,13 +9,14 @@ vi.mock('electron', () => ({
 }));
 vi.mock('@google/genai', async () => (await import('./hedgeTestKit')).sdkModule());
 const srv = vi.hoisted(() => ({ state: 'ready' as string }));
-vi.mock('./llamaServer', async (orig) => ({ ...(await orig<typeof import('./llamaServer')>()), llamaState: () => srv.state }));
+// startLlama never settles here: a meeting start stays "loading" for the whole test (T7b).
+vi.mock('./llamaServer', async (orig) => ({ ...(await orig<typeof import('./llamaServer')>()), llamaState: () => srv.state, startLlama: () => new Promise<void>(() => undefined) }));
 
 import { LLMHelper, GEMINI_FLASH_MODEL, GEMINI_FLASH_FALLBACK_MODEL } from '../LLMHelper';
 import { WhatToAnswerLLM } from './WhatToAnswerLLM';
 import { AnswerTimeoutError } from './AnswerTimeoutError';
-import { qwenBreakerReset, qwenBreakerFailure, qwenBreakerEntry } from './qwenFallback';
-import { llamaConfig } from './llamaServer';
+import { qwenBreakerReset, qwenBreakerFailure, qwenBreakerEntry, setBackupForTest, qwenMeetingStart } from './qwenFallback';
+import { llamaConfig, localLlamaEnabled } from './llamaServer';
 import { plan, resetSdk, sdkModels, captureConsole, generateContentStream, type SdkStep } from './hedgeTestKit';
 import { CUE_RULE } from './prompts';
 
@@ -45,6 +46,7 @@ beforeEach(() => {
     process.env.NATIVELY_LOCAL_LLAMA = '1';
     process.env.NATIVELY_QWEN_START_MS = '10000';
     srv.state = 'ready'; llamaReply = ['A llama answer.'];
+    setBackupForTest('llama');
     resetSdk(); fetched = []; fetchStub.mockClear();
     vi.stubGlobal('fetch', fetchStub);
     cons = captureConsole();
@@ -106,8 +108,8 @@ describe('the leg on llama-server', () => {
         expect(has(new RegExp(`qwen leg: skipped reason=llama-${st} want=stall$`))).toBe(true);
         expect(llamaCalls()).toHaveLength(0);
     });
-    it('the flag OFF: the Ollama leg exactly as before (llamaState is never consulted: a "down" server does not decline it)', async () => {
-        delete process.env.NATIVELY_LOCAL_LLAMA;
+    it('the flag OFF ("0"; q4-default: an unset flag is ON): the Ollama leg exactly as before (llamaState is never consulted: a "down" server does not decline it)', async () => {
+        process.env.NATIVELY_LOCAL_LLAMA = '0';
         srv.state = 'down';
         await answer(['stall', 'stall']);
         expect(has(/qwen leg: start reason=stall/)).toBe(true);
@@ -119,7 +121,7 @@ describe('the leg on llama-server', () => {
 describe('q4-1214 B: the cue rule moves to the user message on the llama leg only', () => {
     const CUE_MSG = 'Walk me through how you would design the cache, the queue, and the retry policy.';   // cueRuleApplies: true (a comma, a standalone "and")
     const run = async (msg: string, llama: boolean) => {
-        if (!llama) { delete process.env.NATIVELY_LOCAL_LLAMA; srv.state = 'down'; }
+        if (!llama) { process.env.NATIVELY_LOCAL_LLAMA = '0'; srv.state = 'down'; }
         resetSdk(); plan.push('stall', 'stall');
         const ctl = new AbortController();
         const cap = setTimeout(() => ctl.abort(new AnswerTimeoutError(30000)), 30000);
@@ -191,5 +193,53 @@ describe('B3: the breaker-back with the server not ready', () => {
         expect(has(/qwen-back-dead/)).toBe(false);   // backIsQwen is false: the "qwen back died" branch must not fire
         expect(llamaCalls()).toHaveLength(0);
         expect(has(/TypeError/)).toBe(false);
+    });
+});
+
+
+describe('q4-default T7: the gate follows the backend chosen for the meeting', () => {
+    it('backend ollama: the gate passes whatever llama says (a down server does not decline); the leg is the OLLAMA leg and names the ollama model', async () => {
+        delete process.env.NATIVELY_LOCAL_LLAMA;   // the shipped default
+        setBackupForTest('ollama');
+        srv.state = 'down';
+        await answer(['stall', 'stall']);
+        expect(has(/qwen leg: start reason=stall round=first model=qwen3\.8-27b:ud-q3_k_xl at 10000ms$/)).toBe(true);
+        expect(ollamaCalls().some((f) => f.url.endsWith('/api/chat'))).toBe(true);
+        expect(llamaCalls()).toHaveLength(0);
+    });
+    it('backend none: `skipped reason=backup-none`, no request to either server', async () => {
+        setBackupForTest('none');
+        await answer(['stall', 'stall']);
+        expect(has(/qwen leg: skipped reason=backup-none want=stall$/)).toBe(true);
+        expect(llamaCalls()).toHaveLength(0);
+        expect(ollamaCalls()).toHaveLength(0);
+    });
+    it.each(['down', 'loading'])('backend llama + state %s: `skipped reason=llama-%s`', async (st) => {
+        setBackupForTest('llama');
+        srv.state = st;
+        await answer(['stall', 'stall']);
+        expect(has(new RegExp(`qwen leg: skipped reason=llama-${st} want=stall$`))).toBe(true);
+        expect(llamaCalls()).toHaveLength(0);
+    });
+    it('T7b: meeting A ended with "ollama", meeting B starts and is still loading -> a leg during B\'s load is `llama-loading`, never an Ollama load beside llama', async () => {
+        setBackupForTest('ollama');   // what meeting A left behind
+        srv.state = 'loading';
+        void qwenMeetingStart(process.env);   // B: startLlama never settles
+        await answer(['stall', 'stall']);
+        expect(has(/qwen leg: skipped reason=llama-loading want=stall$/)).toBe(true);
+        expect(ollamaCalls()).toHaveLength(0);
+        expect(llamaCalls()).toHaveLength(0);
+    });
+});
+
+describe('q4-default T9: the default (flag unset), no meeting', () => {
+    it('the hedge gate says llama-off, and the flag itself is ON for the shipped env (fails without C1)', async () => {
+        delete process.env.NATIVELY_LOCAL_LLAMA;
+        expect(localLlamaEnabled({ NATIVELY_QWEN_FALLBACK: '1' })).toBe(true);
+        srv.state = 'off';
+        await answer(['stall', 'stall']);
+        expect(has(/qwen leg: skipped reason=llama-off want=stall$/)).toBe(true);
+        expect(llamaCalls()).toHaveLength(0);
+        expect(ollamaCalls()).toHaveLength(0);
     });
 });
