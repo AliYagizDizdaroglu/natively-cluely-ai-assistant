@@ -8,7 +8,7 @@ import * as cp from 'child_process';
 import { VERBAL_WHAT_TO_ANSWER_PROMPT } from './prompts';
 import {
     localLlamaEnabled, llamaConfig, llamaArgs, describeLocalLlamaAtStartup, LLAMA_LOAD_MODE_NONE, LLAMA_LOAD_TIMEOUT_MS, LLAMA_SAMPLING,
-    startLlama, stopLlama, killLlamaSync, llamaStartupCleanup, llamaState, llamaWhy, resetLlamaForTest, LLAMA_COMMIT_MB, LLAMA_COMMIT_CEILING, LLAMA_VRAM_MB, parseCommit, parseVram, probeResources, meetingResourcesLine, WATCHDOG_SRC, watchdogImageCheck, watchdogDecision, type LlamaDeps,
+    startLlama, stopLlama, killLlamaSync, llamaStartupCleanup, llamaState, llamaWhy, resetLlamaForTest, setLlamaCrashHandler, LLAMA_COMMIT_MB, LLAMA_COMMIT_CEILING, LLAMA_VRAM_MB, parseCommit, parseVram, probeResources, meetingResourcesLine, WATCHDOG_SRC, watchdogImageCheck, watchdogDecision, type LlamaDeps,
 } from './llamaServer';
 
 const HOME = 'C:\\Users\\tester';
@@ -147,6 +147,7 @@ function world(o: { resources?: () => Promise<{ commitUsedMB: number; commitLimi
     const spawns: Array<{ file: string; args: string[]; opts: any; child: FakeChild }> = [];
     const runs: Array<{ file: string; args: string[]; timeoutMs: number }> = [];
     const syncs: Array<{ file: string; args: string[] }> = [];
+    const logFileOps: string[][] = [];   // opens and renames, in order
     const fetches: Array<{ url: string; body?: any; signal?: AbortSignal; state: string }> = [];
     const fileMap = new Map<string, string>();
     if (o.pidFile !== undefined) fileMap.set(CFG.pidFile, o.pidFile);
@@ -157,7 +158,7 @@ function world(o: { resources?: () => Promise<{ commitUsedMB: number; commitLimi
     const killed: number[] = [];
     const alive = new Set(o.alive ?? []);
     const w = {
-        t: () => t, logs, spawns, runs, syncs, fetches, fileMap, killed, alive,
+        t: () => t, logs, spawns, runs, syncs, logFileOps, fetches, fileMap, killed, alive,
         deps: {
             platform: 'win32', home: HOME, electronPid: 111, execPath: 'C:\\app\\electron.exe',
             now: () => t,
@@ -170,7 +171,8 @@ function world(o: { resources?: () => Promise<{ commitUsedMB: number; commitLimi
                 writeFileSync: (p: string, d: string) => { fileMap.set(p, String(d)); },
                 unlinkSync: (p: string) => { fileMap.delete(p); },
                 mkdirSync: (): void => undefined,
-                openSync: (): number => 7, closeSync: (): void => undefined,
+                openSync: (p: string): number => { logFileOps.push(['open', p]); return 7; }, closeSync: (): void => undefined,
+                renameSync: (from: string, to: string): void => { logFileOps.push(['rename', from, to]); },
             },
             spawn: (file: string, args: string[], opts: any) => {
                 const isWatchdog = file === 'C:\\app\\electron.exe';
@@ -299,7 +301,7 @@ describe('lifecycle: start', () => {
         expect(w.spawns).toHaveLength(n);
         expect(llamaState()).toBe('ready');
     });
-    it('a server that exited mid-meeting is down (no restart); the next start respawns', async () => {
+    it('a server that exited mid-meeting is down (no handler set: no restart); the next start respawns', async () => {
         const w = world();
         await startLlama(ON1, w.deps);
         w.spawns[0].child.emit('exit', 3, null);
@@ -881,4 +883,95 @@ describe('lifecycle: M3 the watchdog kill decision', () => {
     it.skipIf(process.platform !== 'win32')('REAL: the parent pid dies but the image name does NOT match (a reused pid) -> the server is left alone', async () => {
         expect((await runWatchdog(undefined)).serverAlive).toBe(true);   // the default image is llama-server.exe; this process is node.exe
     }, 30_000);
+});
+
+describe('lifecycle: the crash handler (a READY server that exits by itself)', () => {
+    const exes = (w: World) => w.spawns.filter((s) => s.file === CFG.exe);
+    /** Registers a handler that records the state it was called in. */
+    const register = () => { const calls: string[] = []; setLlamaCrashHandler(() => { calls.push(llamaState()); }); return calls; };
+
+    it('S1: an exit while ready calls the handler once, with the state already down', async () => {
+        const w = world();
+        const calls = register();
+        await startLlama(ON1, w.deps);
+        exes(w)[0].child.emit('exit', 1, null);
+        exes(w)[0].child.emit('exit', 1, null);
+        expect(calls).toEqual(['down']);
+    });
+    it('S2: no call on an exit while loading', async () => {
+        const w = world({ health: [503] });
+        const calls = register();
+        const sleep = w.deps.sleep;
+        w.deps.sleep = async (ms, s) => { w.spawns[0].child.emit('exit', 1, null); await sleep(ms, s); };
+        await startLlama(ON1, w.deps);
+        expect(lines(w)).toContain('exited code=1');
+        expect(calls).toEqual([]);
+    });
+    it('S2: no call on an exit while warming', async () => {
+        const w = world();
+        const calls = register();
+        const inner = w.deps.fetch;
+        w.deps.fetch = (async (url: string, init: RequestInit) => {
+            if (url.includes('/v1/chat')) { expect(llamaState()).toBe('warming'); w.spawns[0].child.emit('exit', 1, null); }
+            return (inner as any)(url, init);
+        }) as unknown as typeof fetch;
+        await startLlama(ON1, w.deps);
+        expect(lines(w)).toContain('exited code=1');
+        expect(calls).toEqual([]);
+    });
+    it('S2: no call on the exit that follows stopLlama or killLlamaSync, also when a newer server is already ready', async () => {
+        for (const end of [async (w: World) => { await stopLlama(w.deps); }, async (w: World) => { killLlamaSync(w.deps); }]) {
+            resetLlamaForTest();
+            const w = world();
+            const calls = register();
+            await startLlama(ON1, w.deps);
+            await end(w);
+            await startLlama(ON1, w.deps);
+            exes(w)[0].child.emit('exit', 1, null);   // the OLD child's exit lands late
+            expect(calls).toEqual([]);
+            expect(llamaState()).toBe('ready');
+        }
+    });
+    it('S3: one shot: a second crash without a new registration calls nothing', async () => {
+        const w = world();
+        const calls = register();
+        await startLlama(ON1, w.deps);
+        exes(w)[0].child.emit('exit', 1, null);
+        await startLlama(ON1, w.deps);
+        expect(llamaState()).toBe('ready');
+        exes(w)[1].child.emit('exit', 1, null);
+        expect(llamaState()).toBe('down');
+        expect(calls).toHaveLength(1);
+    });
+    it('S4: the crashed server log is renamed to .crash before the next start opens it', async () => {
+        const w = world();
+        await startLlama(ON1, w.deps);
+        exes(w)[0].child.emit('exit', 1, null);
+        await startLlama(ON1, w.deps);
+        expect(w.logFileOps).toEqual([['open', CFG.logFile], ['rename', CFG.logFile, `${CFG.logFile}.crash`], ['open', CFG.logFile]]);
+    });
+    it('S4: a rename that fails does not stop the handler', async () => {
+        const w = world();
+        const calls = register();
+        w.deps.fs.renameSync = () => { throw new Error('EPERM'); };
+        await startLlama(ON1, w.deps);
+        exes(w)[0].child.emit('exit', 1, null);
+        expect(calls).toEqual(['down']);
+    });
+    it('S5: crash, the new start pending in its probe, stopLlama: state off and nothing spawned', async () => {
+        const fit = { commitUsedMB: 20_000, commitLimitMB: 60_000, vramFreeMB: 20_000 };
+        let release: (() => void) | undefined;
+        let n = 0;
+        const w = world({ resources: () => (n++ === 0 ? Promise.resolve(fit) : new Promise((ok) => { release = () => ok(fit); })) });
+        let restarted: Promise<void> | undefined;
+        setLlamaCrashHandler(() => { restarted = startLlama(ON1, w.deps); });
+        await startLlama(ON1, w.deps);
+        exes(w)[0].child.emit('exit', 1, null);
+        await vi.waitFor(() => expect(release).toBeDefined());
+        await stopLlama(w.deps);
+        release!();
+        await restarted;
+        expect(llamaState()).toBe('off');
+        expect(exes(w)).toHaveLength(1);
+    });
 });

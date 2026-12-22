@@ -4,7 +4,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const llama = vi.hoisted(() => ({
     startLlama: vi.fn(async (..._a: unknown[]) => undefined as void), stopLlama: vi.fn(async () => undefined), killLlamaSync: vi.fn(),
-    llamaState: vi.fn(() => 'off' as string), llamaWhy: vi.fn(() => ''),
+    llamaState: vi.fn(() => 'off' as string), llamaWhy: vi.fn(() => ''), setLlamaCrashHandler: vi.fn((_cb: () => void) => undefined),
 }));
 vi.mock('./llamaServer', async (orig) => ({ ...(await orig<typeof import('./llamaServer')>()), ...llama }));
 
@@ -18,7 +18,7 @@ const DEFAULT = { NATIVELY_QWEN_FALLBACK: '1' } as NodeJS.ProcessEnv;   // the f
 let cons: ReturnType<typeof captureConsole>;
 const fetchStub = vi.fn(async () => new Response('{"done":true}', { status: 200 })) as unknown as typeof fetch;
 beforeEach(() => {
-    llama.startLlama.mockReset(); llama.startLlama.mockImplementation(async () => undefined); llama.stopLlama.mockReset(); llama.stopLlama.mockImplementation(async () => undefined); llama.killLlamaSync.mockClear();
+    llama.startLlama.mockReset(); llama.startLlama.mockImplementation(async () => undefined); llama.stopLlama.mockReset(); llama.stopLlama.mockImplementation(async () => undefined); llama.killLlamaSync.mockClear(); llama.setLlamaCrashHandler.mockClear();
     llama.llamaState.mockReset(); llama.llamaState.mockReturnValue('off'); llama.llamaWhy.mockReset(); llama.llamaWhy.mockReturnValue('');
     setBackupForTest('llama');
     (fetchStub as unknown as ReturnType<typeof vi.fn>).mockClear();
@@ -289,5 +289,90 @@ describe('q4-default T8: end and quit release only what was loaded (N3: whenever
         expect(order).toContain('ollama:release');
         expect(backupBackend(DEFAULT)).toBe('llama');
         expect(backupLines()).toEqual([]);
+    });
+});
+
+describe('llama ON: one restart after a mid-meeting crash', () => {
+    const WHY = 'exited code=1';
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+    /** A meeting on llama, then the server dies: llamaServer's handler is called with the state already down. */
+    async function meetingThenCrash(f: typeof fetch = ollamaFetch()) {
+        settleLlama('ready');
+        await qwenMeetingStart(DEFAULT, f);
+        expect(llama.setLlamaCrashHandler).toHaveBeenCalledTimes(1);
+        const crash = () => { llama.llamaState.mockReturnValue('down'); llama.llamaWhy.mockReturnValue(WHY); llama.setLlamaCrashHandler.mock.calls[0][0](); };
+        cons.lines.length = 0;
+        return { f, crash };
+    }
+
+    it('M1: one start at 8,000 ms (none at 7,999), the DOWN and `restarted after` lines, no Ollama request, the OPEN breaker stays OPEN', async () => {
+        const { f, crash } = await meetingThenCrash();
+        openIt();
+        crash();
+        expect(backupLines()).toEqual([`[LLMHelper] local backup: DOWN (llama ${WHY}); restarting in 8000ms`]);
+        await vi.advanceTimersByTimeAsync(7_999);
+        expect(llama.startLlama).toHaveBeenCalledTimes(1);
+        settleLlama('ready');   // the restart's start clears llamaWhy: the line must quote the crash's
+        await vi.advanceTimersByTimeAsync(1);
+        expect(llama.startLlama).toHaveBeenCalledTimes(2);
+        expect(llama.startLlama).toHaveBeenLastCalledWith(DEFAULT);
+        expect(backupLines().slice(1)).toEqual([`[LLMHelper] local backup: llama (restarted after ${WHY})`]);
+        expect(f).not.toHaveBeenCalled();
+        expect(backupBackend(DEFAULT)).toBe('llama');
+        expect(qwenBreakerSnapshot().state).toBe('OPEN');
+    });
+    it('M2: an end during the wait: no second start', async () => {
+        const { f, crash } = await meetingThenCrash();
+        crash();
+        await vi.advanceTimersByTimeAsync(4_000);
+        await qwenMeetingEnd(DEFAULT, f);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(llama.startLlama).toHaveBeenCalledTimes(1);
+    });
+    it('M2: a quit during the wait: no second start', async () => {
+        const { f, crash } = await meetingThenCrash();
+        crash();
+        await vi.advanceTimersByTimeAsync(4_000);
+        qwenQuitRelease({ preventDefault: vi.fn() }, vi.fn(), DEFAULT, f);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(llama.startLlama).toHaveBeenCalledTimes(1);
+    });
+    it('M3: a new meeting during the wait: 2 starts in total, not 3', async () => {
+        const { f, crash } = await meetingThenCrash();
+        crash();
+        await vi.advanceTimersByTimeAsync(4_000);
+        settleLlama('ready');
+        await qwenMeetingStart(DEFAULT, f);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(llama.startLlama).toHaveBeenCalledTimes(2);
+    });
+    it('M4: an end during the restart load: no `local backup:` line after it', async () => {
+        const { f, crash } = await meetingThenCrash();
+        crash();
+        const load = deferred();
+        llama.startLlama.mockImplementationOnce(async () => { await load.promise; llama.llamaState.mockReturnValue('ready'); });
+        await vi.advanceTimersByTimeAsync(8_000);
+        expect(llama.startLlama).toHaveBeenCalledTimes(2);
+        await qwenMeetingEnd(DEFAULT, f);
+        cons.lines.length = 0;
+        load.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(backupLines()).toEqual([]);
+    });
+    it('M5: a refused restart: the NONE line names why, no Ollama request, the handler was registered once', async () => {
+        const { f, crash } = await meetingThenCrash();
+        crash();
+        settleLlama('unavailable', 'UNAVAILABLE vram free 9,800 < 13,900 MiB');
+        await vi.advanceTimersByTimeAsync(8_000);
+        expect(backupLines().slice(1)).toEqual(['[LLMHelper] local backup: NONE (llama restart failed: UNAVAILABLE vram free 9,800 < 13,900 MiB)']);
+        expect(f).not.toHaveBeenCalled();
+        expect(llama.setLlamaCrashHandler).toHaveBeenCalledTimes(1);
+    });
+    it('M6: an Ollama-chosen meeting never registers the handler', async () => {
+        settleLlama('unavailable', 'UNAVAILABLE missing model');
+        await qwenMeetingStart(DEFAULT, ollamaFetch());
+        expect(backupBackend(DEFAULT)).toBe('ollama');
+        expect(llama.setLlamaCrashHandler).not.toHaveBeenCalled();
     });
 });
