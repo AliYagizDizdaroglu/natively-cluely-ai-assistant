@@ -36,6 +36,8 @@ export interface AnswerMessage {
 export interface BubbleMeta { turnId?: number; origin?: 'live' | 'pipeline'; append?: boolean; label?: string; sourceLabel?: string }
 
 export const LIVE_SOURCE_LABEL = 'gemini-3.8-live';
+/** Either Live router model (NATIVELY_LIVE_ROUTER_MODEL): the arbiter labels its answers with the one in use. */
+export const isLiveSourceLabel = (label: string | undefined): boolean => label === LIVE_SOURCE_LABEL || label === 'gemini-4-live';
 
 /** The gate itself, given whether the turn already has a Live bubble. */
 function keyedGate(hasLiveBubble: boolean, meta?: BubbleMeta): boolean {
@@ -62,11 +64,11 @@ export function usesKeyedPathFor(liveTurnIds: ReadonlySet<number>, meta?: Bubble
 
 /** The gate for a source event (label, turnId): the Live label, or a turn that already has a Live bubble. */
 export function usesKeyedSource(prev: AnswerMessage[], label: string, turnId?: number): boolean {
-    return turnId != null && (label === LIVE_SOURCE_LABEL || hasLiveBubble(prev, turnId));
+    return turnId != null && (isLiveSourceLabel(label) || hasLiveBubble(prev, turnId));
 }
 
 export function usesKeyedSourceFor(liveTurnIds: ReadonlySet<number>, label: string, turnId?: number): boolean {
-    return turnId != null && (label === LIVE_SOURCE_LABEL || liveTurnIds.has(turnId));
+    return turnId != null && (isLiveSourceLabel(label) || liveTurnIds.has(turnId));
 }
 
 /** Index of the last item matching `predicate`, or -1. */

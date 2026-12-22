@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { applyAnswerToken, applyFinalAnswer, applyLiveQuestion, usesKeyedPath, usesKeyedSource, type AnswerMessage, type BubbleMeta } from './answerMessages';
+import { applyAnswerToken, applyFinalAnswer, applyLiveQuestion, usesKeyedPath, usesKeyedSource, type AnswerMessage, type BubbleMeta, usesKeyedSourceFor, isLiveSourceLabel } from './answerMessages';
 
 /**
  * A superseding continuation of the same interviewer turn regenerates the
@@ -652,3 +652,15 @@ describe('fix1 M3: an append final with no append token still gets the header', 
         expect(r[0].label).toBeUndefined();
     });
 });
+
+describe('the gemini-4-live source label is a Live label too', () => {
+    it('takes the keyed path like the 3.8 one; another model does not', () => {
+        expect(usesKeyedSource([], 'gemini-4-live', 4)).toBe(true);
+        expect(usesKeyedSourceFor(new Set<number>(), 'gemini-4-live', 4)).toBe(true);
+        expect(usesKeyedSource([], 'gemini-4-live', undefined)).toBe(false);
+        expect(usesKeyedSource([], 'gemini-4', 4)).toBe(false);
+        expect(isLiveSourceLabel('gemini-3.8-live')).toBe(true);
+        expect(isLiveSourceLabel(undefined)).toBe(false);
+    });
+});
+

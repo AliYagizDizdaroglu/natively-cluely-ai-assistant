@@ -47,7 +47,7 @@ import { analytics, detectProviderType } from '../lib/analytics/analytics.servic
 import { useShortcuts } from '../hooks/useShortcuts';
 import { useResolvedTheme } from '../hooks/useResolvedTheme';
 import { getOverlayAppearance, OVERLAY_OPACITY_DEFAULT } from '../lib/overlayAppearance';
-import { applyAnswerToken, applyFinalAnswer, applyLiveQuestion, usesKeyedPathFor, usesKeyedSourceFor, LIVE_SOURCE_LABEL, type AnswerMessage, type BubbleMeta } from '../lib/answerMessages';
+import { applyAnswerToken, applyFinalAnswer, applyLiveQuestion, usesKeyedPathFor, usesKeyedSourceFor, isLiveSourceLabel, type AnswerMessage, type BubbleMeta } from '../lib/answerMessages';
 import { bubbleKey, createBubbleMetrics } from '../lib/bubbleMetrics';
 import { useStreamMetrics, type StreamMetrics } from '../hooks/useStreamMetrics';
 import { MessageMetricsBar } from './MessageMetricsBar';
@@ -156,7 +156,7 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({ onEndMeeting, ove
             let label = pendingSourceByTurnRef.current.get(turnId);
             // A pending label is consumed by the bubble that takes it (fix2 N2), so a later stream sees only a
             // source sent after this bubble opened; "no source" then means the neutral placeholder.
-            if (supersede && label === LIVE_SOURCE_LABEL) label = undefined;
+            if (supersede && isLiveSourceLabel(label)) label = undefined;
             pendingSourceByTurnRef.current.delete(turnId);
             bubbleSourceRef.current.set(key, label);
         }

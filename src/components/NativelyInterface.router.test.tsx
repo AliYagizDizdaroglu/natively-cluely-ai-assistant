@@ -97,6 +97,17 @@ describe('NativelyInterface answer handlers', () => {
         expect(b[1]).toContain('Gemini Flash 3.1');
     });
 
+    it('a gemini-4-live answer keeps its own source on its bubble, like a 3.8 one', () => {
+        render(<NativelyInterface />);
+        liveQ();
+        src('gemini-4-live', 7);
+        tok({ token: 'Four answer.', turnId: 7, origin: 'live' });
+        fin({ answer: 'Four answer.', turnId: 7, origin: 'live' });
+        const b = bars();
+        expect(b).toHaveLength(1);
+        expect(b[0]).toContain('gemini-4-live');
+    });
+
     describe('cut Live marker', () => {
         const CUT = '… (cut off)';
         /** The bubble element (the one carrying the dim/undim class) that contains the given text. */

@@ -571,6 +571,17 @@ describe('answeredBy: Live-router answers (final review finding 5)', () => {
         ])).toEqual(['gemini-3.8-live']);
     });
 
+    it('a run on gemini-4-live labels its Live-shown answers gemini-4-live; the flag line of a later app start resets it', () => {
+        const shown = [
+            D('2026-09-04T08:00:16.000Z', W01),
+            l('2026-09-04T08:00:17.500Z', '[Answer] full: "An image is a blueprint."'),
+            cap('2026-09-04T08:00:17.502Z', 'live', 'An image is a blueprint.'),
+        ];
+        const started = [l('2026-09-04T08:00:00.000Z', '[Router] flag NATIVELY_LIVE_ROUTER=on'), l('2026-09-04T08:00:00.001Z', '[Main] live router model: gemini-4-live (env)')];
+        expect(by([...started, ...shown])).toEqual(['gemini-4-live']);
+        expect(by([...started, l('2026-09-04T08:00:10.000Z', '[Router] flag NATIVELY_LIVE_ROUTER=on'), ...shown])).toEqual(['gemini-3.8-live']);
+    });
+
     it('a pipeline-shown answer keeps its hedge writer when only a shadow capture or a Live capture of OTHER text exists', () => {
         expect(by([
             D('2026-09-04T08:00:16.000Z', W01),

@@ -82,7 +82,7 @@ export function keepClaimed(pairs, log = console.error) {
     return pairs.filter((p) => p.id !== '?');
 }
 
-/** routerArbiter LIVE_LABEL: the label the engine gives an answer the Gemini Live router wrote. */
+/** routerArbiter LIVE_LABEL: the label the engine gives an answer the Gemini Live router wrote (3.8, unless the log names another router model). */
 export const LIVE_ANSWER_LABEL = 'gemini-3.8-live';
 /** The app's own placeholder for an answer nobody wrote (IntelligenceEngine placeholderFailure). */
 const PLACEHOLDER_ANSWER = 'Could you repeat that? I want to make sure I address your question properly.';
@@ -100,7 +100,8 @@ export function answeredByIn(sources, loIdx, hiIdx, text, lives = []) {
     if (isPlaceholderAnswer(text)) return null;
     // A turn the Live router showed writes its [Answer] full from the Live text; a hedge line can still land before it (11-25: 1 of 24).
     // Its [RouterAnswer] kind=live capture holds the same text and is logged just after the full line, so it is matched by text, from the window's start on.
-    if (lives.some((c) => c.idx > loIdx && c.text === text)) return LIVE_ANSWER_LABEL;
+    const live = lives.find((c) => c.idx > loIdx && c.text === text);
+    if (live) return live.label ?? LIVE_ANSWER_LABEL;
     let by = null;
     for (const s of sources) if (s.idx > loIdx && s.idx < hiIdx) by = s.model;
     return by;
@@ -146,7 +147,10 @@ export function pairAnswers(debugLog, timeline) {
     // that no answer claimed, and its text is appended to the head's answer —
     // the candidate says both, so the judge sees both.
     const sources = [...debugLog.matchAll(/^(\S+) \[LOG\] \[Main\] answer source: (\S+) \((?:hedge|fallback)\)$/gm)].map((m) => ({ idx: m.index, model: m[2] }));
-    const lives = [...debugLog.matchAll(/^\S+ \[LOG\] \[RouterAnswer\] (\{.*\})$/gm)].flatMap((m) => { try { const o = JSON.parse(m[1]); return o.kind === 'live' && typeof o.text === 'string' ? [{ idx: m.index, text: o.text }] : []; } catch { return []; } });
+    // The router model of a capture: the last `live router model:` line since the app's own `[Router] flag` start line (none = 3.8).
+    const models = [...debugLog.matchAll(/^\S+ \[LOG\] (?:\[Router\] flag |\[Main\] live router model: (\S+))/gm)];
+    const routerModelAt = (idx) => models.filter((m) => m.index < idx).at(-1)?.[1];
+    const lives = [...debugLog.matchAll(/^\S+ \[LOG\] \[RouterAnswer\] (\{.*\})$/gm)].flatMap((m) => { try { const o = JSON.parse(m[1]); return o.kind === 'live' && typeof o.text === 'string' ? [{ idx: m.index, text: o.text, label: routerModelAt(m.index) }] : []; } catch { return []; } });
     const taken = new Set();
     const windowPending = [];
     const claim = (pair, item, attribution) => {
