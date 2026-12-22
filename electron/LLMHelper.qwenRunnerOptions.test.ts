@@ -107,6 +107,15 @@ describe('start-up "Hello" does not evict Qwen (review follow-up B)', () => {
         await vi.waitFor(() => expect(generates().length).toBeGreaterThan(0));
         expect(generates()[0].body.model).toBe(INKLING);
     });
+    it('llama-server is the backup (flag unset): the model is still picked, but no Hello loads it beside Qwen4', async () => {
+        vi.stubEnv('NATIVELY_QWEN_FALLBACK', '1');
+        vi.stubEnv('NATIVELY_LOCAL_LLAMA', '');
+        tags = [INKLING, QWEN];
+        const h = new LLMHelper(undefined, true, 'missing:1');
+        await vi.waitFor(() => expect((h as any).ollamaModel).toBe(QWEN));
+        await new Promise((r) => setTimeout(r, 20));   // a Hello would follow the pick at once
+        expect(calls).toEqual([]);
+    });
     it('catch fallback: Hello fails, the next pick is Qwen with the flag on', async () => {
         vi.stubEnv('NATIVELY_QWEN_FALLBACK', '1');
         tags = [INKLING, QWEN];

@@ -32,7 +32,7 @@ import {
 import { geminiFailDrillEnter, drilledLeg } from "./services/faultDrill"
 import { ollamaChatStream, QwenDeadlineError, QwenTotalTimeoutError } from "./llm/qwenLocal"
 import { llamaChatStream, cueRuleToUser } from "./llm/llamaLocal"
-import { llamaState, llamaConfig } from "./llm/llamaServer"
+import { llamaState, llamaConfig, localLlamaEnabled } from "./llm/llamaServer"
 import { deepVariableReplacer, getByPath, injectImageIntoMessages } from './utils/curlUtils';
 import curl2Json from "@bany/curl-to-json";
 import { CustomProvider, CurlProvider } from './services/CredentialsManager';
@@ -616,6 +616,9 @@ export class LLMHelper {
         this.ollamaModel = this.preferredOllamaModel(availableModels)
         // console.log(`[LLMHelper] Auto-selected first available model: ${this.ollamaModel}`)
       }
+
+      // With llama-server as the local backup, no Hello: it would load this model (Qwen3.8: 13.5 GB) beside Qwen4 at every app start.
+      if (localLlamaEnabled()) return
 
       // Test the selected model works
       await this.callOllama("Hello")
