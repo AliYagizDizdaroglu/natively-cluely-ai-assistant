@@ -1,24 +1,24 @@
 # 60-minute interview run
 
-- started 2026-12-22T01:13:32.692Z
-- ended   2026-12-22T01:32:51.014Z
+- started 2026-12-22T12:24:27.955Z
+- ended   2026-12-22T12:43:46.230Z
 - items played: 47 spoken questions + 0 screenshot cues
 
 ## Gate
 - PASS  Answered hands-free: 47/47 dispatched, 0 to nobody   (before: 26/52)
 - PASS  Heard by either detector: 47/47   (before: 51/52)
 - PASS  Surfaced detections per question: 0 doubles, 0 extended, 0 superseded, 0 caught, 0 unclaimed   (before: 12 doubles, 1 invented)
-- PASS  STT socket closes / lost utterances / fragment chips: 0 / 0 (1 resolved within 5 s) / 0   (before: 299 / 2 / 5)
+- PASS  STT socket closes / lost utterances / fragment chips: 0 / 0 (15 resolved within 5 s) / 0   (before: 299 / 2 / 5)
 - PASS  Technical questions answered via the coaching path: 0   (before: 25)
 - PASS  Spoken questions routed CODING: 0, 0 cue answers, 0 captures   (before: 4 routes (2 of them screenshot cues))
 - PASS  Live expiry loops: 0   (before: 0)
 - FAIL  Interview-acceptable answers (Opus 5 judge): not run   (before: not graded)
 - PASS  Long questions answered whole: none in the roster   (before: not in the roster)
-- PASS  Answer TTFT p90 · detect p50: 7.6 s · 0.2 s   (before: 3.7 s (answer-only pass) · 4.1 s)
+- PASS  Answer TTFT p90 · detect p50: 7.5 s · 0.3 s   (before: 3.7 s (answer-only pass) · 4.1 s)
 - PASS  Answer prompt pinned to the dispatched question: 47/47 pinned, 0 missing, 0 mismatched   (before: not logged)
-- PASS  Spoken answers: streamed whole under the 200-word guard: 47 answers, 0 cut by the guard, words p50 66 max 119   (before: 13 of 42 cut by the question-scaled budget (s50c))
-- PASS  Spoken answers under the 150-word cliff: words p90 89, over 85: 8/47, over 150: 0/47   (before: not measured (s50e: every in-app miss was length alone))
-- PASS  Cue block above every spoken answer: 25/25 present, 25 well-formed, 1 trimmed, 22 skipped by the gate   (before: not logged (before cue mode))
+- PASS  Spoken answers: streamed whole under the 200-word guard: 47 answers, 0 cut by the guard, words p50 58 max 105   (before: 13 of 42 cut by the question-scaled budget (s50c))
+- PASS  Spoken answers under the 150-word cliff: words p90 93, over 85: 6/47, over 150: 0/47   (before: not measured (s50e: every in-app miss was length alone))
+- PASS  Cue block above every spoken answer: 26/26 present, 26 well-formed, 0 trimmed, 22 skipped by the gate   (before: not logged (before cue mode))
 
 **GATE FAILED — Interview-acceptable answers (Opus 5 judge)**
 
