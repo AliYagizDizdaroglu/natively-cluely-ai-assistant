@@ -8,6 +8,9 @@
 
 export const EXPECTED_BLOCK_SHA12 = 'e11c240063ea';
 export const EXPECTED_INSTRUCTION_SHA12 = 'e29bf3810128';
+// gemini-4-live (NATIVELY_LIVE_ROUTER_MODEL): its own pinned instruction, no block B, no candidate context.
+export const ROUTER4_MODEL = 'gemini-4-live';
+export const EXPECTED_ROUTER4_INSTRUCTION_SHA12 = '65ae7915e70b';
 export const EAR_DEFAULT = 'gemini-3.1-flash-live-preview';
 
 const last = (arr) => (arr.length ? arr[arr.length - 1] : null);
@@ -16,6 +19,7 @@ const last = (arr) => (arr.length ? arr[arr.length - 1] : null);
  * The router gates, over the log since the app started. Every line is "PASS <label>" or "FAIL <label>[ — detail]"
  * so the caller can print one row per line. `env.NATIVELY_ROUTER_CONTEXT_SHA12` unset (the smoke) prints the sha
  * and does not gate it.
+ * The model expected is gemini-4-live only when env.NATIVELY_LIVE_ROUTER_MODEL says so; a log with another one fails.
  */
 export function routerPreflight(logSinceStart, env) {
     const log = String(logSinceStart);
@@ -30,12 +34,16 @@ export function routerPreflight(logSinceStart, env) {
     const c = last(connects);
     const field = (name) => c?.match(new RegExp(`\\b${name}=(\\S+)`))?.[1] ?? null;
     const block = field('block_sha12'), instr = field('instruction_sha12'), ctx = field('context_sha12'), chars = Number(field('context_chars'));
-    row(!!c && block === EXPECTED_BLOCK_SHA12 && instr === EXPECTED_INSTRUCTION_SHA12, 'router shas match (block, instruction)',
-        c ? `block_sha12=${block} instruction_sha12=${instr}` : 'no [Router] session connect line');
+    const four = env?.NATIVELY_LIVE_ROUTER_MODEL === ROUTER4_MODEL;
+    const wantModel = four ? ROUTER4_MODEL : 'gemini-3.8-live';
+    const model = field('model');
+    const [wantBlock, wantInstr] = four ? ['-', EXPECTED_ROUTER4_INSTRUCTION_SHA12] : [EXPECTED_BLOCK_SHA12, EXPECTED_INSTRUCTION_SHA12];
+    row(!!c && model === wantModel && block === wantBlock && instr === wantInstr, 'router shas match (block, instruction)',
+        c ? `block_sha12=${block} instruction_sha12=${instr}${four || model !== wantModel ? ` model=${model} (want ${wantModel})` : ''}` : 'no [Router] session connect line');
     const wantCtx = env?.NATIVELY_ROUTER_CONTEXT_SHA12;
     if (wantCtx) row(!!c && ctx === wantCtx, 'router context sha matches the smoke', c ? `context_sha12=${ctx} (want ${wantCtx})` : 'no connect line');
     else row(!!c, 'router context sha (NATIVELY_ROUTER_CONTEXT_SHA12 unset: printed, not gated)', `context_sha12=${ctx ?? '-'}`);
-    row(!!c && chars > 0, 'router context is not empty', `context_chars=${c ? field('context_chars') : '-'}`);
+    row(!!c && (four ? chars === 0 : chars > 0), four ? 'router context is empty (gemini-4-live sends none)' : 'router context is not empty', `context_chars=${c ? field('context_chars') : '-'}`);
 
     const status = last([...log.matchAll(/Live Mode status: (\w+)/g)]);
     row(status?.[1] === 'connected', 'Live Mode status connected', `last status ${status?.[1] ?? 'none'}`);

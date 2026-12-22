@@ -628,20 +628,38 @@ describe('LiveRouterSession tool mode (gemini-4-live)', () => {
     h.s.stop();
   });
 
-  it('each later call is its own turn, in one message or in two', async () => {
+  it('calls in separate messages are each their own turn', async () => {
     const h = await started();
-    h.call(0, show('one'), handOff);
+    h.call(0, show('one'));
+    h.call(0, handOff);
     h.call(0, show('two'));
     expect(h.turns.map((t) => [t.seq, t.text])).toEqual([[1, 'one'], [2, 'hard'], [3, 'two']]);
     h.s.stop();
   });
 
-  it('toolCallCancellation is only logged', async () => {
+  it.each([
+    ['show_answer then hand_off', [show('one'), handOff]],
+    ['hand_off then show_answer', [handOff, show('one')]],
+    ['two show_answers', [show('one'), show('two')]],
+  ])('%s in ONE message is one "hard" turn', async (_n, calls) => {
+    const h = await started();
+    h.call(0, ...calls);
+    expect(h.turns).toMatchObject([{ seq: 1, text: 'hard', completed: true }]);
+    h.s.stop();
+  });
+
+  it('a cancellation of an emitted call emits one "hard" turn, once; an unknown id emits nothing', async () => {
     const h = await started();
     h.call(0, show('one'));
-    h.cb(0).onmessage({ toolCallCancellation: { ids: ['c'] } });
+    const cancel = (ids: string[]) => h.cb(0).onmessage({ toolCallCancellation: { ids } });
+    cancel(['nope']);
     expect(h.turns.length).toBe(1);
-    expect(h.logs).toContain('[Router] tool call cancelled');
+    h.clock.t = 4000;
+    cancel(['c']);
+    cancel(['c']);
+    expect(h.turns.map((t) => t.text)).toEqual(['one', 'hard']);
+    expect(h.turns[1]).toMatchObject({ seq: 2, firstTextAt: 4000, completed: true });
+    expect(h.logs.filter((l) => l === '[Router] tool call cancelled').length).toBe(3);
     h.s.stop();
   });
 
@@ -678,7 +696,7 @@ describe('LiveRouterSession tool mode (gemini-4-live)', () => {
     h.cb(0).onclose({ code: 1006, reason: 'boom' });
     expect(h.turns.length).toBe(1);
     expect(h.s.isUp()).toBe(false);
-    expect(h.conns[1].closed).toBe(1); // the standby opened by the speech is dropped with it
+    expect(h.conns[1].closed).toBe(1); // the standby (not ready yet) is dropped with it
     await vi.advanceTimersByTimeAsync(300);
     h.up(2);
     h.call(2, show('back'));
@@ -750,26 +768,40 @@ describe('LiveRouterSession tool mode (gemini-4-live)', () => {
     h.s.stop();
   });
 
-  it('a spoken turn rotates at once and does not wait for its end', async () => {
+  const loud = () => Buffer.alloc(3200, 1);        // 100 ms, peak 257
+  const at = (peak: number) => { const b = Buffer.alloc(3200); b.writeInt16LE(-peak, 100); return b; };
+  async function tick(h: { clock: { t: number } }, ms: number, each?: () => void) {
+    for (let t = 0; t < ms; t += 100) { h.clock.t += 100; each?.(); await vi.advanceTimersByTimeAsync(100); }
+  }
+  /** Five turns: a standby is opening (conns[1]). */
+  async function due() {
+    const h = await started();
+    for (let i = 0; i < 5; i++) h.call(0, show('x'));
+    await flush();
+    return h;
+  }
+
+  it('a spoken turn asks for the new session at once and swaps at its end', async () => {
     const h = await started();
     h.text(0, 'Sure');
     await flush();
     expect(h.conns.length).toBe(2);
     h.up(1);
+    expect(h.conns[0].closed).toBe(0);
+    h.sc(0, { turnComplete: true });
     expect(h.conns[0].closed).toBe(1);
     expect(h.states.length).toBe(1);
     expect(h.logs).toContain('[Router] rotate reason=spoke setup_ms=0');
-    h.call(1, show('ok')); // the spoken flag does not follow to the new session
+    h.call(1, show('ok'));
     expect(h.turns.map((t) => t.text)).toEqual(['hard', 'ok']);
     h.s.stop();
   });
 
   it('a new spoken turn on the old session holds the swap until it ends', async () => {
-    const h = await started();
-    for (let i = 0; i < 5; i++) h.call(0, show('x'));
-    await flush();
+    const h = await due();
     h.text(0, 'Um');
     h.up(1);
+    await tick(h, 1000);
     expect(h.conns[0].closed).toBe(0);
     h.sc(0, { turnComplete: true });
     expect(h.conns[0].closed).toBe(1);
@@ -777,16 +809,140 @@ describe('LiveRouterSession tool mode (gemini-4-live)', () => {
     h.s.stop();
   });
 
-  it('the hold on the swap is 5 s at most', async () => {
-    const h = await started();
-    for (let i = 0; i < 5; i++) h.call(0, show('x'));
-    await flush();
-    h.text(0, 'Um');
+  it('the swap waits for 500 ms of quiet input, the old session fed meanwhile', async () => {
+    const h = await due();
+    h.s.write(loud(), 16000);
     h.up(1);
-    await vi.advanceTimersByTimeAsync(4999);
+    await tick(h, 1000, () => h.s.write(loud(), 16000));
     expect(h.conns[0].closed).toBe(0);
-    await vi.advanceTimersByTimeAsync(1);
+    expect(h.conns[0].sent.length).toBe(11);
+    expect(h.conns[1].sent.length).toBe(0);
+    await tick(h, 400, () => h.s.write(Buffer.alloc(640), 16000)); // the suppressor's zero frames
+    expect(h.conns[0].closed).toBe(0);
+    await tick(h, 100);
     expect(h.conns[0].closed).toBe(1);
+    expect(h.logs).toContain('[Router] rotate reason=count setup_ms=0');
+    h.s.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('missing frames are quiet too', async () => {
+    const h = await due();
+    h.s.write(loud(), 16000);
+    h.up(1);
+    await tick(h, 400);
+    expect(h.conns[0].closed).toBe(0);
+    await tick(h, 100);
+    expect(h.conns[0].closed).toBe(1);
+    h.s.stop();
+  });
+
+  it.each([[199, 1], [200, 0]])('a peak of %i counts as quiet=%i', async (peak, closed) => {
+    const h = await due();
+    h.s.write(at(peak), 16000);
+    h.up(1);
+    expect(h.conns[0].closed).toBe(closed);
+    h.s.stop();
+  });
+
+  it('20 s of speech after the standby is ready: swapped anyway, forced=yes', async () => {
+    const h = await due();
+    h.s.write(loud(), 16000);
+    h.up(1);
+    await tick(h, 19_900, () => h.s.write(loud(), 16000));
+    expect(h.conns[0].closed).toBe(0);
+    await tick(h, 100, () => h.s.write(loud(), 16000));
+    expect(h.conns[0].closed).toBe(1);
+    expect(h.logs).toContain('[Router] rotate reason=count setup_ms=0 forced=yes');
+    h.s.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a spoken turn that never ends, its standby refused: after 8 s the session is replaced and calls are taken again', async () => {
+    const h = await started();
+    h.text(0, 'Um');
+    await flush();
+    h.cb(1).onclose({ code: 1011, reason: 'You exceeded your current quota' });
+    await tick(h, 7900);
+    expect(h.conns[0].closed).toBe(0);
+    await tick(h, 100);
+    expect(h.conns[0].closed).toBe(1);
+    expect(h.s.isUp()).toBe(false);
+    expect(h.logs).toContain('[Router] session close gen=1 code=- reason=spoken-stuck stale=no quota=no');
+    await vi.advanceTimersByTimeAsync(300);
+    h.up(2);
+    h.call(2, show('back'));
+    expect(h.turns.map((t) => t.text)).toEqual(['hard', 'back']);
+    h.s.stop();
+  });
+
+  it('a spoken turn stuck with a ready standby: the standby is promoted at 8 s', async () => {
+    const h = await started();
+    h.text(0, 'Um');
+    await flush();
+    h.up(1);
+    await tick(h, 8000);
+    expect([h.conns[0].closed, h.s.isUp(), h.states.length, h.conns.length]).toEqual([1, true, 1, 2]);
+    h.call(1, show('back'));
+    expect(h.turns.map((t) => t.text)).toEqual(['hard', 'back']);
+    h.s.stop();
+  });
+
+  it('a spoken turn that ends inside 8 s leaves the session alone', async () => {
+    const h = await started();
+    h.text(0, 'Um');
+    await flush();
+    h.cb(1).onclose({ code: 1006, reason: 'x' });
+    await tick(h, 3000);
+    h.sc(0, { turnComplete: true });
+    await tick(h, 10_000);
+    expect([h.conns[0].closed, h.s.isUp()]).toEqual([0, true]);
+    h.s.stop();
+  });
+
+  it.each([
+    ['goAway', (h: any) => h.cb(0).onmessage({ goAway: {} })],
+    ['a close', (h: any) => h.cb(0).onclose({ code: 1006, reason: 'boom' })],
+    ['a quota close', (h: any) => h.cb(0).onclose({ code: 1011, reason: 'You exceeded your current quota' })],
+    ['drillDrop', (h: any) => { h.s.drillDrop(); h.cb(0).onclose({ code: 1000, reason: 'client close' }); }],
+  ])('the active session dies (%s) while the standby is ready: it is promoted, no reconnect', async (_n, die) => {
+    const h = await due();
+    h.s.write(loud(), 16000);
+    h.up(1);
+    expect(h.conns[0].closed).toBe(0);
+    die(h);
+    await vi.advanceTimersByTimeAsync(70_000);
+    expect([h.conns.length, h.s.isUp(), h.states.length, h.conns[1].closed]).toEqual([2, true, 1, 0]);
+    expect(h.logs.filter((l) => l.startsWith('[Router] session up'))).toEqual(['[Router] session up setup_ms=0', '[Router] session up setup_ms=0 promoted=yes']);
+    h.s.write(loud(), 16000);
+    expect(h.conns[1].sent.length).toBeGreaterThan(0);
+    h.call(1, show('on'));
+    expect(h.turns[h.turns.length - 1].text).toBe('on');
+    h.s.stop();
+  });
+
+  it('quota refusals of the standby back off 5 s, then 10 s, before the next attempt', async () => {
+    const h = await due();
+    const refuse = (i: number) => h.cb(i).onclose({ code: 1011, reason: 'You exceeded your current quota' });
+    const next = async (after: number) => { h.clock.t += after; h.call(0, show('n')); await flush(); };
+    refuse(1);
+    await next(4999);
+    expect(h.conns.length).toBe(2);
+    await next(1);
+    expect(h.conns.length).toBe(3);
+    refuse(2);
+    await next(9999);
+    expect(h.conns.length).toBe(3);
+    await next(1);
+    expect(h.conns.length).toBe(4);
+    h.up(3);
+    expect(h.conns[0].closed).toBe(1);
+    // a swap clears it: the next refusal waits 5 s again
+    for (let i = 0; i < 5; i++) h.call(3, show('y'));
+    await flush();
+    refuse(4);
+    h.clock.t += 5000; h.call(3, show('z')); await flush();
+    expect(h.conns.length).toBe(6);
     h.s.stop();
   });
 
@@ -801,6 +957,7 @@ describe('LiveRouterSession tool mode (gemini-4-live)', () => {
     await fail(h);
     expect(h.logs).toContain(`[Router] rotate failed ${line}`);
     await vi.advanceTimersByTimeAsync(70_000);
+    h.clock.t += 70_000;
     expect(h.conns.length).toBe(2);
     expect([h.s.isUp(), h.states.length, h.conns[0].closed]).toEqual([true, 1, 0]);
     expect(h.logs.some((l) => l.includes('stale=no') || l.includes('session reconnect'))).toBe(false);

@@ -161,7 +161,7 @@ import { MicrophoneCapture } from "./audio/MicrophoneCapture"
 import { GoogleSTT } from "./audio/GoogleSTT"
 import { RestSTT } from "./audio/RestSTT"
 import { GeminiLiveRouter } from "./audio/GeminiLiveRouter"
-import { LiveRouterSession, readRouterModel } from "./audio/LiveRouterSession"
+import { LiveRouterSession, readRouterModel, ROUTER4_MODEL } from "./audio/LiveRouterSession"
 import { RouterArbiter, type Outbound } from "./services/routerArbiter"
 import { createRouterWiring } from "./services/routerWiring"
 import { routerDiag } from "./services/routerDiag"
@@ -2792,6 +2792,7 @@ export class AppState {
       send, addHistory: (text, q) => this.intelligenceManager.addAssistantMessage(text, q),
       diag: routerDiag, capture: (line) => console.log(line),
       liveLabel: this.routerModel.model,
+      toolMode: this.routerModel.model === ROUTER4_MODEL,
     })
     this.routerWiring = createRouterWiring({ arbiter: this.routerArbiter, now: Date.now, speechEnd: () => this.turn.speechEnd(), currentTurnId: () => this.turn.snapshot().id, diag: routerDiag })
     console.log(`[Router] flag NATIVELY_LIVE_ROUTER=${this.routerEnabled ? 'on' : 'off'}`)
@@ -3858,6 +3859,7 @@ async function initializeApp() {
     console.log(describeAnswerStartStallAtStartup())
     console.log(describeEarSilenceAtStartup())
     console.log(describeArchiveAtStartup(process.env, app.isPackaged, archiveRoot()))
+    readRouterModel(process.env.NATIVELY_LIVE_ROUTER_MODEL);   // refuses a bad value here; unset logs nothing
   } catch (e) {
     console.error(`[Main] ${(e as Error).message} — refusing to start`)
     app.exit(1)

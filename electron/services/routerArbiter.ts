@@ -26,6 +26,7 @@ export interface ArbiterDeps {
   diag(line: string): void;                        // [Router] decision/dispatch lines
   capture(line: string): void;                     // [RouterAnswer] lines
   liveLabel?: string;                              // the answer source label of a Live answer; LIVE_LABEL when absent
+  toolMode?: boolean;                              // gemini-4-live: a router turn that began before the question ended never decides
 }
 export const LIVE_LABEL = 'gemini-3.8-live';
 
@@ -171,7 +172,7 @@ export class RouterArbiter {
     if (best.lineWritten) { r.role = 'dup'; return; }          // the turn's line is out already: this one can only be a dup
     best.rts.push(r);
     if (best.dispatchedAt !== null) {                           // item 5, after the dispatch: the first to arrive decides
-      if (best.decider === null) { best.decider = r; r.role = 'decider'; } else this.markDup(r);
+      if (best.decider === null && !this.early(best, r)) { best.decider = r; r.role = 'decider'; } else this.markDup(r);
     }
   }
 
@@ -180,7 +181,7 @@ export class RouterArbiter {
     const at = t.dispatchedAt!;
     const rest: RT[] = [];
     for (const r of t.rts) {
-      if (r.endKind === 'interrupted' && r.endedAt !== undefined && r.endedAt < at) this.markDup(r); else rest.push(r);
+      if (this.early(t, r) || (r.endKind === 'interrupted' && r.endedAt !== undefined && r.endedAt < at)) this.markDup(r); else rest.push(r);
     }
     let pick: RT | undefined;
     const before = rest.filter((r) => r.firstTextAt <= at);
@@ -188,6 +189,12 @@ export class RouterArbiter {
     else if (rest.length) pick = rest.reduce((a, b) => (b.firstTextAt < a.firstTextAt ? b : a));
     for (const r of rest) { if (r === pick) { r.role = 'decider'; t.decider = r; } else this.markDup(r); }
   }
+
+  /**
+   * A tool-call turn is "completed" the moment it arrives and no `interrupted` follows it, so an answer given in a pause
+   * would stand for the whole question. One that began before the question ended is no answer to it.
+   */
+  private early(t: Turn, r: RT): boolean { return this.deps.toolMode === true && r.firstTextAt < t.q; }
 
   private markDup(r: RT): void {
     r.role = 'dup';

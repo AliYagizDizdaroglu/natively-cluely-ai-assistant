@@ -74,8 +74,17 @@ describe('main.ts wiring: harness autostart shows the overlay', () => {
 });
 
 describe('main.ts wiring: the live router model switch', () => {
+    it('a bad value is refused inside the start-up validation that exits the app', () => {
+        const refuse = src.indexOf('— refusing to start`)');
+        const block = src.slice(src.lastIndexOf('  try {', refuse), refuse);
+        expect(block).toContain('readRouterModel(process.env.NATIVELY_LIVE_ROUTER_MODEL);');
+        expect(refuse).toBeLessThan(src.indexOf('const appState = AppState.getInstance()\n'));
+    });
+    it('the arbiter is told it is tool mode only for gemini-4-live', () => {
+        expect(src).toContain('toolMode: this.routerModel.model === ROUTER4_MODEL,');
+    });
     it('is read once, goes to the session and the arbiter label, and is logged only when the variable is set', () => {
-        expect(count(/readRouterModel\(process\.env\.NATIVELY_LIVE_ROUTER_MODEL\)/)).toBe(1);
+        expect(count(/readRouterModel\(process\.env\.NATIVELY_LIVE_ROUTER_MODEL\)/)).toBe(2);   // the start-up check and the field
         expect(src).toContain('model: this.routerModel.model,');
         expect(src).toContain('liveLabel: this.routerModel.model,');
         expect(src).toContain("if (this.routerModel.source === 'env') console.log(`[Main] live router model: ${this.routerModel.model} (env)`)");

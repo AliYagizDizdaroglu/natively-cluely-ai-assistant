@@ -44,12 +44,16 @@ const QUOTA_BACKOFF_BASE_MS = 5_000, QUOTA_BACKOFF_MAX_MS = 60_000;
 // Tool mode: a gemini-4-live session starts speaking after ~10-14 questions and then sticks; a fresh one every 5 questions gave 0 speech
 // in 97 fresh questions against 11% without (measured 2026-12-22).
 const ROTATE_TURNS = 5;
-const SWAP_WAIT_MS = 5_000;        // the longest a ready new session waits for a turn still open on the old one
+const SWAP_QUIET_MS = 500;         // the swap waits for this much quiet input, so it does not cut the interviewer's sentence
+const QUIET_PEAK = 200;            // of 32768: a chunk whose peak is below it is quiet (the suppressor's zero frames are; so is no frame)
+const SWAP_POLL_MS = 100;
+const SWAP_FORCE_MS = 20_000;      // a ready session waits no longer than this
+const SPOKEN_LIMIT_MS = 8_000;     // a spoken turn neither ended nor swapped away by then: the session is dropped, or calls stay ignored
 const STANDBY_SETUP_MS = 10_000;   // no setupComplete by then: the new session failed (a hung one would block every later rotation)
 
 type RotateReason = 'count' | 'spoke';
-/** The session being opened beside the live one. `trigger` is the spoken turn that asked for it: it does not hold the swap. */
-interface Standby { gen: number; session: LiveSessionLike | null; setupMs: number | null; startedAt: number; reason: RotateReason; trigger: number | null; setupTimer: NodeJS.Timeout | null; holdTimer: NodeJS.Timeout | null }
+/** The session being opened beside the live one. Ready = `session` and `setupMs` both set. */
+interface Standby { gen: number; session: LiveSessionLike | null; setupMs: number | null; startedAt: number; reason: RotateReason; setupTimer: NodeJS.Timeout | null; pollTimer: NodeJS.Timeout | null; forceTimer: NodeJS.Timeout | null }
 
 const PAD_CAP_MS = 1000;      // one pad at most: a long pause or a resumed session must not dump a burst
 const PAD_FLOOR_MS = 20;      // a smaller deficit is timing jitter, not thinning; it stays owed and is paid when it grows
@@ -64,6 +68,7 @@ const defaultConnect: LiveConnectFn = async ({ apiKey, model, config, callbacks 
 };
 
 const isAllZero = (b: Buffer): boolean => { for (let i = 0; i < b.length; i++) if (b[i] !== 0) return false; return true; };
+const isLoud = (pcm: Buffer): boolean => { for (let i = 0; i + 1 < pcm.length; i += 2) if (Math.abs(pcm.readInt16LE(i)) >= QUIET_PEAK) return true; return false; };
 
 export class LiveRouterSession extends EventEmitter {
   private generation = 0;   // the live session's; callbacks of any other are stale (or the standby's)
@@ -93,6 +98,11 @@ export class LiveRouterSession extends EventEmitter {
   // Tool mode only.
   private standby: Standby | null = null;
   private spoken: number | null = null;          // seq of the spoken turn still open
+  private spokenTimer: NodeJS.Timeout | null = null;
+  private lastLoudAt = -Infinity;
+  private emittedCalls = new Set<string>();      // ids of this session's calls already emitted, for a cancellation
+  private standbyQuotaFails = 0;
+  private standbyNotBefore = 0;
   private turnsOnSession = 0;
   private rotateDue: RotateReason | null = null; // stays set until a swap succeeds, so a failed standby is retried
 
@@ -142,6 +152,7 @@ export class LiveRouterSession extends EventEmitter {
   stop(): void {
     this.stopping = true; this.generation = ++this.lastGen;
     this.discardStandby(); this.resetToolState();
+    this.lastLoudAt = -Infinity; this.standbyQuotaFails = 0; this.standbyNotBefore = 0;
     this.stopPadTimer();
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
     const s = this.session; this.session = null;
@@ -160,6 +171,7 @@ export class LiveRouterSession extends EventEmitter {
       const chunkMs = pcm.length / 2 / SAMPLES_PER_MS;
       const deficit = now - chunkMs - this.sentEndAt; // silence owed BEFORE this chunk, so it ends at `now`
       const zero = isAllZero(pcm); this.lastChunkZero = zero;
+      if (this.toolMode && isLoud(pcm)) this.lastLoudAt = now;
       let out = pcm;
       if (!zero) this.sentEndAt = now - chunkMs; // real audio fills its own time; a stall's debt is not paid in zeros
       else if (deficit >= PAD_FLOOR_MS) {
@@ -259,15 +271,7 @@ export class LiveRouterSession extends EventEmitter {
       this.log(`[Router] session up setup_ms=${this.now() - this.connectStartedAt}`);
       this.setUp(true);
     }
-    if (msg?.goAway) {
-      this.log(`[Router] session close gen=${this.generation} code=- reason=goAway stale=no quota=no`);
-      const s = this.session; this.session = null; this.generation = ++this.lastGen; // its own onclose is now stale
-      this.discardStandby(); this.resetToolState();
-      try { s?.close(); } catch { /* noop */ }
-      this.endTurn('closed', false); this.cur = null; this.setUp(false);
-      this.scheduleReconnect('goAway');
-      return;
-    }
+    if (msg?.goAway) { this.dropSession('goAway'); return; }
     for (const p of sc?.modelTurn?.parts ?? []) if (p?.inlineData) this.audioChunksOut++; // counted, discarded
     if (this.toolMode) { this.handleToolMessage(msg); return; }
     const text = sc?.outputTranscription?.text;
@@ -275,6 +279,17 @@ export class LiveRouterSession extends EventEmitter {
     if (sc?.generationComplete) this.endTurn('generationComplete', true);
     if (sc?.turnComplete) { this.endTurn('turnComplete', true); this.cur = null; }
     if (sc?.interrupted) { this.endTurn('interrupted', false); this.cur = null; }
+  }
+
+  /** Closes the live session on our side: a ready standby takes over, else the normal reconnect. */
+  private dropSession(reason: string): void {
+    this.log(`[Router] session close gen=${this.generation} code=- reason=${reason} stale=no quota=no`);
+    const s = this.session; this.session = null; this.generation = ++this.lastGen; // its own onclose is now stale
+    try { s?.close(); } catch { /* noop */ }
+    if (this.promote()) return;
+    this.discardStandby(); this.resetToolState();
+    this.endTurn('closed', false); this.cur = null; this.setUp(false);
+    this.scheduleReconnect(reason);
   }
 
   // ---------------------------------------------------------------- tool mode (gemini-4-live)
@@ -285,35 +300,45 @@ export class LiveRouterSession extends EventEmitter {
     if (sc?.outputTranscription?.text && this.spoken === null) {
       const seq = this.spoken = this.seq + 1;
       this.log(`[Router] spoke in tool mode seq=${seq}`);
+      this.spokenTimer = setTimeout(() => { this.spokenTimer = null; this.dropSession('spoken-stuck'); }, SPOKEN_LIMIT_MS);
+      this.spokenTimer.unref?.();
       this.emitToolTurn('hard');
       this.rotateDue = 'spoke';
-      this.rotate(seq);
+      this.rotate();
     }
-    if (msg?.toolCallCancellation) this.log('[Router] tool call cancelled'); // its turn is out already
-    for (const c of msg?.toolCall?.functionCalls ?? []) {
-      if (this.spoken !== null) break; // a call inside a spoken turn is ignored
-      const t = c?.args?.text;
-      this.emitToolTurn(c?.name === 'show_answer' && typeof t === 'string' && t.trim() ? t : 'hard');
+    // A cancelled call's turn is out already: a "hard" one after it wins if the dispatch has not happened.
+    if (msg?.toolCallCancellation) {
+      this.log('[Router] tool call cancelled');
+      let withdrawn = false;
+      for (const id of msg.toolCallCancellation.ids ?? []) withdrawn = this.emittedCalls.delete(id) || withdrawn;
+      if (withdrawn) this.emitToolTurn('hard');
+    }
+    const calls: any[] = msg?.toolCall?.functionCalls ?? [];
+    if (calls.length && this.spoken === null) { // a call inside a spoken turn is ignored
+      // One message is one turn: more than one call, or anything but a good show_answer, is "hard".
+      const t = calls.length === 1 && calls[0]?.name === 'show_answer' ? calls[0].args?.text : undefined;
+      for (const c of calls) if (c?.id) this.emittedCalls.add(c.id);
+      this.turnsOnSession++;
+      this.emitToolTurn(typeof t === 'string' && t.trim() ? t : 'hard');
       if (this.turnsOnSession >= ROTATE_TURNS) this.rotateDue ??= 'count';
-      this.rotate(null);
+      this.rotate();
     }
     // generationComplete is not the end: transcription can still follow it.
-    if ((sc?.turnComplete || sc?.interrupted) && this.spoken !== null) { this.spoken = null; this.maybeSwap(); }
+    if ((sc?.turnComplete || sc?.interrupted) && this.spoken !== null) { this.spoken = null; this.stopSpokenTimer(); this.maybeSwap(); }
   }
 
   /** A tool call arrives whole, so its turn is one completed event. */
   private emitToolTurn(text: string): void {
     const at = this.now();
-    this.turnsOnSession++;
     this.emit('turn', { seq: ++this.seq, text, firstTextAt: at, completed: true, endKind: 'generationComplete', endedAt: at } as RouterTurnEvent);
   }
 
-  /** Make-before-break: the live session keeps feeding and listening until the new one's setupComplete; `up` never changes. */
-  private rotate(trigger: number | null): void {
-    if (!this.rotateDue || this.standby || this.stopping || !this.up) return;
+  /** Make-before-break: the live session keeps feeding and listening until the new one takes over; `up` never changes. */
+  private rotate(): void {
+    if (!this.rotateDue || this.standby || this.stopping || !this.up || this.now() < this.standbyNotBefore) return;
     const apiKey = this.opts.getApiKey();
     if (!apiKey) { this.log('[Router] rotate failed reason=no Gemini API key quota=no'); return; }
-    const sb: Standby = { gen: ++this.lastGen, session: null, setupMs: null, startedAt: this.now(), reason: this.rotateDue, trigger, setupTimer: null, holdTimer: null };
+    const sb: Standby = { gen: ++this.lastGen, session: null, setupMs: null, startedAt: this.now(), reason: this.rotateDue, setupTimer: null, pollTimer: null, forceTimer: null };
     this.standby = sb;
     sb.setupTimer = setTimeout(() => this.standbyFailed(sb, 'setup-timeout'), STANDBY_SETUP_MS);
     sb.setupTimer.unref?.();
@@ -336,31 +361,51 @@ export class LiveRouterSession extends EventEmitter {
     this.maybeSwap();
   }
 
-  /** Swaps once the standby is ready, holding while a turn that started after the request is open (SWAP_WAIT_MS at most). */
-  private maybeSwap(holdOver = false): void {
+  /** Swaps once the standby is ready, no turn is open and the input has been quiet; after SWAP_FORCE_MS, regardless. */
+  private maybeSwap(forced = false): void {
     const sb = this.standby;
     if (!sb?.session || sb.setupMs === null) return;
-    if (!holdOver && this.spoken !== null && this.spoken !== sb.trigger) {
-      if (!sb.holdTimer) { sb.holdTimer = setTimeout(() => this.maybeSwap(true), SWAP_WAIT_MS); sb.holdTimer.unref?.(); }
+    if (!forced && (this.spoken !== null || this.now() - this.lastLoudAt < SWAP_QUIET_MS)) {
+      if (!sb.pollTimer) {
+        sb.pollTimer = setInterval(() => this.maybeSwap(), SWAP_POLL_MS); sb.pollTimer.unref?.();
+        sb.forceTimer = setTimeout(() => this.maybeSwap(true), SWAP_FORCE_MS); sb.forceTimer.unref?.();
+      }
       return;
     }
-    if (sb.holdTimer) clearTimeout(sb.holdTimer);
-    this.standby = null;
+    this.swapTo(sb, forced ? ' forced=yes' : '');
+  }
+
+  /** The live session is gone: a ready standby takes over at once. `session up` is logged again for the preflight's close gate. */
+  private promote(): boolean {
+    const sb = this.standby;
+    if (!sb?.session || sb.setupMs === null) return false;
+    this.swapTo(sb, ' promoted=yes');
+    this.log(`[Router] session up setup_ms=${sb.setupMs} promoted=yes`);
+    return true;
+  }
+
+  private swapTo(sb: Standby, note: string): void {
     const old = this.session;
+    this.clearStandbyTimers(sb);
+    this.standby = null;
     this.session = sb.session; this.generation = sb.gen; // the old session's callbacks are stale from here
+    this.standbyQuotaFails = 0; this.standbyNotBefore = 0;
     this.resetToolState();
     try { old?.close(); } catch { /* noop */ }
     // The pad timer is bound to a generation: restart it, keeping the audio-time bookkeeping.
     const { sentEndAt, lastWriteAt, lastChunkZero } = this;
     this.startPadTimer();
     Object.assign(this, { sentEndAt, lastWriteAt, lastChunkZero });
-    this.log(`[Router] rotate reason=${sb.reason} setup_ms=${sb.setupMs}`);
+    this.log(`[Router] rotate reason=${sb.reason} setup_ms=${sb.setupMs}${note}`);
   }
 
   /** The live session stays; rotateDue stays set, so the next emitted turn tries again. Never a reconnect. */
   private standbyFailed(sb: Standby, reason: string): void {
     if (this.standby !== sb) return;
-    this.log(`[Router] rotate failed reason=${reason} quota=${/quota|resource_exhausted/i.test(reason) ? 'yes' : 'no'}`);
+    const quota = /quota|resource_exhausted/i.test(reason);
+    this.log(`[Router] rotate failed reason=${reason} quota=${quota ? 'yes' : 'no'}`);
+    // The reconnect path's quota backoff: without it every later turn opens another socket on the key the ear also uses.
+    if (quota) this.standbyNotBefore = this.now() + Math.min(QUOTA_BACKOFF_MAX_MS, QUOTA_BACKOFF_BASE_MS * 2 ** this.standbyQuotaFails++);
     this.discardStandby();
   }
 
@@ -368,12 +413,21 @@ export class LiveRouterSession extends EventEmitter {
     const sb = this.standby;
     if (!sb) return;
     this.standby = null;
-    if (sb.setupTimer) clearTimeout(sb.setupTimer);
-    if (sb.holdTimer) clearTimeout(sb.holdTimer);
+    this.clearStandbyTimers(sb);
     try { sb.session?.close(); } catch { /* already closed */ }
   }
 
-  private resetToolState(): void { this.spoken = null; this.turnsOnSession = 0; this.rotateDue = null; }
+  private clearStandbyTimers(sb: Standby): void {
+    if (sb.setupTimer) clearTimeout(sb.setupTimer);
+    if (sb.pollTimer) clearInterval(sb.pollTimer);
+    if (sb.forceTimer) clearTimeout(sb.forceTimer);
+  }
+
+  private stopSpokenTimer(): void { if (this.spokenTimer) { clearTimeout(this.spokenTimer); this.spokenTimer = null; } }
+
+  private resetToolState(): void {
+    this.stopSpokenTimer(); this.spoken = null; this.turnsOnSession = 0; this.rotateDue = null; this.emittedCalls.clear();
+  }
 
   private onText(t: string): void {
     if (!this.cur) this.cur = { seq: ++this.seq, text: '', firstTextAt: this.now(), ended: false, completed: false };
@@ -394,7 +448,9 @@ export class LiveRouterSession extends EventEmitter {
     const quota = /quota|resource_exhausted/i.test(reason);
     this.log(`[Router] session close gen=${gen} code=${e?.code ?? '-'} reason=${reason} stale=${stale ? 'yes' : 'no'} quota=${quota ? 'yes' : 'no'}`);
     if (stale) return;
-    this.session = null; this.discardStandby(); this.resetToolState();
+    this.session = null;
+    if (!this.stopping && this.promote()) return;
+    this.discardStandby(); this.resetToolState();
     this.endTurn('closed', false); this.cur = null; this.setUp(false);
     if (this.stopping) return;
     if (quota) {

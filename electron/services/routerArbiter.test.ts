@@ -5,7 +5,7 @@ import { LiveRouterSession } from '../audio/LiveRouterSession';
 const Q = 10_000;
 
 /** Fake clock with timers (no vitest fake timers, so no afterEach reset is needed: M6). */
-function harness(enabled = true, liveLabel?: string) {
+function harness(enabled = true, liveLabel?: string, toolMode?: boolean) {
   let now = 0;
   let n = 0;
   const timers: { at: number; n: number; fn: () => void; dead: boolean }[] = [];
@@ -24,6 +24,7 @@ function harness(enabled = true, liveLabel?: string) {
     diag: (l) => { diag.push(l); },
     capture: (l) => { capture.push(l); },
     ...(liveLabel ? { liveLabel } : {}),
+    ...(toolMode ? { toolMode } : {}),
   };
   const a = new RouterArbiter(deps);
   /** Move the clock to an absolute time, running due timers in order. */
@@ -959,7 +960,7 @@ describe('RouterArbiter: G1 a long dispatched question always goes to the pipeli
 
 describe('RouterArbiter with a real gemini-4-live session (tool mode)', () => {
   async function wire() {
-    const h = harness(true, 'gemini-4-live');
+    const h = harness(true, 'gemini-4-live', true);
     let now = 0; let cbs: any;
     const s = new LiveRouterSession({
       getApiKey: () => 'k', getContext: () => '', model: 'gemini-4-live', log: () => {}, now: () => now,
@@ -969,30 +970,72 @@ describe('RouterArbiter with a real gemini-4-live session (tool mode)', () => {
     await s.start();
     cbs.onmessage({ setupComplete: {} });
     h.go(Q - 4000); h.a.setRouterUp(true, 0); h.a.turnOpened(1, Q - 4000);
-    const call = (at: number, name: string, text?: string) => { now = at; h.go(at); cbs.onmessage({ toolCall: { functionCalls: [{ id: 'x', name, ...(text ? { args: { text } } : {}) }] } }); };
-    return { h, s, call };
+    const msg = (at: number, m: unknown) => { now = at; h.go(at); cbs.onmessage(m); };
+    const call = (at: number, name: string, text?: string) => msg(at, { toolCall: { functionCalls: [{ id: 'x', name, ...(text ? { args: { text } } : {}) }] } });
+    const run = () => { h.a.forward(tok(1, 'Pipeline')); h.go(Q + 2000); return sigs(h); };
+    return { h, s, call, msg, run };
   }
+  const answer = 'A mutex is a lock that only one thread can hold at a time.';
+  const PIPELINE = ['tok:Pipeline|pipeline@1'];
 
-  it('show_answer shows the whole text under the 4 Live label', async () => {
+  it('show_answer after the question, before the dispatch, shows the whole text under the 4 Live label', async () => {
     const { h, s, call } = await wire();
-    const answer = 'A mutex is a lock that only one thread can hold at a time.';
-    call(Q - 500, 'show_answer', answer);
-    dispatch(h);
+    call(Q + 1060, 'show_answer', answer);
+    dispatch(h, Q + 1204);
     expect(sigs(h)).toEqual(['src:gemini-4-live@1', `tok:${answer}|live@1`, `fin:${answer}|live@1`]);
     s.stop();
   });
 
-  it('an early answer then hand_off before the dispatch goes to the pipeline', async () => {
-    const { h, s, call } = await wire();
-    call(Q - 2000, 'show_answer', 'An early answer to half a question.');
-    call(Q - 500, 'hand_off');
-    dispatch(h);
-    h.a.forward(tok(1, 'Pipeline'));
-    expect(sigs(h)).toEqual(['tok:Pipeline|pipeline@1']);
+  it('an early show_answer (given in a pause) with a hand_off after the dispatch: nothing from Live is shown', async () => {
+    const { h, s, call, run } = await wire();
+    call(Q - 2500, 'show_answer', answer);
+    dispatch(h, Q + 1204);
+    expect(sigs(h)).toEqual([]);
+    call(Q + 1250, 'hand_off');
+    expect(run()).toEqual(PIPELINE);
     s.stop();
   });
 
-  it('without the dep the label is today\'s', () => {
+  it('an early show_answer and no later call: the pipeline at the deadline', async () => {
+    const { h, s, call } = await wire();
+    call(Q - 2500, 'show_answer', answer);
+    dispatch(h, Q + 1204);
+    h.a.forward(tok(1, 'Pipeline'));
+    h.go(Q + 1999);
+    expect(sigs(h)).toEqual([]);
+    h.go(Q + 2000);
+    expect(sigs(h)).toEqual(PIPELINE);
+    s.stop();
+  });
+
+  it('an early call that arrives after the dispatch does not decide either; the next one does', async () => {
+    const h = harness(true, 'gemini-4-live', true);
+    h.a.setRouterUp(true, 0); h.a.turnOpened(1, Q - 4000);
+    dispatch(h, Q + 100);
+    h.a.routerTurn(rt(1, words(10), Q - 1, done(Q - 1)));
+    expect(sigs(h)).toEqual([]);
+    h.a.routerTurn(rt(2, words(10), Q, done(Q)));
+    expect(sigs(h)[0]).toBe('src:gemini-4-live@1');
+  });
+
+  it('a cancellation before the dispatch withdraws the answer', async () => {
+    const { h, s, call, msg, run } = await wire();
+    call(Q + 500, 'show_answer', answer);
+    msg(Q + 900, { toolCallCancellation: { ids: ['x'] } });
+    dispatch(h, Q + 1204);
+    expect(run()).toEqual(PIPELINE);
+    s.stop();
+  });
+
+  it('show_answer and hand_off in one message after the dispatch: the pipeline', async () => {
+    const { h, s, msg, run } = await wire();
+    dispatch(h, Q + 1000);
+    msg(Q + 1100, { toolCall: { functionCalls: [{ id: 'a', name: 'show_answer', args: { text: answer } }, { id: 'b', name: 'hand_off' }] } });
+    expect(run()).toEqual(PIPELINE);
+    s.stop();
+  });
+
+  it('without the deps the label and the early turn are today\'s', () => {
     const h = boot();
     h.a.routerTurn(rt(1, words(10), Q - 500, done(Q - 400)));
     dispatch(h);

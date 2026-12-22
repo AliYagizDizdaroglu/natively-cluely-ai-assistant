@@ -390,3 +390,36 @@ describe('flightPlan (I5: the selection reaches the file moves and the grading l
         });
     }
 });
+
+describe('routerPreflight on a gemini-4-live run', () => {
+    const c4 = (model = 'gemini-4-live', o: Partial<Record<string, string>> = {}) => `[Router] session connect model=${model} block_sha12=${o.block ?? '-'} instruction_sha12=${o.instr ?? '65ae7915e70b'} context_sha12=${o.ctx ?? 'e3b0c44298fc'} context_chars=${o.chars ?? '0'}`;
+    const c38 = '[Router] session connect model=gemini-3.8-live block_sha12=e11c240063ea instruction_sha12=e29bf3810128 context_sha12=abc123abc123 context_chars=812';
+    const rest = ['[Router] session up setup_ms=412', '[Main] Live Mode status: connected', '[Router] ear model=gemini-3.1-flash-live-preview'];
+    const env = { NATIVELY_LIVE_ROUTER_MODEL: 'gemini-4-live' };
+    const ok = (lines: string[], e: Record<string, string> = env) => routerPreflight(lines.join('\n'), e).ok;
+
+    it('passes when the harness expects it, a rotation included', () => {
+        const rotated = [c4(), ...rest, c4(), '[Router] rotate reason=count setup_ms=500', '[Router] session close gen=1 code=1000 reason=bye stale=yes quota=no'];
+        const r = routerPreflight(rotated.join('\n'), env);
+        expect(r.lines.filter((l) => l.startsWith('FAIL'))).toEqual([]);
+        expect(ok([c4(), ...rest], { ...env, NATIVELY_ROUTER_CONTEXT_SHA12: 'e3b0c44298fc' })).toBe(true);
+    });
+    it('passes after a promotion (a stale=no close followed by a promoted session up)', () => {
+        expect(ok([c4(), ...rest, c4(), '[Router] session close gen=1 code=- reason=goAway stale=no quota=no', '[Router] session up setup_ms=500 promoted=yes'])).toBe(true);
+    });
+    it('a model other than the expected one fails in both directions', () => {
+        expect(ok([c4(), ...rest], {})).toBe(false);
+        expect(ok([c38, ...rest])).toBe(false);
+        expect(ok([c4('gemini-3.8-live'), ...rest])).toBe(false);
+        expect(ok([c38.replace('gemini-3.8-live', 'gemini-4-live'), ...rest], {})).toBe(false);
+        expect(ok([c38, ...rest], {})).toBe(true);
+        expect(ok([c38, ...rest], { NATIVELY_LIVE_ROUTER_MODEL: 'gemini-3.8-live' })).toBe(true);
+    });
+    it('fails a wrong sha, a context, a block, or a 3.8 smoke sha', () => {
+        expect(ok([c4(undefined, { instr: 'e29bf3810128' }), ...rest])).toBe(false);
+        expect(ok([c4(undefined, { block: 'e11c240063ea' }), ...rest])).toBe(false);
+        expect(ok([c4(undefined, { chars: '812' }), ...rest])).toBe(false);
+        expect(ok([c4(), ...rest], { ...env, NATIVELY_ROUTER_CONTEXT_SHA12: 'abc123abc123' })).toBe(false);
+    });
+});
+
