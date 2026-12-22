@@ -44,10 +44,10 @@ const QUOTA_BACKOFF_BASE_MS = 5_000, QUOTA_BACKOFF_MAX_MS = 60_000;
 // Tool mode: a gemini-4-live session starts speaking after ~10-14 questions and then sticks; a fresh one every 5 questions gave 0 speech
 // in 97 fresh questions against 11% without (measured 2026-12-22).
 const ROTATE_TURNS = 5;
-const SWAP_QUIET_MS = 500;         // the swap waits for this much quiet input, so it does not cut the interviewer's sentence
+const SWAP_QUIET_MS = 2000;        // the swap waits for this much quiet input: no sentence is cut, and the model's call (~1.1 s after the speech, 2026-12-22) still lands on the session that heard the question
 const QUIET_PEAK = 200;            // of 32768: a chunk whose peak is below it is quiet (the suppressor's zero frames are; so is no frame)
 const SWAP_POLL_MS = 100;
-const SWAP_FORCE_MS = 20_000;      // a ready session waits no longer than this
+const SWAP_GIVE_UP_MS = 20_000;    // a ready session waits no longer than this; the rotation is then skipped, never forced into speech
 const SPOKEN_LIMIT_MS = 8_000;     // a spoken turn neither ended nor swapped away by then: the session is dropped, or calls stay ignored
 const STANDBY_SETUP_MS = 10_000;   // no setupComplete by then: the new session failed (a hung one would block every later rotation)
 
@@ -361,18 +361,18 @@ export class LiveRouterSession extends EventEmitter {
     this.maybeSwap();
   }
 
-  /** Swaps once the standby is ready, no turn is open and the input has been quiet; after SWAP_FORCE_MS, regardless. */
-  private maybeSwap(forced = false): void {
+  /** Swaps once the standby is ready, no turn is open and the input has been quiet; after SWAP_GIVE_UP_MS it is skipped, and rotateDue makes the next turn try again. */
+  private maybeSwap(): void {
     const sb = this.standby;
     if (!sb?.session || sb.setupMs === null) return;
-    if (!forced && (this.spoken !== null || this.now() - this.lastLoudAt < SWAP_QUIET_MS)) {
+    if (this.spoken !== null || this.now() - this.lastLoudAt < SWAP_QUIET_MS) {
       if (!sb.pollTimer) {
         sb.pollTimer = setInterval(() => this.maybeSwap(), SWAP_POLL_MS); sb.pollTimer.unref?.();
-        sb.forceTimer = setTimeout(() => this.maybeSwap(true), SWAP_FORCE_MS); sb.forceTimer.unref?.();
+        sb.forceTimer = setTimeout(() => { this.log('[Router] rotate skipped reason=busy'); this.discardStandby(); }, SWAP_GIVE_UP_MS); sb.forceTimer.unref?.();
       }
       return;
     }
-    this.swapTo(sb, forced ? ' forced=yes' : '');
+    this.swapTo(sb, '');
   }
 
   /** The live session is gone: a ready standby takes over at once. `session up` is logged again for the preflight's close gate. */

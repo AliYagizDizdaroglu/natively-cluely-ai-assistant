@@ -809,7 +809,7 @@ describe('LiveRouterSession tool mode (gemini-4-live)', () => {
     h.s.stop();
   });
 
-  it('the swap waits for 500 ms of quiet input, the old session fed meanwhile', async () => {
+  it('the swap waits for 2 s of quiet input (the model calls ~1.1 s after the speech ends), the old session fed meanwhile', async () => {
     const h = await due();
     h.s.write(loud(), 16000);
     h.up(1);
@@ -817,7 +817,7 @@ describe('LiveRouterSession tool mode (gemini-4-live)', () => {
     expect(h.conns[0].closed).toBe(0);
     expect(h.conns[0].sent.length).toBe(11);
     expect(h.conns[1].sent.length).toBe(0);
-    await tick(h, 400, () => h.s.write(Buffer.alloc(640), 16000)); // the suppressor's zero frames
+    await tick(h, 1900, () => h.s.write(Buffer.alloc(640), 16000)); // the suppressor's zero frames
     expect(h.conns[0].closed).toBe(0);
     await tick(h, 100);
     expect(h.conns[0].closed).toBe(1);
@@ -830,7 +830,7 @@ describe('LiveRouterSession tool mode (gemini-4-live)', () => {
     const h = await due();
     h.s.write(loud(), 16000);
     h.up(1);
-    await tick(h, 400);
+    await tick(h, 1900);
     expect(h.conns[0].closed).toBe(0);
     await tick(h, 100);
     expect(h.conns[0].closed).toBe(1);
@@ -845,15 +845,19 @@ describe('LiveRouterSession tool mode (gemini-4-live)', () => {
     h.s.stop();
   });
 
-  it('20 s of speech after the standby is ready: swapped anyway, forced=yes', async () => {
+  it('20 s without a quiet moment: the rotation is skipped, the old session stays, the next turn tries again', async () => {
     const h = await due();
     h.s.write(loud(), 16000);
     h.up(1);
     await tick(h, 19_900, () => h.s.write(loud(), 16000));
     expect(h.conns[0].closed).toBe(0);
     await tick(h, 100, () => h.s.write(loud(), 16000));
-    expect(h.conns[0].closed).toBe(1);
-    expect(h.logs).toContain('[Router] rotate reason=count setup_ms=0 forced=yes');
+    expect(h.conns[0].closed).toBe(0);
+    expect(h.conns[1].closed).toBe(1);
+    expect(h.logs).toContain('[Router] rotate skipped reason=busy');
+    expect(h.s.isUp()).toBe(true);
+    h.call(0, show('x')); await flush();
+    expect(h.conns.length).toBe(3);
     h.s.stop();
     expect(vi.getTimerCount()).toBe(0);
   });
