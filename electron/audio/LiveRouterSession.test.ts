@@ -845,7 +845,7 @@ describe('LiveRouterSession tool mode (gemini-4-live)', () => {
     h.s.stop();
   });
 
-  it('20 s without a quiet moment: the rotation is skipped, the old session stays, the next turn tries again', async () => {
+  it('20 s without a quiet moment: the rotation is skipped, the old session stays, the next turn after 60 s tries again', async () => {
     const h = await due();
     h.s.write(loud(), 16000);
     h.up(1);
@@ -857,9 +857,25 @@ describe('LiveRouterSession tool mode (gemini-4-live)', () => {
     expect(h.logs).toContain('[Router] rotate skipped reason=busy');
     expect(h.s.isUp()).toBe(true);
     h.call(0, show('x')); await flush();
+    expect(h.conns.length).toBe(2); // a noisy line must not open a socket per question
+    await tick(h, 60_000);
+    h.call(0, show('x')); await flush();
     expect(h.conns.length).toBe(3);
     h.s.stop();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('audio without a transcription is logged once per session, and transcribed speech is not', async () => {
+    const h = await started(); const LINE = '[Router] audio without transcription in tool mode';
+    const audio = { modelTurn: { parts: [{ inlineData: { data: 'AA==' } }] } };
+    h.sc(0, audio); expect(h.logs).not.toContain(LINE);
+    h.sc(0, { turnComplete: true }); h.sc(0, audio); h.sc(0, { turnComplete: true });
+    expect(h.logs.filter((l: string) => l === LINE)).toHaveLength(1);
+    h.s.stop();
+    const b = await started();
+    b.sc(0, audio); b.sc(0, { outputTranscription: { text: 'hi' } }); b.sc(0, { turnComplete: true });
+    expect(b.logs).not.toContain(LINE);
+    b.s.stop();
   });
 
   it('a spoken turn that never ends, its standby refused: after 8 s the session is replaced and calls are taken again', async () => {

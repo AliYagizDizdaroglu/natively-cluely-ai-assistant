@@ -47,6 +47,7 @@ const ROTATE_TURNS = 5;
 const SWAP_QUIET_MS = 2000;        // the swap waits for this much quiet input: no sentence is cut, and the model's call (~1.1 s after the speech, 2026-12-22) still lands on the session that heard the question
 const QUIET_PEAK = 200;            // of 32768: a chunk whose peak is below it is quiet (the suppressor's zero frames are; so is no frame)
 const SWAP_POLL_MS = 100;
+const SKIP_BACKOFF_MS = 60_000;    // after a skipped rotation: a constantly noisy line must not open a socket per question
 const SWAP_GIVE_UP_MS = 20_000;    // a ready session waits no longer than this; the rotation is then skipped, never forced into speech
 const SPOKEN_LIMIT_MS = 8_000;     // a spoken turn neither ended nor swapped away by then: the session is dropped, or calls stay ignored
 const STANDBY_SETUP_MS = 10_000;   // no setupComplete by then: the new session failed (a hung one would block every later rotation)
@@ -85,6 +86,7 @@ export class LiveRouterSession extends EventEmitter {
   private seq = 0;
   private cur: { seq: number; text: string; firstTextAt: number; ended: boolean; completed: boolean; endKind?: RouterEndKind; endedAt?: number } | null = null;
   private audioChunksOut = 0;
+  private untranscribed: 'no' | 'audio' | 'logged' = 'no'; // tool mode: audio seen in this model turn without a transcription
   private sentEndAt = 0;    // wall-clock instant the audio sent so far reaches
   private lastChunkZero = true; // the last received chunk was all-zero (a suppressor keepalive); true at up
   private lastWriteAt = 0;  // wall-clock time of the last write() (not of a timer pad)
@@ -323,6 +325,12 @@ export class LiveRouterSession extends EventEmitter {
       if (this.turnsOnSession >= ROTATE_TURNS) this.rotateDue ??= 'count';
       this.rotate();
     }
+    // Speech is detected by its transcription; audio alone would go unseen, so it is at least logged (once per session).
+    if (this.untranscribed === 'no' && (sc?.modelTurn?.parts ?? []).some((p: any) => p?.inlineData)) this.untranscribed = 'audio';
+    if (sc?.turnComplete && this.untranscribed === 'audio') {
+      this.untranscribed = this.spoken === null ? 'logged' : 'no';
+      if (this.untranscribed === 'logged') this.log('[Router] audio without transcription in tool mode');
+    }
     // generationComplete is not the end: transcription can still follow it.
     if ((sc?.turnComplete || sc?.interrupted) && this.spoken !== null) { this.spoken = null; this.stopSpokenTimer(); this.maybeSwap(); }
   }
@@ -368,7 +376,7 @@ export class LiveRouterSession extends EventEmitter {
     if (this.spoken !== null || this.now() - this.lastLoudAt < SWAP_QUIET_MS) {
       if (!sb.pollTimer) {
         sb.pollTimer = setInterval(() => this.maybeSwap(), SWAP_POLL_MS); sb.pollTimer.unref?.();
-        sb.forceTimer = setTimeout(() => { this.log('[Router] rotate skipped reason=busy'); this.discardStandby(); }, SWAP_GIVE_UP_MS); sb.forceTimer.unref?.();
+        sb.forceTimer = setTimeout(() => { this.log('[Router] rotate skipped reason=busy'); this.standbyNotBefore = this.now() + SKIP_BACKOFF_MS; this.discardStandby(); }, SWAP_GIVE_UP_MS); sb.forceTimer.unref?.();
       }
       return;
     }
@@ -426,7 +434,7 @@ export class LiveRouterSession extends EventEmitter {
   private stopSpokenTimer(): void { if (this.spokenTimer) { clearTimeout(this.spokenTimer); this.spokenTimer = null; } }
 
   private resetToolState(): void {
-    this.stopSpokenTimer(); this.spoken = null; this.turnsOnSession = 0; this.rotateDue = null; this.emittedCalls.clear();
+    this.stopSpokenTimer(); this.spoken = null; this.turnsOnSession = 0; this.rotateDue = null; this.emittedCalls.clear(); this.untranscribed = 'no';
   }
 
   private onText(t: string): void {
