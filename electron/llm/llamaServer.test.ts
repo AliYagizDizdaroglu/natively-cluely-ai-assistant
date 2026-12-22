@@ -974,4 +974,28 @@ describe('lifecycle: the crash handler (a READY server that exits by itself)', (
         expect(llamaState()).toBe('off');
         expect(exes(w)).toHaveLength(1);
     });
+    it('S6: after a crash, a stop or a quit kills nothing: Windows may have reused the dead pids; the pid file still goes', async () => {
+        for (const end of [async (w: World) => { await stopLlama(w.deps); }, async (w: World) => { killLlamaSync(w.deps); }]) {
+            resetLlamaForTest();
+            const w = world();
+            await startLlama(ON1, w.deps);
+            exes(w)[0].child.emit('exit', 1, null);
+            await end(w);
+            expect([...w.runs, ...w.syncs].filter((r) => r.file === 'taskkill')).toEqual([]);
+            expect(w.fileMap.has(CFG.pidFile)).toBe(false);
+            expect(llamaState()).toBe('off');
+        }
+    });
+    it('S5b: a quit during the restart load kills the new server', async () => {
+        const w = world();
+        await startLlama(ON1, w.deps);
+        exes(w)[0].child.emit('exit', 1, null);
+        const sleep = w.deps.sleep;
+        w.deps.fetch = (async (url: string) => { if (url.endsWith('/health')) { if (exes(w).length === 2) killLlamaSync(w.deps); return new Response('{}', { status: 503 }); } return new Response('{}'); }) as unknown as typeof fetch;
+        w.deps.sleep = sleep;
+        await startLlama(ON1, w.deps);
+        expect(exes(w)).toHaveLength(2);
+        expect(w.syncs.filter((s) => s.file === 'taskkill').map((s) => s.args[1])).toContain(String(exes(w)[1].child.pid));
+        expect(llamaState()).toBe('off');
+    });
 });
