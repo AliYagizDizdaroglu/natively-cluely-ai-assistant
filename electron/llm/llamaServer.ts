@@ -413,6 +413,7 @@ async function runStart(env: NodeJS.ProcessEnv, d: LlamaDeps, myGen: number): Pr
         if (s.stopping || s.exited) return;
         const wasReady = state === 'ready';
         s.exited = true; setState('down'); d.log(`exited code=${code}`);
+        s.pid = undefined; s.watchdogPid = undefined;   // dead (the watchdog exits by itself within ~1 s): Windows may reuse the pids, so no later stop may kill them
         if (!wasReady) return;
         try { d.fs.renameSync(cfg.logFile, `${cfg.logFile}.crash`); } catch { /* evidence only */ }   // the next start truncates the log
         const cb = onCrash; onCrash = null; cb?.();   // one-shot: one restart per meeting
