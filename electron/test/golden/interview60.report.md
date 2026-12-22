@@ -1,7 +1,7 @@
 # 60-minute interview run
 
-- started 2026-12-17T10:25:35.163Z
-- ended   2026-12-17T10:44:53.431Z
+- started 2026-12-22T01:13:32.692Z
+- ended   2026-12-22T01:32:51.014Z
 - items played: 47 spoken questions + 0 screenshot cues
 
 ## Gate
@@ -14,11 +14,11 @@
 - PASS  Live expiry loops: 0   (before: 0)
 - FAIL  Interview-acceptable answers (Opus 5 judge): not run   (before: not graded)
 - PASS  Long questions answered whole: none in the roster   (before: not in the roster)
-- PASS  Answer TTFT p90 · detect p50: 7.3 s · 0.4 s   (before: 3.7 s (answer-only pass) · 4.1 s)
+- PASS  Answer TTFT p90 · detect p50: 7.6 s · 0.2 s   (before: 3.7 s (answer-only pass) · 4.1 s)
 - PASS  Answer prompt pinned to the dispatched question: 47/47 pinned, 0 missing, 0 mismatched   (before: not logged)
-- PASS  Spoken answers: streamed whole under the 200-word guard: 47 answers, 0 cut by the guard, words p50 58 max 136   (before: 13 of 42 cut by the question-scaled budget (s50c))
-- PASS  Spoken answers under the 150-word cliff: words p90 82, over 85: 3/47, over 150: 0/47   (before: not measured (s50e: every in-app miss was length alone))
-- PASS  Cue block above every spoken answer: 25/25 present, 25 well-formed, 3 trimmed, 22 skipped by the gate   (before: not logged (before cue mode))
+- PASS  Spoken answers: streamed whole under the 200-word guard: 47 answers, 0 cut by the guard, words p50 66 max 119   (before: 13 of 42 cut by the question-scaled budget (s50c))
+- PASS  Spoken answers under the 150-word cliff: words p90 89, over 85: 8/47, over 150: 0/47   (before: not measured (s50e: every in-app miss was length alone))
+- PASS  Cue block above every spoken answer: 25/25 present, 25 well-formed, 1 trimmed, 22 skipped by the gate   (before: not logged (before cue mode))
 
 **GATE FAILED — Interview-acceptable answers (Opus 5 judge)**
 
