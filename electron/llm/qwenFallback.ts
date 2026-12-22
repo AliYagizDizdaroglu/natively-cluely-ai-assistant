@@ -1,5 +1,5 @@
 import { QWEN_SHADOW_DEFAULT_MODEL, OLLAMA_CHAT, OPTIONS } from './qwenShadow';
-import { localLlamaEnabled, startLlama, stopLlama, killLlamaSync, llamaState, llamaWhy, meetingResourcesLine } from './llamaServer';
+import { localLlamaEnabled, startLlama, stopLlama, killLlamaSync, llamaState, llamaWhy, meetingResourcesLine, setLlamaCrashHandler } from './llamaServer';
 
 /**
  * The local-Qwen fallback leg (NATIVELY_QWEN_FALLBACK): flag, constants, the once-per-answer allowance, and the startup description.
@@ -272,16 +272,34 @@ function backupSettled(line: string): void {
     void meetingResourcesLine(undefined, '[LLMHelper] local backup resources:').then((l) => console.log(l));
 }
 
+/** Wait before the one mid-meeting restart. In tol.mjs (2026-12-22) VRAM was back to baseline within 8.1 s and 9.5 s of a kill; shorter is unmeasured. */
+export const LLAMA_RESTART_DELAY_MS = 8_000;
+/** The one restart. It does not register the crash handler again: that, plus the handler being one-shot, IS the limit of one. */
+async function restartLlama(env: NodeJS.ProcessEnv, gen: number): Promise<void> {
+    const why = llamaWhy();
+    console.warn(`[LLMHelper] local backup: DOWN (llama ${why}); restarting in ${LLAMA_RESTART_DELAY_MS}ms`);
+    await new Promise<void>((r) => setTimeout(r, LLAMA_RESTART_DELAY_MS));
+    if (gen !== meetingGen) return;
+    await startLlama(env);
+    if (gen !== meetingGen) return;
+    backupSettled(llamaState() === 'ready' ? `llama (restarted after ${why})` : `NONE (llama restart failed: ${llamaWhy()})`);
+}
+
 /**
  * The section 3 rule (q4-default PLAN), flag on: llama ready -> 'llama'; llama unavailable or down -> stop it, then warm Ollama: ok -> 'ollama',
- * failed -> 'none' (logged loudly). A mid-meeting crash switches nothing (the next meeting retries). Every await is followed by a
+ * failed -> 'none' (logged loudly). A READY server that exits mid-meeting is started once more (restartLlama), never Ollama: one restart
+ * per meeting; if it fails, or the server crashes again, there is no backup until the next meeting. Every await is followed by a
  * generation check: a meeting that ended, a quit, or a newer start makes this coroutine return without setting or warming anything.
  */
 async function chooseBackup(env: NodeJS.ProcessEnv, fetchImpl: typeof fetch | undefined, gen: number): Promise<void> {
     await startLlama(env);
     if (gen !== meetingGen) return;
     const st = llamaState();
-    if (st === 'ready') { backend = 'llama'; backupSettled('llama'); return; }
+    if (st === 'ready') {
+        backend = 'llama'; backupSettled('llama');
+        setLlamaCrashHandler(() => { void restartLlama(env, gen); });
+        return;
+    }
     if (st !== 'unavailable' && st !== 'down') return;   // loading/warming/off cannot follow a settled start; leave the backend as it is
     const why = llamaWhy() || st;
     await stopLlama();

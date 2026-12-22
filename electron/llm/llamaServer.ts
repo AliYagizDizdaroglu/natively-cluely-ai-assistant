@@ -189,7 +189,7 @@ export interface LlamaDeps {
     sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
     log: (msg: string) => void;
     isAlive: (pid: number) => boolean;
-    fs: Pick<typeof fs, 'existsSync' | 'readFileSync' | 'writeFileSync' | 'unlinkSync' | 'mkdirSync' | 'openSync' | 'closeSync'>;
+    fs: Pick<typeof fs, 'existsSync' | 'readFileSync' | 'writeFileSync' | 'unlinkSync' | 'mkdirSync' | 'openSync' | 'closeSync' | 'renameSync'>;
     spawn: (file: string, args: string[], opts: Record<string, unknown>) => ChildLike;
     /** Async process runner: stdout, rejects on a non-zero exit, a spawn failure or the timeout. */
     run: (file: string, args: string[], timeoutMs: number) => Promise<string>;
@@ -252,8 +252,11 @@ const setState = (s: LlamaState) => { state = s; };
 let why = '';
 export const llamaState = (): LlamaState => state;
 export const llamaWhy = (): string => why;
+/** Called once when a READY server exits by itself (not on a stop or quit, nor during the load or warm-up). qwenFallback sets it per meeting. */
+let onCrash: (() => void) | null = null;
+export const setLlamaCrashHandler = (cb: () => void): void => { onCrash = cb; };
 /** Test hook: the module state. */
-export function resetLlamaForTest(): void { why = ''; state = 'off'; session = null; starting = null; startupCleanup = null; stopping = null; prevRun = null; }
+export function resetLlamaForTest(): void { why = ''; state = 'off'; session = null; starting = null; startupCleanup = null; stopping = null; prevRun = null; onCrash = null; }
 
 const merge = (partial?: Partial<LlamaDeps>): LlamaDeps => ({ ...defaultLlamaDeps(), ...partial });
 const errMsg = (e: unknown) => String((e as Error)?.message ?? e).slice(0, 160);
@@ -408,7 +411,11 @@ async function runStart(env: NodeJS.ProcessEnv, d: LlamaDeps, myGen: number): Pr
     });
     child.on('exit', (code: number | null) => {
         if (s.stopping || s.exited) return;
+        const wasReady = state === 'ready';
         s.exited = true; setState('down'); d.log(`exited code=${code}`);
+        if (!wasReady) return;
+        try { d.fs.renameSync(cfg.logFile, `${cfg.logFile}.crash`); } catch { /* evidence only */ }   // the next start truncates the log
+        const cb = onCrash; onCrash = null; cb?.();   // one-shot: one restart per meeting
     });
     if (s.pid !== undefined) {
         d.log(`spawned pid=${s.pid}`);
