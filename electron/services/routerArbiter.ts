@@ -25,6 +25,7 @@ export interface ArbiterDeps {
   addHistory(text: string, question?: string): void;
   diag(line: string): void;                        // [Router] decision/dispatch lines
   capture(line: string): void;                     // [RouterAnswer] lines
+  liveLabel?: string;                              // the answer source label of a Live answer; LIVE_LABEL when absent
 }
 export const LIVE_LABEL = 'gemini-3.8-live';
 
@@ -251,7 +252,7 @@ export class RouterArbiter {
 
   private startLive(t: Turn): void {
     t.mode = 'live'; t.live.phase = 'streaming';
-    this.emit(t, { ch: 'source', label: LIVE_LABEL, turnId: t.id });
+    this.emit(t, { ch: 'source', label: this.deps.liveLabel ?? LIVE_LABEL, turnId: t.id });
     t.live.capTimer = this.deps.setTimer(() => this.onCap(t), Math.max(0, t.q + CAP_MS - this.deps.now()));
     this.pumpLive(t);
   }

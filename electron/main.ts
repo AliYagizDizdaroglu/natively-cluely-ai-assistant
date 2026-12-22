@@ -161,7 +161,7 @@ import { MicrophoneCapture } from "./audio/MicrophoneCapture"
 import { GoogleSTT } from "./audio/GoogleSTT"
 import { RestSTT } from "./audio/RestSTT"
 import { GeminiLiveRouter } from "./audio/GeminiLiveRouter"
-import { LiveRouterSession } from "./audio/LiveRouterSession"
+import { LiveRouterSession, readRouterModel } from "./audio/LiveRouterSession"
 import { RouterArbiter, type Outbound } from "./services/routerArbiter"
 import { createRouterWiring } from "./services/routerWiring"
 import { routerDiag } from "./services/routerDiag"
@@ -988,6 +988,8 @@ export class AppState {
   // NATIVELY_LIVE_ROUTER=0 turns all of it off.
   private readonly routerEnabled = process.env.NATIVELY_LIVE_ROUTER !== '0';
   private routerSession: LiveRouterSession | null = null;
+  // Which Live model routes (and labels its answers). An unknown value throws here, at start-up.
+  private readonly routerModel = readRouterModel(process.env.NATIVELY_LIVE_ROUTER_MODEL);
   private earFailedOver = false;          // Task 11: the ear moved 3.1 -> 2.5 once this meeting; reset in endMeeting, no fail-back
   private earOverrideLogged = false;      // the NATIVELY_LIVE_MODEL "failover disabled" line is written once per process
   private earSilence: EarSilenceWatch | null = null;   // bundle-1 SPEC 5: silent-listener watch, one per ear instance, router flag on only
@@ -2537,6 +2539,7 @@ export class AppState {
     const s = new LiveRouterSession({
       getApiKey: () => CredentialsManager.getInstance().getGeminiApiKey() || process.env.GEMINI_API_KEY,
       getContext: () => { try { return this.knowledgeOrchestrator?.getRouterProfileSummary?.() ?? ''; } catch { return ''; } },
+      model: this.routerModel.model,
       log: routerDiag,
     });
     s.on('state', (e: { up: boolean; at: number }) => this.routerWiring.onRouterState(e.up, e.at));
@@ -2788,9 +2791,12 @@ export class AppState {
       setTimer: (fn, ms) => setTimeout(fn, ms), clearTimer: (h) => clearTimeout(h as NodeJS.Timeout),
       send, addHistory: (text, q) => this.intelligenceManager.addAssistantMessage(text, q),
       diag: routerDiag, capture: (line) => console.log(line),
+      liveLabel: this.routerModel.model,
     })
     this.routerWiring = createRouterWiring({ arbiter: this.routerArbiter, now: Date.now, speechEnd: () => this.turn.speechEnd(), currentTurnId: () => this.turn.snapshot().id, diag: routerDiag })
     console.log(`[Router] flag NATIVELY_LIVE_ROUTER=${this.routerEnabled ? 'on' : 'off'}`)
+    // Logged only when the variable is set: unset, the log is what it was before the switch.
+    if (this.routerModel.source === 'env') console.log(`[Main] live router model: ${this.routerModel.model} (env)`)
     // Flag on: the engine hands each turn's history text to the arbiter, which adds it to the session only when its turn shows the pipeline answer.
     if (this.routerEnabled) this.intelligenceManager.setTurnHistorySink((turnId, text, q) => this.routerArbiter.forward({ ch: 'history', turnId, text, question: q }))
 

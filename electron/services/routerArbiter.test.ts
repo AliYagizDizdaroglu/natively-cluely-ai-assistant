@@ -1,10 +1,11 @@
 import { describe, it, expect } from 'vitest';
 import { RouterArbiter, LIVE_LABEL, type ArbiterDeps, type Outbound, type PipelineIn, type RouterTurnIn } from './routerArbiter';
+import { LiveRouterSession } from '../audio/LiveRouterSession';
 
 const Q = 10_000;
 
 /** Fake clock with timers (no vitest fake timers, so no afterEach reset is needed: M6). */
-function harness(enabled = true) {
+function harness(enabled = true, liveLabel?: string) {
   let now = 0;
   let n = 0;
   const timers: { at: number; n: number; fn: () => void; dead: boolean }[] = [];
@@ -22,6 +23,7 @@ function harness(enabled = true) {
     addHistory: (text, question) => { history.push({ text, question }); },
     diag: (l) => { diag.push(l); },
     capture: (l) => { capture.push(l); },
+    ...(liveLabel ? { liveLabel } : {}),
   };
   const a = new RouterArbiter(deps);
   /** Move the clock to an absolute time, running due timers in order. */
@@ -952,5 +954,49 @@ describe('RouterArbiter: G1 a long dispatched question always goes to the pipeli
     h.a.forward(tok(1, 'Pipe ')); h.a.forward(fin(1, 'Pipe')); h.a.forward(end(1));
     expect(sigs(h)).toEqual(['tok:Pipe |pipeline@1', 'fin:Pipe|pipeline@1']);
     expect(one(h)).toMatchObject({ route: 'hard', reason: 'garbled-hard', shown: 'pipeline' });
+  });
+});
+
+describe('RouterArbiter with a real gemini-4-live session (tool mode)', () => {
+  async function wire() {
+    const h = harness(true, 'gemini-4-live');
+    let now = 0; let cbs: any;
+    const s = new LiveRouterSession({
+      getApiKey: () => 'k', getContext: () => '', model: 'gemini-4-live', log: () => {}, now: () => now,
+      connectFn: async (p: any) => { cbs = p.callbacks; return { sendRealtimeInput: () => {}, sendToolResponse: () => {}, close: () => {} }; },
+    });
+    s.on('turn', (e) => h.a.routerTurn(e));
+    await s.start();
+    cbs.onmessage({ setupComplete: {} });
+    h.go(Q - 4000); h.a.setRouterUp(true, 0); h.a.turnOpened(1, Q - 4000);
+    const call = (at: number, name: string, text?: string) => { now = at; h.go(at); cbs.onmessage({ toolCall: { functionCalls: [{ id: 'x', name, ...(text ? { args: { text } } : {}) }] } }); };
+    return { h, s, call };
+  }
+
+  it('show_answer shows the whole text under the 4 Live label', async () => {
+    const { h, s, call } = await wire();
+    const answer = 'A mutex is a lock that only one thread can hold at a time.';
+    call(Q - 500, 'show_answer', answer);
+    dispatch(h);
+    expect(sigs(h)).toEqual(['src:gemini-4-live@1', `tok:${answer}|live@1`, `fin:${answer}|live@1`]);
+    s.stop();
+  });
+
+  it('an early answer then hand_off before the dispatch goes to the pipeline', async () => {
+    const { h, s, call } = await wire();
+    call(Q - 2000, 'show_answer', 'An early answer to half a question.');
+    call(Q - 500, 'hand_off');
+    dispatch(h);
+    h.a.forward(tok(1, 'Pipeline'));
+    expect(sigs(h)).toEqual(['tok:Pipeline|pipeline@1']);
+    s.stop();
+  });
+
+  it('without the dep the label is today\'s', () => {
+    const h = boot();
+    h.a.routerTurn(rt(1, words(10), Q - 500, done(Q - 400)));
+    dispatch(h);
+    expect(sigs(h)[0]).toBe('src:gemini-3.8-live@1');
+    expect(LIVE_LABEL).toBe('gemini-3.8-live');
   });
 });

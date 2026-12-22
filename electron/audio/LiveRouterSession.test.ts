@@ -7,9 +7,12 @@ import {
   INSTRUCTION_SHA256,
   BLOCK_B_SHA256,
   buildRouterSystem,
+  ROUTER4_MODEL,
+  ROUTER4_INSTRUCTION_SHA256,
+  readRouterModel,
   type RouterTurnEvent,
 } from './LiveRouterSession';
-import { ROUTER_INSTRUCTION, ROUTER_BLOCK_B } from './routerInstruction';
+import { ROUTER_INSTRUCTION, ROUTER_BLOCK_B, ROUTER4_INSTRUCTION } from './routerInstruction';
 import type { LiveConnectFn } from './GeminiLiveRouter';
 
 const sha12 = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 12);
@@ -512,5 +515,362 @@ describe('bundle-1 drillDrop (fault drill router-drop)', () => {
     expect(h.logs).toContain('[Drill] router-drop skipped: router already down');
     expect(h.logs).not.toContain('[Drill] router-drop');
     expect(h.logs.some((l) => l.includes('session close'))).toBe(false);
+  });
+});
+// Design 2026-12-22 (live4-router): the switch NATIVELY_LIVE_ROUTER_MODEL. With it unset the config and the log lines are today's.
+describe('readRouterModel (NATIVELY_LIVE_ROUTER_MODEL)', () => {
+  it('unset is the default, both model names are accepted', () => {
+    expect(readRouterModel(undefined)).toEqual({ model: 'gemini-3.8-live', source: 'default' });
+    expect(readRouterModel('gemini-3.8-live')).toEqual({ model: 'gemini-3.8-live', source: 'env' });
+    expect(readRouterModel('gemini-4-live')).toEqual({ model: 'gemini-4-live', source: 'env' });
+    expect(ROUTER4_MODEL).toBe('gemini-4-live');
+  });
+  it.each(['', 'gemini-4', 'GEMINI-4-LIVE', ' gemini-4-live', '1'])('%j throws naming the variable and the allowed values', (v) => {
+    expect(() => readRouterModel(v)).toThrow(/NATIVELY_LIVE_ROUTER_MODEL.*gemini-3\.8-live.*gemini-4-live/);
+  });
+});
+
+describe('the default model is unchanged by the switch', () => {
+  it('sends exactly today\'s config and logs exactly today\'s lines; tool calls are ignored and nothing rotates', async () => {
+    const h = harness({ context: 'CTX' });
+    await h.s.start(); h.clock.t = 1100; h.up(0);
+    const p = h.conns[0].params;
+    expect(Object.keys(p)).toEqual(['apiKey', 'model', 'config', 'callbacks']);
+    expect(JSON.stringify(p.config)).toBe(JSON.stringify({
+      responseModalities: ['AUDIO'],
+      systemInstruction: { parts: [{ text: `${ROUTER_INSTRUCTION}\n\nCTX\n\n${ROUTER_BLOCK_B}` }] },
+      inputAudioTranscription: {},
+      outputAudioTranscription: {},
+      contextWindowCompression: { slidingWindow: {} },
+    }));
+    h.cb(0).onmessage({ toolCall: { functionCalls: [{ id: 'a', name: 'show_answer', args: { text: 'x' } }] } });
+    h.cb(0).onmessage({ toolCallCancellation: { ids: ['a'] } });
+    expect(h.turns.length).toBe(0);
+    for (let i = 0; i < 7; i++) { h.text(0, 'word'); h.cb(0).onmessage({ serverContent: { turnComplete: true } }); }
+    expect(h.conns.length).toBe(1);
+    expect(h.logs).toEqual([
+      `[Router] session connect model=gemini-3.8-live block_sha12=e11c240063ea instruction_sha12=e29bf3810128 context_sha12=${sha12('CTX')} context_chars=3`,
+      '[Router] session up setup_ms=100',
+    ]);
+    h.s.stop();
+  });
+});
+
+describe('LiveRouterSession tool mode (gemini-4-live)', () => {
+  const show = (text: unknown) => ({ id: 'c', name: 'show_answer', args: { text } });
+  const handOff = { id: 'h', name: 'hand_off' };
+  function tool(o: Parameters<typeof harness>[0] = {}) {
+    const h = harness({ model: 'gemini-4-live', ...o });
+    const call = (i: number, ...calls: any[]) => h.cb(i).onmessage({ toolCall: { functionCalls: calls } });
+    const sc = (i: number, c: any) => h.cb(i).onmessage({ serverContent: c });
+    return { ...h, call, sc };
+  }
+  async function started(o: Parameters<typeof harness>[0] = {}) {
+    const h = tool(o);
+    await h.s.start(); h.up(0);
+    return h;
+  }
+  const flush = () => vi.advanceTimersByTimeAsync(0);
+
+  it('the config is today\'s plus the two blocking tools and VAD 800, the t10 prompt, no candidate context', async () => {
+    const h = await started({ context: 'Candidate: Ada.' });
+    const p = h.conns[0].params;
+    expect(p.model).toBe('gemini-4-live');
+    expect(createHash('sha256').update(ROUTER4_INSTRUCTION).digest('hex')).toBe(ROUTER4_INSTRUCTION_SHA256);
+    expect(p.config).toEqual({
+      responseModalities: ['AUDIO'],
+      systemInstruction: { parts: [{ text: ROUTER4_INSTRUCTION }] },
+      inputAudioTranscription: {},
+      outputAudioTranscription: {},
+      contextWindowCompression: { slidingWindow: {} },
+      tools: [{ functionDeclarations: [
+        { name: 'show_answer', description: 'Shows the text on the screen. The only way to reply.', parameters: { type: 'OBJECT', properties: { text: { type: 'STRING' } }, required: ['text'] } },
+        { name: 'hand_off', description: 'Gives the question to the expert. Use it for every question that is not easy.' },
+      ] }],
+      realtimeInputConfig: { automaticActivityDetection: { silenceDurationMs: 800 } },
+    });
+    expect(h.getContext).not.toHaveBeenCalled();
+    expect(h.logs).toContain(`[Router] session connect model=gemini-4-live block_sha12=- instruction_sha12=${ROUTER4_INSTRUCTION_SHA256.slice(0, 12)} context_sha12=${sha12('')} context_chars=0`);
+    h.s.stop();
+  });
+
+  it('refuses when the sha check failed', async () => {
+    const h = tool({ shasOk: false });
+    await h.s.start();
+    expect(h.conns.length).toBe(0);
+    expect(h.logs).toContain('[Router] session refused reason=sha-mismatch');
+  });
+
+  it('a show_answer call is one completed turn; no tool response is ever sent', async () => {
+    const respond = vi.fn();
+    const sent: any[] = [];
+    let cbs: any;
+    const h = tool({ connectFn: async (params: any) => { cbs = params.callbacks; return { sendRealtimeInput: (i: any) => sent.push(i), sendToolResponse: respond, close: () => {} }; } });
+    await h.s.start(); cbs.onmessage({ setupComplete: {} });
+    h.clock.t = 3000;
+    cbs.onmessage({ toolCall: { functionCalls: [show('A mutex is a lock.')] } });
+    expect(h.turns).toEqual([{ seq: 1, text: 'A mutex is a lock.', firstTextAt: 3000, completed: true, endKind: 'generationComplete', endedAt: 3000 }]);
+    expect(respond).not.toHaveBeenCalled();
+    h.s.stop();
+  });
+
+  it.each([
+    ['hand_off', handOff],
+    ['an unknown name', { id: 'u', name: 'search', args: { text: 'no' } }],
+    ['no args', { id: 'a', name: 'show_answer' }],
+    ['a missing text', { id: 'a', name: 'show_answer', args: {} }],
+    ['an empty text', { id: 'a', name: 'show_answer', args: { text: '  ' } }],
+    ['a non-string text', { id: 'a', name: 'show_answer', args: { text: 7 } }],
+  ])('%s is the turn "hard"', async (_n, call) => {
+    const h = await started();
+    h.call(0, call);
+    expect(h.turns).toMatchObject([{ seq: 1, text: 'hard', completed: true }]);
+    h.s.stop();
+  });
+
+  it('each later call is its own turn, in one message or in two', async () => {
+    const h = await started();
+    h.call(0, show('one'), handOff);
+    h.call(0, show('two'));
+    expect(h.turns.map((t) => [t.seq, t.text])).toEqual([[1, 'one'], [2, 'hard'], [3, 'two']]);
+    h.s.stop();
+  });
+
+  it('toolCallCancellation is only logged', async () => {
+    const h = await started();
+    h.call(0, show('one'));
+    h.cb(0).onmessage({ toolCallCancellation: { ids: ['c'] } });
+    expect(h.turns.length).toBe(1);
+    expect(h.logs).toContain('[Router] tool call cancelled');
+    h.s.stop();
+  });
+
+  it('speech is never shown: one hard turn, later pieces and tool calls ignored until the spoken turn ends', async () => {
+    const h = await started();
+    h.text(0, 'Well, secret words');
+    h.text(0, ' and more');
+    h.call(0, show('ignored'));
+    h.sc(0, { generationComplete: true });
+    h.text(0, ' tail');
+    h.call(0, show('ignored too'));
+    expect(h.turns).toMatchObject([{ seq: 1, text: 'hard', completed: true }]);
+    expect(h.logs.filter((l) => l.startsWith('[Router] spoke in tool mode'))).toEqual(['[Router] spoke in tool mode seq=1']);
+    expect(h.logs.some((l) => l.includes('secret'))).toBe(false);
+    h.sc(0, { turnComplete: true });
+    h.call(0, show('after'));
+    expect(h.turns.map((t) => t.text)).toEqual(['hard', 'after']);
+    h.s.stop();
+  });
+
+  it('interrupted speech ends the spoken turn: the next call is taken, no second event for the speech', async () => {
+    const h = await started();
+    h.text(0, 'Half');
+    h.sc(0, { interrupted: true });
+    h.call(0, show('next'));
+    expect(h.turns.map((t) => t.text)).toEqual(['hard', 'next']);
+    h.s.stop();
+  });
+
+  it('a close mid speech emits nothing more and the reconnected session takes calls', async () => {
+    const h = await started();
+    h.text(0, 'Half');
+    await flush();
+    h.cb(0).onclose({ code: 1006, reason: 'boom' });
+    expect(h.turns.length).toBe(1);
+    expect(h.s.isUp()).toBe(false);
+    expect(h.conns[1].closed).toBe(1); // the standby opened by the speech is dropped with it
+    await vi.advanceTimersByTimeAsync(300);
+    h.up(2);
+    h.call(2, show('back'));
+    expect(h.turns.map((t) => t.text)).toEqual(['hard', 'back']);
+    h.s.stop();
+  });
+
+  it('rotates after every 5th turn, make-before-break: up stays true, no state event, the old session serves until setupComplete', async () => {
+    const h = await started();
+    for (let i = 0; i < 4; i++) h.call(0, show(`a${i}`));
+    await flush();
+    expect(h.conns.length).toBe(1);
+    h.clock.t = 5000;
+    h.call(0, handOff);
+    await flush();
+    expect(h.conns.length).toBe(2);
+    expect(h.conns[1].params.config).toEqual(h.conns[0].params.config);
+    h.s.write(PCM, 16000);
+    expect([h.conns[0].sent.length, h.conns[1].sent.length, h.conns[0].closed]).toEqual([1, 0, 0]);
+    h.call(0, show('during')); // the old session still answers
+    expect(h.turns.length).toBe(6);
+    h.clock.t = 5400;
+    h.up(1);
+    expect(h.conns[0].closed).toBe(1);
+    expect(h.s.isUp()).toBe(true);
+    expect(h.states.length).toBe(1);
+    expect(h.logs).toContain('[Router] rotate reason=count setup_ms=400');
+    h.s.write(PCM, 16000);
+    expect([h.conns[0].sent.length, h.conns[1].sent.length]).toEqual([1, 1]);
+    // the old session is stale: nothing it says counts, its close reconnects nothing
+    h.call(0, show('late'));
+    h.text(0, 'late');
+    h.cb(0).onclose({ code: 1000, reason: 'bye' });
+    expect(h.turns.length).toBe(6);
+    expect(h.logs.filter((l) => l.startsWith('[Router] session close')).every((l) => l.includes('stale=yes'))).toBe(true);
+    // the count restarts on the new session
+    for (let i = 0; i < 4; i++) h.call(1, show(`b${i}`));
+    await flush();
+    expect(h.conns.length).toBe(2);
+    h.call(1, show('b4'));
+    await flush();
+    expect(h.conns.length).toBe(3);
+    h.s.stop();
+  });
+
+  it('the pad timer keeps running on the new session after a swap', async () => {
+    const h = await started();
+    for (let i = 0; i < 5; i++) h.call(0, show('x'));
+    await flush();
+    h.up(1);
+    for (let t = 0; t < 500; t += 100) { h.clock.t += 100; await vi.advanceTimersByTimeAsync(100); }
+    expect(h.conns[1].sent.length).toBeGreaterThan(0);
+    h.s.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('setupComplete before the connect promise resolves still swaps', async () => {
+    const conns: any[] = [];
+    const h = tool({ connectFn: async (params: any) => {
+      const rec: any = { params, closed: 0 }; conns.push(rec);
+      if (conns.length === 2) params.callbacks.onmessage({ setupComplete: {} });
+      return { sendRealtimeInput: () => {}, sendToolResponse: () => {}, close: () => { rec.closed++; } };
+    } });
+    await h.s.start(); conns[0].params.callbacks.onmessage({ setupComplete: {} });
+    for (let i = 0; i < 5; i++) conns[0].params.callbacks.onmessage({ toolCall: { functionCalls: [show('x')] } });
+    await flush();
+    expect(conns[0].closed).toBe(1);
+    expect(h.logs).toContain('[Router] rotate reason=count setup_ms=0');
+    h.s.stop();
+  });
+
+  it('a spoken turn rotates at once and does not wait for its end', async () => {
+    const h = await started();
+    h.text(0, 'Sure');
+    await flush();
+    expect(h.conns.length).toBe(2);
+    h.up(1);
+    expect(h.conns[0].closed).toBe(1);
+    expect(h.states.length).toBe(1);
+    expect(h.logs).toContain('[Router] rotate reason=spoke setup_ms=0');
+    h.call(1, show('ok')); // the spoken flag does not follow to the new session
+    expect(h.turns.map((t) => t.text)).toEqual(['hard', 'ok']);
+    h.s.stop();
+  });
+
+  it('a new spoken turn on the old session holds the swap until it ends', async () => {
+    const h = await started();
+    for (let i = 0; i < 5; i++) h.call(0, show('x'));
+    await flush();
+    h.text(0, 'Um');
+    h.up(1);
+    expect(h.conns[0].closed).toBe(0);
+    h.sc(0, { turnComplete: true });
+    expect(h.conns[0].closed).toBe(1);
+    expect(h.conns.length).toBe(2);
+    h.s.stop();
+  });
+
+  it('the hold on the swap is 5 s at most', async () => {
+    const h = await started();
+    for (let i = 0; i < 5; i++) h.call(0, show('x'));
+    await flush();
+    h.text(0, 'Um');
+    h.up(1);
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(h.conns[0].closed).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.conns[0].closed).toBe(1);
+    h.s.stop();
+  });
+
+  it.each([
+    ['a quota close', (h: any) => h.cb(1).onclose({ code: 1011, reason: 'You exceeded your current quota' }), 'reason=You exceeded your current quota quota=yes'],
+    ['goAway', (h: any) => h.cb(1).onmessage({ goAway: {} }), 'reason=goAway quota=no'],
+    ['no setupComplete in 10 s', (_h: any) => vi.advanceTimersByTimeAsync(10_000), 'reason=setup-timeout quota=no'],
+  ])('a failed standby (%s) keeps the old session, schedules no reconnect, and retries after the next turn', async (_n, fail, line) => {
+    const h = await started();
+    for (let i = 0; i < 5; i++) h.call(0, show('x'));
+    await flush();
+    await fail(h);
+    expect(h.logs).toContain(`[Router] rotate failed ${line}`);
+    await vi.advanceTimersByTimeAsync(70_000);
+    expect(h.conns.length).toBe(2);
+    expect([h.s.isUp(), h.states.length, h.conns[0].closed]).toEqual([true, 1, 0]);
+    expect(h.logs.some((l) => l.includes('stale=no') || l.includes('session reconnect'))).toBe(false);
+    h.call(0, show('next'));
+    await flush();
+    expect(h.conns.length).toBe(3);
+    h.up(2);
+    expect(h.conns[0].closed).toBe(1);
+    h.s.stop();
+  });
+
+  it('a standby whose connect throws is retried after the next turn', async () => {
+    let n = 0; let cbs: any;
+    const h = tool({ connectFn: async (params: any) => {
+      if (++n === 2) throw new Error('down');
+      if (n === 1) cbs = params.callbacks;
+      return { sendRealtimeInput: () => {}, sendToolResponse: () => {}, close: () => {} };
+    } });
+    await h.s.start(); cbs.onmessage({ setupComplete: {} });
+    for (let i = 0; i < 5; i++) cbs.onmessage({ toolCall: { functionCalls: [show('x')] } });
+    await flush();
+    expect(h.logs).toContain('[Router] rotate failed reason=down quota=no');
+    cbs.onmessage({ toolCall: { functionCalls: [show('y')] } });
+    await flush();
+    expect(n).toBe(3);
+    expect(h.s.isUp()).toBe(true);
+    h.s.stop();
+  });
+
+  it('stop() during a rotation closes both sessions and leaves no timer', async () => {
+    const h = await started();
+    for (let i = 0; i < 5; i++) h.call(0, show('x'));
+    await flush();
+    h.s.stop();
+    expect([h.conns[0].closed, h.conns[1].closed]).toEqual([1, 1]);
+    h.up(1);
+    h.call(1, show('late'));
+    expect(h.turns.length).toBe(5);
+    expect(h.s.isUp()).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a standby whose connect resolves after stop() is closed', async () => {
+    let n = 0; let closed = 0; let release!: () => void; let cbs: any;
+    const h = tool({ connectFn: async (params: any) => {
+      if (++n === 1) cbs = params.callbacks;
+      else await new Promise<void>((r) => { release = r; });
+      const mine = n;
+      return { sendRealtimeInput: () => {}, sendToolResponse: () => {}, close: () => { if (mine === 2) closed++; } };
+    } });
+    await h.s.start(); cbs.onmessage({ setupComplete: {} });
+    for (let i = 0; i < 5; i++) cbs.onmessage({ toolCall: { functionCalls: [show('x')] } });
+    h.s.stop();
+    release();
+    await flush();
+    expect(closed).toBe(1);
+  });
+
+  it('goAway on the active session during a rotation drops the standby and reconnects as today', async () => {
+    const h = await started();
+    for (let i = 0; i < 5; i++) h.call(0, show('x'));
+    await flush();
+    h.cb(0).onmessage({ goAway: {} });
+    expect([h.conns[0].closed, h.conns[1].closed, h.s.isUp()]).toEqual([1, 1, false]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(h.conns.length).toBe(3);
+    h.up(2);
+    h.call(2, show('y'));
+    await flush();
+    expect(h.conns.length).toBe(3); // the count restarted
+    h.s.stop();
   });
 });

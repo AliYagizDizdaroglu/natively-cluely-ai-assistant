@@ -72,3 +72,12 @@ describe('main.ts wiring: harness autostart shows the overlay', () => {
         expect(src.split("getWindowHelper().setWindowMode('overlay', true)").length - 1).toBe(1);
     });
 });
+
+describe('main.ts wiring: the live router model switch', () => {
+    it('is read once, goes to the session and the arbiter label, and is logged only when the variable is set', () => {
+        expect(count(/readRouterModel\(process\.env\.NATIVELY_LIVE_ROUTER_MODEL\)/)).toBe(1);
+        expect(src).toContain('model: this.routerModel.model,');
+        expect(src).toContain('liveLabel: this.routerModel.model,');
+        expect(src).toContain("if (this.routerModel.source === 'env') console.log(`[Main] live router model: ${this.routerModel.model} (env)`)");
+    });
+});
