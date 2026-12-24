@@ -69,6 +69,32 @@ describe('createEnergyVad', () => {
     });
 });
 
+// Noise above the -45 dBFS floor. Constant-level sine longer than 5 s reads as noise BY DESIGN, so no test here treats it as speech.
+describe('createEnergyVad in steady noise', () => {
+    it('steady noise from t=0 ends in voice-off, and speech over it still turns on and off', () => {
+        const vad = createEnergyVad({ sampleRate: RATE });
+        const t = run(vad, [pcm(12, -35), pcm(2, -20), pcm(2, -35)]);
+        expect(t.map((x) => x.speaking)).toEqual([true, false, true, false]);
+        expect(t[1].at).toBeLessThan(12000);
+        expect(t[2].at).toBe(12020);
+        expect(Math.abs(t[3].at - 14000)).toBeLessThanOrEqual(40);
+    });
+    it('steady noise that begins mid-stream, after speech and silence, also ends', () => {
+        const vad = createEnergyVad({ sampleRate: RATE });
+        const t = run(vad, [pcm(3, -50), pcm(1, -20), pcm(3, null), pcm(12, -35)]);
+        expect(t.map((x) => x.speaking)).toEqual([true, false, true, false]);
+        expect(t[3].at).toBeLessThan(19000);
+        expect(vad.speaking()).toBe(false);
+    });
+    it('30 s of pause-free speech with varying level gets no voice-off until it ends', () => {
+        const vad = createEnergyVad({ sampleRate: RATE });
+        const cycle = Buffer.concat([pcm(0.1, -20), pcm(0.1, -28), pcm(0.1, -35)]);
+        const t = run(vad, [pcm(1, null), ...Array<Buffer>(100).fill(cycle), pcm(1, null)]);
+        expect(t.map((x) => x.speaking)).toEqual([true, false]);
+        expect(t[1].at).toBeGreaterThan(30600);
+    });
+});
+
 const CLIP = 'C:/Users/sotka/OneDrive/Masaüstü/natively-cluely-ai-assistant/electron/test/golden/scenario50-tts-local/S1Q02.wav';
 describe.skipIf(!fs.existsSync(CLIP))('calibration on a golden clip (skipped where the clip is absent)', () => {
     it('reproduces the six known pauses of S1Q02 within ±120 ms', () => {
