@@ -1036,7 +1036,7 @@ export class AppState {
         log: (line) => console.log(line),
         stallMs: answerStallMs(),
         startStallMs: answerStartStallMs(),   // I1: no first token on ANY path (coding, Gemma, Ollama...) aborts the answer and frees the queue
-        onNoFirstToken: () => this.intelligenceManager.abortCurrentAnswer(),
+        onNoFirstToken: (turnId) => { this.intelligenceManager.abortCurrentAnswer(); this.turn.answerFailed(turnId, Date.now()); },
         typedHoldMaxMs: 60_000,   // above the slowest answer seen (36.6 s); see answerQueue.ts
       })
     : null;

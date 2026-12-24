@@ -73,7 +73,7 @@ describe('answer queue wiring in main.ts', () => {
 
     it('I1 the queue gets the no-first-token bound and the engine abort (any answer path)', () => {
         expect(main).toContain('startStallMs: answerStartStallMs(),');
-        expect(main).toContain('onNoFirstToken: () => this.intelligenceManager.abortCurrentAnswer(),');
+        expect(main).toContain('onNoFirstToken: (turnId) => { this.intelligenceManager.abortCurrentAnswer();');
     });
 
     it('m4 (review) the other manual modes hold the queue like a typed question and always release it', () => {

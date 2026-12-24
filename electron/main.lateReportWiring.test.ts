@@ -34,4 +34,7 @@ describe('main.ts late-report wiring: the answer due mark (F1)', () => {
         const unmarks = src.match(/this\.chipDeduper\.unmarkAnswered\(\w+\);\n\s*(?:if \(\w+(?:\.turnId)? != null\) )?this\.turn\.answerFailed\((?:d\.)?turnId, Date\.now\(\)\);/g) ?? [];
         expect(unmarks).toHaveLength((src.match(/this\.chipDeduper\.unmarkAnswered\(/g) ?? []).length);
     });
+    it('an answer aborted for no first token counts as failed, so a re-report of its question is not a late one', () => {
+        expect(src).toMatch(/onNoFirstToken: \(turnId\) => \{ this\.intelligenceManager\.abortCurrentAnswer\(\); this\.turn\.answerFailed\(turnId, Date\.now\(\)\); \},/);
+    });
 });
