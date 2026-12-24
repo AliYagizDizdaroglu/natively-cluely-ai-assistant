@@ -108,7 +108,7 @@ interface ElectronAPI {
   generateSuggestion: (context: string, lastQuestion: string) => Promise<{ suggestion: string }>
   getInputDevices: () => Promise<Array<{ id: string; name: string }>>
   getOutputDevices: () => Promise<Array<{ id: string; name: string }>>
-  reportOutputDeviceChange: (reason: 'default' | 'outputs') => Promise<void>
+  reportOutputDeviceChange: (reason: 'replug' | 'default' | 'outputs') => Promise<void>
   setRecognitionLanguage: (key: string) => Promise<{ success: boolean; error?: string }>
   getAiResponseLanguages: () => Promise<Array<{ label: string; code: string }>>
   setAiResponseLanguage: (language: string) => Promise<{ success: boolean; error?: string }>
@@ -701,7 +701,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
   getNativeAudioStatus: () => ipcRenderer.invoke("native-audio-status"),
   getInputDevices: () => ipcRenderer.invoke("get-input-devices"),
   getOutputDevices: () => ipcRenderer.invoke("get-output-devices"),
-  reportOutputDeviceChange: (reason: 'default' | 'outputs') => ipcRenderer.invoke("audio:output-devices-changed", reason),
+  reportOutputDeviceChange: (reason: 'replug' | 'default' | 'outputs') => ipcRenderer.invoke("audio:output-devices-changed", reason),
   setRecognitionLanguage: (key: string) => ipcRenderer.invoke("set-recognition-language", key),
   getAiResponseLanguages: () => ipcRenderer.invoke("get-ai-response-languages"),
   setAiResponseLanguage: (language: string) => ipcRenderer.invoke("set-ai-response-language", language),

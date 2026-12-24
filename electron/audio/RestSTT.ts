@@ -185,6 +185,15 @@ export class RestSTT extends EventEmitter {
     public setSampleRate(rate: number): void {
         if (this.sampleRate === rate) return;
         console.log(`[RestSTT] Updating sample rate to ${rate}Hz`);
+        // Audio still buffered (an upload was in flight) is at the old rate, and one upload carries one rate.
+        if (this.totalBufferedBytes) {
+            const old = Buffer.concat(this.chunks);
+            const frame = 2 * this.numChannels;
+            const out = Buffer.alloc(Math.floor(old.length / frame * rate / this.sampleRate) * frame);
+            for (let i = 0; i < out.length; i += frame) old.copy(out, i, Math.floor(i / frame * this.sampleRate / rate) * frame);
+            this.chunks = [out];
+            this.totalBufferedBytes = out.length;
+        }
         this.sampleRate = rate;
     }
 

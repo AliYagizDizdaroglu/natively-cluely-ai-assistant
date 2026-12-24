@@ -112,6 +112,11 @@ export class AudioTrackWriter {
         this.place({ s, zero, atMs });
     }
 
+    /** The capture is about to restart: pad whatever hole the next chunk leaves, not only one over GAP_ALWAYS_PAD_MS. */
+    markGap(): void {
+        this.carrying = true;
+    }
+
     /** Puts one 16 kHz chunk on the timeline. */
     private place({ s, zero, atMs }: Held): void {
         const n = s.length / 2;

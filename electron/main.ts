@@ -1930,6 +1930,7 @@ export class AppState {
     }
     this.interviewerVad = null;
     this.googleSTT?.notifySpeechEnded?.();   // a batching STT sends what it holds while the rate is still the old one
+    this.interviewArchive?.markGap('interviewer');   // pad the hole at the next chunk, also when it is under 2 s
     this.systemAudioCapture?.restart();   // a changed rate arrives as 'sample_rate_changed' before the first chunk
   }
 
@@ -1937,13 +1938,14 @@ export class AppState {
     chosenId: () => this._lastRequestedOutputDeviceId,
     listOutputIds: () => AudioDevices.getOutputDevices().map(d => d.id),
     recoveryPending: () => this._systemAudioRecoveryInProgress,
+    resetRecoveryBudget: () => { this._systemAudioRecoveryAttempts = 0; },
     restart: () => this.restartSystemCapture(),
     log: line => console.log(line),
   });
 
   /** The overlay saw the default output or the set of outputs change. */
   public onOutputDevicesChanged(reason: unknown): void {
-    if (reason !== 'default' && reason !== 'outputs') {
+    if (reason !== 'replug' && reason !== 'default' && reason !== 'outputs') {
       console.warn('[AudioRecovery] refused an output-device report with an unknown reason');
       return;
     }

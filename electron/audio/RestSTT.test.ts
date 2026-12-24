@@ -67,3 +67,17 @@ describe('RestSTT speechEndedAt stamping', () => {
         stt.stop();
     });
 });
+
+describe('RestSTT sample-rate change with audio still buffered', () => {
+    it('converts what is buffered to the new rate, keeping its duration', async () => {
+        const stt = new RestSTT('groq', 'test-key');
+        stt.setSampleRate(48000);
+        stt.start();
+        stt.write(nonSilentPcm(96000));          // 1 s at 48 kHz
+        stt.setSampleRate(16000);
+        const upload = vi.spyOn(stt as any, 'uploadAudio').mockResolvedValue('');
+        stt.finalize();
+        expect((upload.mock.calls[0][0] as Buffer).length).toBe(44 + 32000);
+        stt.stop();
+    });
+});

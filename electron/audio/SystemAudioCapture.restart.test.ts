@@ -5,10 +5,10 @@ const native = vi.hoisted(() => ({ rate: 48000, instances: [] as any[] }));
 vi.mock('./nativeModuleLoader', () => ({
     loadNativeModule: () => ({
         SystemAudioCapture: class {
-            rate = 48000; running = false; stops = 0; onData: any;
+            rate = 48000; running = false; stops = 0; onData: any; onEnded: any;
             constructor() { native.instances.push(this); }
             getSampleRate() { return this.rate; }
-            start(cb: any) { if (this.running) throw new Error('Capture already running'); this.running = true; this.onData = cb; }
+            start(cb: any, ended: any) { if (this.running) throw new Error('Capture already running'); this.running = true; this.onData = cb; this.onEnded = ended; }
             stop() { this.stops++; this.running = false; }
             deliver() { this.rate = native.rate; this.onData(null, Buffer.alloc(4, 1)); }
         },
@@ -30,7 +30,12 @@ function setup() {
 
 describe('SystemAudioCapture.restart', () => {
     beforeEach(() => { vi.useFakeTimers(); native.rate = 48000; native.instances.length = 0; });
-    afterEach(() => vi.useRealTimers());
+    afterEach(() => {
+        const last = new SystemAudioCapture();   // drain the module's old-capture list between tests
+        last.stop();
+        vi.runAllTimers();
+        vi.useRealTimers();
+    });
 
     it('announces the new device\'s rate before its first chunk, even though the chunk handlers read the rate first', () => {
         const s = setup();
@@ -77,5 +82,63 @@ describe('SystemAudioCapture.restart', () => {
         s.native().deliver();
         expect(s.errors).toEqual([]);
         expect(s.events).toContain('data at 48000');
+    });
+
+    it('opens a new native object at once and does not stop the old one, whose stop blocks the main process', () => {
+        const s = setup();
+        s.capture.start();
+        const old = s.native();
+        s.capture.restart();
+        expect(native.instances.length).toBe(2);
+        expect(old.stops).toBe(0);
+        expect(s.native().running).toBe(true);
+    });
+
+    it('never lets an old stream feed again, neither audio nor speech-ended', () => {
+        const s = setup();
+        let ended = 0;
+        s.capture.on('speech_ended', () => ended++);
+        s.capture.start();
+        const old = s.native();
+        s.capture.restart();
+        s.native().deliver();
+        s.events.length = 0;
+        old.deliver();               // the old device became active again
+        old.onEnded(null, true);
+        expect(s.events).toEqual([]);
+        expect(ended).toBe(0);
+        s.native().onEnded(null, true);
+        expect(ended).toBe(1);
+    });
+
+    it('stops the old objects only after Stop, one at a time with a gap, so their blocks do not add up', () => {
+        const s = setup();
+        s.capture.start();
+        s.capture.restart();
+        s.capture.restart();
+        const [a, b, current] = native.instances;
+        vi.advanceTimersByTime(60_000);
+        expect([a.stops, b.stops]).toEqual([0, 0]);
+        s.capture.stop();
+        expect([a.stops, b.stops, current.stops]).toEqual([0, 0, 1]);
+        vi.advanceTimersByTime(2000);
+        expect([a.stops, b.stops]).toEqual([1, 0]);
+        vi.advanceTimersByTime(2000);
+        expect([a.stops, b.stops]).toEqual([1, 1]);
+    });
+
+    it('destroy releases them too, and a capture that starts first puts the release off', () => {
+        const s = setup();
+        s.capture.start();
+        s.capture.restart();
+        const old = native.instances[0];
+        s.capture.destroy();
+        const next = new SystemAudioCapture();
+        next.start();
+        vi.advanceTimersByTime(60_000);
+        expect(old.stops).toBe(0);
+        next.stop();
+        vi.advanceTimersByTime(2000);
+        expect(old.stops).toBe(1);
     });
 });

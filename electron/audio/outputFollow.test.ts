@@ -5,14 +5,16 @@ function setup(opts: { chosen?: string; outputs?: string[] } = {}) {
     const state = { chosen: opts.chosen, outputs: opts.outputs ?? ['A', 'B'], recovery: false };
     const restart = vi.fn();
     const log = vi.fn();
+    const resetRecoveryBudget = vi.fn();
     const f = new OutputFollow({
         chosenId: () => state.chosen,
         listOutputIds: () => state.outputs,
         recoveryPending: () => state.recovery,
+        resetRecoveryBudget,
         restart,
         log,
     });
-    return { f, state, restart, log };
+    return { f, state, restart, log, resetRecoveryBudget };
 }
 
 describe('OutputFollow', () => {
@@ -80,6 +82,24 @@ describe('OutputFollow', () => {
         state.outputs = ['A', 'B', 'C'];
         f.changed('outputs');
         expect(restart).toHaveBeenCalledTimes(2);
+    });
+
+    it('a replug restarts even while the chosen device is present', () => {
+        const { f, restart, log } = setup({ chosen: 'B' });
+        f.arm();
+        f.changed('replug');
+        expect(restart).toHaveBeenCalledTimes(1);
+        expect(log.mock.calls).toEqual([['[AudioRecovery] output device changed (device replugged) -> capture restarted']]);
+    });
+
+    it('gives the error recovery a fresh budget before the restart, and only for a change it acts on', () => {
+        const { f, restart, resetRecoveryBudget } = setup();
+        f.arm();
+        f.changed('outputs');
+        expect(resetRecoveryBudget).not.toHaveBeenCalled();
+        f.changed('default');
+        expect(resetRecoveryBudget).toHaveBeenCalledTimes(1);
+        expect(resetRecoveryBudget.mock.invocationCallOrder[0]).toBeLessThan(restart.mock.invocationCallOrder[0]);
     });
 
     it('leaves the restart to an error recovery that is still waiting', () => {

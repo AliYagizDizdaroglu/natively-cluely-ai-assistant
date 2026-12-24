@@ -293,3 +293,18 @@ describe('AudioTrackWriter', () => {
         void w.abandon();
     });
 });
+
+describe('AudioTrackWriter.markGap', () => {
+    it('pads a marked hole under 2 s at the next chunk, so what follows stays on the clock', async () => {
+        const file = newFile();
+        const w = new AudioTrackWriter(file, START, realStream, label);
+        for (let t = 20; t <= 1000; t += 20) w.write(c48(1000), 48000, START + t);
+        w.markGap();
+        w.write(c48(1000), 48000, START + 2200);
+        await w.close(2200);
+        expect(sec(file)).toBeCloseTo(2.2, 2);
+        const { samples } = readWav(file);
+        expect(samples[1500 * 16]).toBe(0);
+        expect(samples[2190 * 16]).not.toBe(0);
+    });
+});

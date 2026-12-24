@@ -65,6 +65,30 @@ describe('watchOutputDevices', () => {
         expect(report).not.toHaveBeenCalled();
     });
 
+    it.each([
+        ['the default switches away and back', [out('default', 'g2', 'Default - B'), ...base.slice(1)]],
+        ['an output drops and returns', [base[0], base[1], base[2]]],
+    ])('reports "replug" when %s inside the debounce', async (_, during) => {
+        const { media, report } = await setup();
+        media.change(during);
+        await vi.advanceTimersByTimeAsync(600);
+        media.change(base);
+        await vi.advanceTimersByTimeAsync(1100);
+        expect(report.mock.calls).toEqual([['replug']]);
+        media.change(base);
+        await vi.advanceTimersByTimeAsync(1100);
+        expect(report).toHaveBeenCalledTimes(1);
+    });
+
+    it('a default change that passes through a state without a default is still "default"', async () => {
+        const { media, report } = await setup();
+        media.change(base.slice(1));
+        await vi.advanceTimersByTimeAsync(300);
+        media.change([out('default', 'g2', 'Default - B'), ...base.slice(1)]);
+        await vi.advanceTimersByTimeAsync(1100);
+        expect(report.mock.calls).toEqual([['default']]);
+    });
+
     it('stops listening and cancels a pending report on cleanup', async () => {
         const { media, report, stop } = await setup();
         media.change([...base, out('c')]);

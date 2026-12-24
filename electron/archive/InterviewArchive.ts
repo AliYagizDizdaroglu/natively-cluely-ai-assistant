@@ -388,6 +388,10 @@ export class InterviewArchive implements MeetingLifecycleListener {
         setPromptArchiveSink(null);
     }
 
+    markGap(track: Track): void {
+        this.open?.tracks[track].markGap();
+    }
+
     writeAudio(track: Track, chunk: Buffer, sampleRate: number): void {
         if (this.captureErrors.size) this.captureErrors.delete(track);
         const r = this.open;

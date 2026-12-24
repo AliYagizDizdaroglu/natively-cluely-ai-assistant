@@ -21,12 +21,19 @@ describe('main.ts: the capture follows the output device', () => {
         const restart = between('private restartSystemCapture(', '\n  }');
         expect(restart).toContain('this.turn.speech(false, ');
         expect(restart).toContain('this.interviewerVad = null;');
+        expect(restart).toContain('this.googleSTT?.notifyVoice?.(false);');
+        expect(restart).toContain("this.interviewArchive?.markGap('interviewer');");
         expect(restart).toMatch(/notifySpeechEnded\?\.\(\);[\s\S]*this\.systemAudioCapture\?\.restart\(\);/);
     });
-    it('the error recovery uses it, not after the meeting has ended, and a device change spends none of its budget', () => {
+    it('every system-capture path forwards a changed rate to the STT', () => {
+        const handlers = src.split("this.systemAudioCapture.on('sample_rate_changed'").slice(1);
+        expect(handlers).toHaveLength(3);
+        for (const h of handlers) expect(h.slice(0, h.indexOf('});'))).toContain('this.googleSTT?.setSampleRate(rate);');
+    });
+    it('the error recovery uses it, not after the meeting has ended; a device change resets its budget', () => {
         const recovery = between('private setupAudioRecoveryHandler(', 'private _micRecoveryInProgress');
         expect(recovery).toMatch(/if \(!this\.outputFollow\.isArmed\(\)\) return;[^\n]*(\s+\/\/[^\n]*)*\s+this\.restartSystemCapture\(\);/);
-        expect(between('private outputFollow', '\n  });')).not.toContain('_systemAudioRecoveryAttempts');
+        expect(between('private outputFollow', '\n  });')).toContain('resetRecoveryBudget: () => { this._systemAudioRecoveryAttempts = 0; },');
     });
     it('the report reaches main from the overlay, the one window that lives as long as a meeting', () => {
         expect(read('ipcHandlers.ts')).toContain('safeHandle("audio:output-devices-changed"');

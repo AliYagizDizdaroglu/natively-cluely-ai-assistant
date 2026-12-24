@@ -3,10 +3,14 @@
  * capture is on. An explicitly chosen output that is present holds the capture: a default change does not restart it.
  * Without one (or while it is unplugged) the capture follows the default. No delay here: the renderer debounces.
  */
+/** 'replug': an output or the default left and returned, so the open stream may be dead although nothing differs. */
+export type OutputChange = 'replug' | 'default' | 'outputs';
+
 export interface OutputFollowDeps {
     chosenId(): string | undefined;   // the saved native device id, if the user picked one
     listOutputIds(): string[];
     recoveryPending(): boolean;       // an error recovery is waiting to restart the capture anyway
+    resetRecoveryBudget(): void;      // a real device change: a new device that is slow to open must not find it used up
     restart(): void;
     log(line: string): void;
 }
@@ -27,10 +31,11 @@ export class OutputFollow {
 
     isArmed(): boolean { return this.armed; }
 
-    changed(reason: 'default' | 'outputs'): void {
+    changed(reason: OutputChange): void {
         if (!this.armed) return;
         const why = this.why(reason);
         if (!why) return;
+        this.deps.resetRecoveryBudget();   // before the restart, whose start() can raise 'error' at once
         const pending = this.deps.recoveryPending();
         if (!pending) this.deps.restart();
         this.deps.log(`[AudioRecovery] output device changed (${why}) -> ${pending ? 'left to the pending recovery restart' : 'capture restarted'}`);
@@ -42,14 +47,15 @@ export class OutputFollow {
         return id && id !== 'default' && id !== 'sck' ? id : undefined;
     }
 
-    private why(reason: 'default' | 'outputs'): string | null {
+    private why(reason: OutputChange): string | null {
         const chosen = this.chosen();
         if (chosen) {
             const was = this.chosenPresent;
             this.chosenPresent = this.deps.listOutputIds().includes(chosen);
             if (this.chosenPresent !== was) return was ? 'chosen device gone' : 'chosen device back';
-            if (was) return null;
+            if (was && reason !== 'replug') return null;
         }
+        if (reason === 'replug') return 'device replugged';
         return reason === 'default' ? 'default changed' : null;
     }
 }

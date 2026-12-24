@@ -6,6 +6,29 @@ import { loadNativeModule } from './nativeModuleLoader';
 const NativeModule: any = loadNativeModule();
 const { SystemAudioCapture: RustAudioCapture } = NativeModule || {};
 
+/**
+ * Native objects a restart() replaced. native stop() joins a thread that can sit 3 s in an event wait, blocking the main
+ * process, so it is not called during a meeting. They stay referenced (the native Drop would join too, at garbage
+ * collection) and are stopped after Stop, one per RELEASE_GAP_MS. Module-wide: any capture that starts puts it off.
+ */
+const retired: any[] = [];
+const RELEASE_GAP_MS = 2000;
+let releaseTimer: NodeJS.Timeout | null = null;
+
+function releaseRetired(): void {
+    if (releaseTimer || !retired.length) return;
+    releaseTimer = setTimeout(() => {
+        releaseTimer = null;
+        try { retired.shift()?.stop(); } catch (e) { console.error('[SystemAudioCapture] Error stopping:', e); }
+        releaseRetired();
+    }, RELEASE_GAP_MS);
+}
+
+function postponeRelease(): void {
+    if (releaseTimer) clearTimeout(releaseTimer);
+    releaseTimer = null;
+}
+
 export class SystemAudioCapture extends EventEmitter {
     private isRecording: boolean = false;
     private deviceId: string | null = null;
@@ -61,16 +84,23 @@ export class SystemAudioCapture extends EventEmitter {
     }
 
     /**
-     * Stop and start on the same native object, which opens the current device. Also after a stream error, which leaves
-     * the native side "running": without the extra stop, start() would fail with "Capture already running".
+     * Start a new native object, which opens the current device, without stopping the old one first (see `retired`).
+     * The generation moves at once, so the old stream is ignored even if its device becomes active again.
      */
     public restart(): void {
-        if (this.isRecording) {
-            this.stop();
-        } else {
-            try { this.monitor?.stop(); } catch (e) { console.error('[SystemAudioCapture] Error stopping:', e); }
+        if (this.monitor) {
+            this.clearSampleRatePolls();
+            this.generation++;
+            retired.push(this.monitor);
+            this.monitor = null;
+            this.isRecording = false;
         }
         this.start();
+    }
+
+    private clearSampleRatePolls(): void {
+        for (const t of this.sampleRatePollTimers) clearTimeout(t);
+        this.sampleRatePollTimers = [];
     }
 
     /**
@@ -78,6 +108,7 @@ export class SystemAudioCapture extends EventEmitter {
      */
     public start(): void {
         if (this.isRecording) return;
+        postponeRelease();
 
         if (!RustAudioCapture) {
             console.error('[SystemAudioCapture] Cannot start: Rust module missing');
@@ -125,6 +156,7 @@ export class SystemAudioCapture extends EventEmitter {
             }, (err: Error | null, _ended: boolean) => {
                 // Speech-ended callback from Rust SilenceSuppressor.
                 // _ended is always `true` when fired (Rust only invokes on speech→silence transition).
+                if (generation !== this.generation) return;
                 if (err) {
                     console.error('[SystemAudioCapture] Speech ended callback error:', err);
                     return;
@@ -159,12 +191,12 @@ export class SystemAudioCapture extends EventEmitter {
      * Stop capturing
      */
     public stop(): void {
+        releaseRetired();   // the meeting is over (or a start() follows at once and puts it off)
         if (!this.isRecording) return;
 
         // Cancel pending sample-rate polls before nulling the monitor to prevent
         // stale timers from reading a null or re-created monitor on the next start().
-        for (const t of this.sampleRatePollTimers) clearTimeout(t);
-        this.sampleRatePollTimers = [];
+        this.clearSampleRatePolls();
 
         console.log('[SystemAudioCapture] Stopping capture...');
         try {
