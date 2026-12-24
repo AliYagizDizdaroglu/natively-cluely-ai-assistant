@@ -90,6 +90,20 @@ export function staleDrop(
     return { tick: false };
 }
 
+/** D1: true = a source=live detection is a late report of an answered question (InterviewerTurn.lateReport); logged, and main drops it. */
+export function lateReportDrop(
+    turn: Pick<InterviewerTurn, 'lateReport'>,
+    d: { source: 'live' | 'whisper'; question: string; anchor?: string; verdict: string },
+    now: number,
+    log: (line: string) => void,
+): boolean {
+    if (d.source !== 'live') return false;
+    const late = turn.lateReport(now);
+    if (!late) return false;
+    log(`[Main] dispatch: drop source=live anchor=${JSON.stringify((d.anchor ?? d.question).slice(0, 80))} verdict=${d.verdict} reason=late-report voiceMs=${late.voiceMs} sinceAnswerMs=${late.sinceAnswerMs} question=${JSON.stringify(d.question)}`);
+    return true;
+}
+
 /** The subset of main.ts's DetectionInput the commit closures read. */
 export interface CommitDetection { question: string; intent: string; source: string; turnId?: number }
 

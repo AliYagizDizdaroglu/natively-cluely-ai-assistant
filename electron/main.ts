@@ -277,7 +277,7 @@ import { createAnswerQueue, type AnswerQueue } from './services/answerQueue'
 import {
   turnSealEnabled, turnRescueEnabled, lateEchoParaphraseEnabled, describeLateEchoParaphraseAtStartup, answerQueueEnabled, answerStallMs, answerStartStallMs,
   describeTurnSealAtStartup, describeTurnRescueAtStartup, describeAnswerQueueAtStartup, describeAnswerCapAtStartup, describeAnswerStallAtStartup, describeAnswerStartStallAtStartup,
-  sealedLine, staleDrop, answerStart, commitAnswer, commitSupersede, type CommitDeps,
+  sealedLine, staleDrop, lateReportDrop, answerStart, commitAnswer, commitSupersede, type CommitDeps,
 } from './services/turnFeed'
 import { describeVerbalHedgeAtStartup } from './llm/verbalHedge'
 import { describeAnswerGuardAtStartup } from './llm/answerGuard'
@@ -1359,6 +1359,9 @@ export class AppState {
       helper.getLauncherWindow()?.webContents.send('native-audio-transcript', payload);
       helper.getOverlayWindow()?.webContents.send('native-audio-transcript', payload);
 
+      // D1: words the finals do not hold yet also mean the ear's next report is not a late one.
+      if (!segment.isFinal && speaker === 'interviewer' && segment.text.trim()) this.turn.interim();
+
       // Feed final recruiter (system audio) transcripts to negotiation tracker
       if (segment.isFinal && speaker === 'interviewer') {
         this.knowledgeOrchestrator?.feedInterviewerUtterance?.(segment.text);
@@ -2300,6 +2303,8 @@ export class AppState {
         }
         return;
       }
+      // D1: the ear reporting an answered question again, after its turn closed and with nothing heard since, opens no new turn.
+      if (lateReportDrop(this.turn, d, now, (line) => console.log(line))) return;
       if (d.source === 'live') this.turn.liveClaim(d.liveText ?? d.question, now);
       // The text lets a parked ("declined") turn tell whether this positive quotes it (turn revive); the machine ignores it otherwise.
       const out = this.turn.detected(d.source, now, undefined, undefined, undefined, undefined, d.source === 'live' ? (d.liveText ?? d.question) : d.question);

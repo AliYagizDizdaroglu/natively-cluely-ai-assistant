@@ -164,6 +164,14 @@ export interface InterviewerTurn {
      * the turn's finals, and the turn's last final is unterminated (no `.`/`!`). Does nothing when the `rescue` option is off.
      */
     rescue(at: number, text: string): DetectedOutcome | void;
+    /** D1: a non-empty interviewer interim arrived (words the finals do not hold yet). */
+    interim(): void;
+    /**
+     * D1: non-null iff an ear (source=live) report arriving now is a late report of an answered question: (1) no turn is open, or the
+     * open one has no worded final and was not opened by voice; (2) the last closed turn was answered, or sealed (its answer is queued);
+     * (3) since the last dispatch no interviewer words and under LATE_REPORT_VOICE_MS of voice. null when the VAD was never seen.
+     */
+    lateReport(at: number): { voiceMs: number; sinceAnswerMs: number } | null;
     tick(now: number): TurnDecision;
     nextTimerAt(now: number): number | null;
     reset(): void;
@@ -204,6 +212,8 @@ interface OpenTurn {
      * so a positive is cleared by the next applied "no" verdict (revive or decline): one verdict uses it. Lives on the turn, never leaks to another.
      */
     stalePositive: { at: number; text: string } | null;
+    /** D1: speech() opened this turn (or a voice that was on carried over into it). */
+    openedByVoice: boolean;
 }
 
 /** What the machine remembers of the turn it closed last (D2): only what the late-final absorb rule reads. */
@@ -215,7 +225,16 @@ interface ClosedTurn {
     sealed: boolean;
     /** A voice-on in (dispatch, closedAt], snapshotted AT the close: a voice-on after the close never counts (N1). */
     voiceAfterDispatch: boolean;
+    /** D1: when its answer was committed (or, sealed and still queued, dispatched); null: not answered. */
+    answerDueAt: number | null;
 }
+
+/**
+ * D1: the voice the energy VAD may hear after an answer's dispatch with the report still counting as late. Measured 24 Dec 2026
+ * (gapvoice.mjs, stress60, fixed detector): the gaps after 95 of 96 items hold 0 ms (one holds 1826 ms, while it was still
+ * learning the noise); the shortest question holds 900 ms.
+ */
+const LATE_REPORT_VOICE_MS = 500;
 
 /** The R10 content gates, shared by rescue() and the early path in detected(): the topic words `text` shares with the finals, or null when a gate fails. */
 function rescueShared(finals: { text: string }[], text: string): number | null {
@@ -243,6 +262,17 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
     // D2: the last closed turn, replaced at every close, cleared by reset(). Without it a Deepgram
     // final that was already showing as an interim before an answered turn closed joins the NEXT turn.
     let lastClosed: ClosedTurn | null = null;
+    // D1: the meeting's voice time from the VAD on/off feed, and what has been heard since the last dispatch/supersede. "Since the
+    // dispatch", not since the last stop: a new question only the ear hears lands on the still open answered turn and would move it.
+    let vadEverSeen = false;
+    let voicedMs = 0;
+    let voiceOnAt: number | null = null;
+    let voicedAtDispatch = 0;
+    let wordsSinceDispatch = false;
+    const voicedUpTo = (at: number): number => voicedMs + (voiceOnAt === null ? 0 : Math.max(0, at - voiceOnAt));
+    const markDispatch = (at: number): void => { voicedAtDispatch = voicedUpTo(at); wordsSinceDispatch = false; };
+
+    const answerDueAt = (t: OpenTurn): number | null => t.dispatched ? (t.answeredAt ?? (t.sealedAt !== null ? t.dispatched.at : null)) : null;
 
     /** Closes the open turn `t` at `closedAt` and remembers it (D2). Every close goes through here, tick's and reopenIfStale's. */
     const close = (t: OpenTurn, closedAt: number): void => {
@@ -252,6 +282,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             answeredAt: t.dispatched ? t.answeredAt : null,
             sealed: false,
             voiceAfterDispatch: t.voiceOnsAfterDispatch.some((v) => v <= closedAt),
+            answerDueAt: answerDueAt(t),
         };
         turn = null;
     };
@@ -275,6 +306,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             answeredAt: t.answeredAt,
             sealed: true,
             voiceAfterDispatch: t.voiceOnsAfterDispatch.some((v) => v <= now),
+            answerDueAt: answerDueAt(t),
         };
         inherit = t.vadSeen && (t.speaking || t.lastSpeechAt > dispatchedAt) ? { speaking: t.speaking, lastSpeechAt: t.lastSpeechAt > dispatchedAt ? t.lastSpeechAt : -Infinity } : null;
         turn = null;
@@ -282,7 +314,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
 
     /** Hands a seal-closed turn's VAD state to the turn that replaced it: the VAD sends no new transition while the voice stays on. */
     const applyInherit = (t: OpenTurn): void => {
-        if (inherit) { t.vadSeen = true; t.speaking = inherit.speaking; t.lastSpeechAt = inherit.lastSpeechAt; }
+        if (inherit) { t.vadSeen = true; t.openedByVoice ||= inherit.speaking; t.speaking = inherit.speaking; t.lastSpeechAt = inherit.lastSpeechAt; }
         inherit = null;
     };
 
@@ -313,6 +345,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
                 sealedAt: null,
                 verdictAt: null,
                 stalePositive: null,
+                openedByVoice: false,
             };
         }
         return turn;
@@ -371,8 +404,13 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
 
     return {
         speech(active: boolean, at: number): void {
+            vadEverSeen = true;
+            if (active) voiceOnAt ??= at;
+            else if (voiceOnAt !== null) { voicedMs += Math.max(0, at - voiceOnAt); voiceOnAt = null; }
             if (!turn && !active) return; // a stray speech(false) with nothing open yet starts no turn
+            const opens = turn === null;
             const t = open(at);
+            if (opens) t.openedByVoice = true;
             t.vadSeen = true;
             t.speaking = active;
             if (!active) t.lastSpeechAt = at; // lastSpeechAt is the moment the voice last STOPPED
@@ -381,6 +419,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
 
         final(text: string, at: number, prov?: FinalProvenance): 'absorbed' | 'joined' {
             reopenIfStale(at);
+            if (text.trim()) wordsSinceDispatch = true;   // D1: an absorbed late final counts too
             if (sealed(turn)) sealClose(turn, at);   // R7: a complete question never absorbs a later utterance
             // D2: a final whose words were already showing as an interim before an ANSWERED turn closed,
             // with no new voice since that turn's dispatch and no new words merged in after the close,
@@ -405,7 +444,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
 
         answered(turnId: number, at: number): void {
             if (turn && turn.id === turnId) turn.answeredAt = at;
-            else if (lastClosed && lastClosed.id === turnId) lastClosed.answeredAt = at; // a held answer can land after the close
+            else if (lastClosed && lastClosed.id === turnId) { lastClosed.answeredAt = at; lastClosed.answerDueAt = at; } // a held answer can land after the close
         },
 
         voiceHeard(at: number): void {
@@ -483,7 +522,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
                     // A voice that is on stays on: the VAD sends no new transition until it stops, so a fresh turn
                     // that did not know would see quiet and dispatch mid-question (what the flag off does: the turn
                     // closed at the verdict and the later speech(true) opened this one already speaking).
-                    if (wasSpeaking) { t.speaking = true; t.vadSeen = true; }
+                    if (wasSpeaking) { t.speaking = true; t.vadSeen = true; t.openedByVoice = true; }
                     if (carried !== undefined) { t.live.push(carried); if (!t.vadSeen) t.lastSpeechAt = at; }
                     steppedAside = { outcome: 'stepped-aside', turn: steppedFrom };
                 }
@@ -527,6 +566,20 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             return { outcome: 'revived', score: overlap(text, joined), finals: t.finals.length, turn: t.id, shared };
         },
 
+        interim(): void {
+            wordsSinceDispatch = true;
+        },
+
+        lateReport(at: number): { voiceMs: number; sinceAnswerMs: number } | null {
+            reopenIfStale(at);
+            if (!vadEverSeen || wordsSinceDispatch) return null;
+            if (turn && (turn.openedByVoice || turn.finals.some((f) => f.text))) return null;
+            const answeredAt = lastClosed?.answerDueAt ?? null;
+            if (answeredAt === null) return null;
+            const voiceMs = voicedUpTo(at) - voicedAtDispatch;
+            return voiceMs < LATE_REPORT_VOICE_MS ? { voiceMs, sinceAnswerMs: at - answeredAt } : null;
+        },
+
         tick(now: number): TurnDecision {
             if (!turn) return { kind: 'idle' };
             const t = turn;
@@ -557,6 +610,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
                         const { text, fromLive } = textOf(t);
                         const replaces = t.dispatched.text;
                         t.dispatched = { at: now, text }; // the dispatch time moves to now
+                        markDispatch(now);
                         t.pendingAfterDispatch = false;
                         const seals = sealOn && completeQuestion(text);   // R6: the joined text is a complete question: sealed from here
                         if (seals) t.sealedAt = now;
@@ -599,6 +653,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             const failSafe = fs !== null && now >= fs;
             if (atGate || unfinishedHoldElapsed || failSafe) {
                 t.dispatched = { at: now, text };
+                markDispatch(now);
                 const seals = sealOn && completeQuestion(text);   // R6: a complete question seals its turn at its dispatch
                 if (seals) t.sealedAt = now;
                 return { kind: 'dispatch', text, live: [...t.live], finished: isFinished, gateMs: c.gateMs, finals: t.finals.length, fromLive, ...(seals ? { sealed: true as const } : {}) };
@@ -641,6 +696,10 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             lastClosed = null;
             lastDeclined = null;
             inherit = null;
+            vadEverSeen = false;
+            voicedMs = 0;
+            voiceOnAt = null;
+            markDispatch(0);
         },
 
         speechEnd() {
