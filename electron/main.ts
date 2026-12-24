@@ -161,7 +161,8 @@ import { MicrophoneCapture } from "./audio/MicrophoneCapture"
 import { GoogleSTT } from "./audio/GoogleSTT"
 import { RestSTT } from "./audio/RestSTT"
 import { GeminiLiveRouter } from "./audio/GeminiLiveRouter"
-import { LiveRouterSession, readRouterModel, ROUTER4_MODEL } from "./audio/LiveRouterSession"
+import { LiveRouterSession, readRouterModel, ROUTER4_MODEL, type RouterSessionEvent, type SpotAdvice, type SpotEvent, type SpotVoidEvent } from "./audio/LiveRouterSession"
+import { createSpotter, type Spotter, type SpotIntent } from "./services/spotter"
 import { RouterArbiter, type Outbound } from "./services/routerArbiter"
 import { createRouterWiring } from "./services/routerWiring"
 import { routerDiag } from "./services/routerDiag"
@@ -169,7 +170,7 @@ import { shouldFailOver, shouldRestartEar, EAR_FAILOVER_MODEL } from "./services
 import { createEarSilenceWatch, EAR_SILENCE_GRACE_MS, earSilenceTailMsFromEnv, describeEarSilenceAtStartup, type EarSilenceWatch } from "./services/earSilence"
 import { parseDrill, muteChunk, armGeminiFailDrill, clearGeminiFailDrill, armGuardDrill, clearGuardDrill } from "./services/faultDrill"
 import { ChipDeduper } from "./services/ChipDeduper"
-import { AnswerOutcomeTracker } from "./services/answerOutcome"
+import { AnswerOutcomeTracker, isAnswerFailure } from "./services/answerOutcome"
 import { SttChannel } from "./audio/SttChannel"
 import { DeepgramStreamingSTT } from "./audio/DeepgramStreamingSTT"
 import { SonioxStreamingSTT } from "./audio/SonioxStreamingSTT"
@@ -237,6 +238,10 @@ interface DetectionInput {
   liveTexts?: string[];
   /** The turn's own dispatch/supersede, arriving through actOnTurn — skips dispatchDetection's marking block. */
   turnDispatch?: true;
+  /** Version 2: the answered turn this one is joined to (Spotter.joinsTurn), carried to the live-question payload. */
+  joinsTurn?: number;
+  /** Version 2: set by the spotter's mark alone; the first verified detection of the turn replaces it. */
+  standIn?: true;
   /** Turn dispatch/supersede only: the turn's text came from Live (true) or from the STT finals (false). */
   textFromLive?: boolean;
   /** Set on a turn dispatch/supersede: the machine turn's id at dispatch (spec 2026-10-03 §3.1) — runWhatShouldISay's ledger key; absent on every other path, which then gets no EARLIER QUESTION block. */
@@ -273,7 +278,7 @@ import { resolveSttProvider } from './services/sttProviderOverride'
 import { createEnergyVad, EnergyVad } from './audio/energyVad'
 import { createInterviewerTurn, turnConstantsFromEnv, turnReviveEnabled, describeTurnReviveAtStartup, InterviewerTurn, TurnDecision } from './services/interviewerTurn'
 import { pickTurnDetection, turnDispatchInput, isLateFinalChip, dropsAsLiveFragment, isTurnFinalsExempt } from './services/turnDispatch'
-import { createAnswerQueue, type AnswerQueue } from './services/answerQueue'
+import { createAnswerQueue, type AnswerQueue, type AnswerQueueDeps } from './services/answerQueue'
 import {
   turnSealEnabled, turnRescueEnabled, lateEchoParaphraseEnabled, describeLateEchoParaphraseAtStartup, answerQueueEnabled, answerStallMs, answerStartStallMs,
   describeTurnSealAtStartup, describeTurnRescueAtStartup, describeAnswerQueueAtStartup, describeAnswerCapAtStartup, describeAnswerStallAtStartup, describeAnswerStartStallAtStartup,
@@ -1047,7 +1052,7 @@ export class AppState {
   private readonly turn: InterviewerTurn = createInterviewerTurn(turnConstantsFromEnv(), undefined, { revive: turnReviveEnabled(), seal: turnSealEnabled(), rescue: this.turnRescueOn });
   /** Bundle-2 R22: one hands-free answer streams at a time; null with NATIVELY_ANSWER_QUEUE=0 (today's direct path). */
   private readonly answerQueue: AnswerQueue | null = answerQueueEnabled()
-    ? createAnswerQueue({
+    ? createAnswerQueue(this.spotQueueFailures({
         now: Date.now,
         setTimer: (fn, ms) => { const h = setTimeout(fn, ms); h.unref?.(); return h; },
         clearTimer: (h) => clearTimeout(h as NodeJS.Timeout),
@@ -1056,7 +1061,7 @@ export class AppState {
         startStallMs: answerStartStallMs(),   // I1: no first token on ANY path (coding, Gemma, Ollama...) aborts the answer and frees the queue
         onNoFirstToken: (turnId) => { this.intelligenceManager.abortCurrentAnswer(); this.turn.answerFailed(turnId, Date.now()); },
         typedHoldMaxMs: 60_000,   // above the slowest answer seen (36.6 s); see answerQueue.ts
-      })
+      }))
     : null;
   private turnTimer: NodeJS.Timeout | null = null;
   private turnDetection: DetectionInput | null = null;
@@ -1068,6 +1073,142 @@ export class AppState {
   private interviewerVad: EnergyVad | null = null;
   /** R22: the moment the VAD last saw the voice stop, for the `gate=` log's measured silence. */
   private lastVoiceOffAt: number | null = null;
+
+  // Version 2 (DESIGN-v2): the spotter holds every Version 2 decision; main only passes events to it and acts on its answer.
+  // null = Version 1, or not hands-free; then none of the hooks below does anything.
+  private spotter: Spotter | null = null;
+  private spotterVoice = false;                      // the spotter was told the voice is on and not yet off
+  private spotterHears = false;                      // a 4 Live session event reached this spotter, and the last one was not `closed`
+  private spotterDown = false;                       // two minutes without one, for the status
+  private spotterDownTimer: NodeJS.Timeout | null = null;
+  private versionRefreshAt: number | null = null;    // a `version` refresh was asked and no new session has followed
+  private spotSession: RouterSessionEvent | null = null;   // the live Version 2 session, for a spotter made after a reset
+  private drillMutedRouter = false;                  // fault drill router-mute, until the next router session event
+
+  private newSpotter(): Spotter {
+    return createSpotter({
+      now: Date.now,
+      setTimer: (fn, ms) => { const h = setTimeout(fn, ms); h.unref?.(); return h; },
+      clearTimer: (h) => clearTimeout(h as NodeJS.Timeout),
+      markSpotted: (turnId, at) => this.turn.markSpotted(turnId, at),
+      onMarked: (_turnId, _by, intent) => this.onSpotterMarked(intent),
+      askGroq: (text) => this.intelligenceManager.askGroqOnce(text),
+      noEasyAnswer: (turnId) => this.routerArbiter.noEasyAnswer(turnId),
+      reopen: () => this.routerSession?.refresh('silent'),
+      log: (line) => console.log(line),
+    });
+  }
+
+  /**
+   * Version 2 on or off: a spotter exists only with Version 2 chosen and hands-free. An open turn that has not been dispatched
+   * finishes as it began: the next turn-id change calls this again (atTurnChange).
+   */
+  private applyPipeline(atTurnChange = false): void {
+    const want = this.pipeline.version === 2 && this.liveMode === 'auto';
+    if (want === (this.spotter !== null)) return;
+    const s = this.turn.snapshot();
+    if (!atTurnChange && s.open && !s.dispatched) return;
+    if (want) {
+      this.spotter = this.newSpotter();
+      this.intelligenceManager.setDetectorGroq(false);
+      if (this.spotSession) this.spotter?.session(this.spotSession);
+      this.spotterHears = this.spotSession !== null;
+    } else {
+      this.dropSpotter();
+    }
+    this.askVersionRefresh();
+    this.watchSpotter();
+  }
+
+  /** reset() forgets everything, so the object goes with it: nothing may feed it again. The detector gets Groq back. */
+  private dropSpotter(): void {
+    if (!this.spotter) return;
+    this.spotter?.reset();
+    this.spotter = null;
+    this.intelligenceManager.setDetectorGroq(true);
+    this.spotterVoice = false;
+    this.spotterHears = false;
+    this.clearSpotterWatch();
+  }
+
+  /** The session opens a new socket with the instruction the version now wants. With the router stopped there is nothing to ask. */
+  private askVersionRefresh(): void {
+    this.versionRefreshAt = null;
+    if (!this.routerSession || this.liveMode === 'off') return;
+    this.versionRefreshAt = Date.now();
+    this.routerSession.refresh('version');
+  }
+
+  /** A skipped or failed refresh: asked again at a turn change, at most once a minute. */
+  private retryVersionRefresh(): void {
+    if (this.versionRefreshAt !== null && Date.now() - this.versionRefreshAt >= 60_000) this.askVersionRefresh();
+  }
+
+  /** Version 2 without 4 Live for two minutes (DESIGN-v2 section 4): one log line and the status. */
+  private watchSpotter(): void {
+    if (!this.spotter || !this.isMeetingActive || this.spotterHears || this.spotterDown || this.spotterDownTimer) return;
+    this.spotterDownTimer = setTimeout(() => {
+      this.spotterDownTimer = null;
+      if (!this.spotter || !this.isMeetingActive || this.liveMode === 'off') return;
+      this.spotterDown = true;
+      console.log('[Spot] down reason=no-4-live-for-2min');
+      this.broadcast('pipeline-status', this.getPipelineStatus());
+    }, 120_000);
+    this.spotterDownTimer.unref?.();
+  }
+
+  private clearSpotterWatch(): void {
+    if (this.spotterDownTimer) { clearTimeout(this.spotterDownTimer); this.spotterDownTimer = null; }
+    if (!this.spotterDown) return;
+    this.spotterDown = false;
+    this.broadcast('pipeline-status', this.getPipelineStatus());
+  }
+
+  private onRouterSession(e: RouterSessionEvent): void {
+    this.drillMutedRouter = false;   // router-mute ends here: the reopened session hears again
+    if (e.why !== 'closed') this.versionRefreshAt = null;
+    this.spotSession = this.spotter !== null && e.why !== 'closed' ? e : null;
+    this.spotter?.session(e);
+    this.spotterHears = this.spotter !== null && e.why !== 'closed';
+    if (this.spotterHears) this.clearSpotterWatch();
+    else this.watchSpotter();
+  }
+
+  /** The spotter marked the open turn. A turn with no detection yet gets one (the dispatch fills in the finals, turnDispatch.ts). */
+  private onSpotterMarked(intent: SpotIntent | null): void {
+    this.syncTurnIdentity();
+    this.turnDetection ??= { question: '', intent: intent ?? 'verbal', source: 'whisper', verdict: 'match', standIn: true };
+    queueMicrotask(() => this.turnTick());   // at once, but outside the running call: the mark can come from inside turnTick (turnIs)
+  }
+
+  private spotVoice(active: boolean, at: number): void {
+    this.spotterVoice = active && this.spotter !== null;
+    this.spotter?.voice(active, at);
+  }
+
+  /** A VAD thrown away while it hears speech never reports the stop: the spotter is told, if it was told of the start. */
+  private spotVadDropped(): void {
+    if (this.spotterVoice) this.spotVoice(false, Date.now());
+  }
+
+  private spotTurnIs(prev: number | null, next: number | null): void {
+    this.applyPipeline(true);
+    this.retryVersionRefresh();
+    this.spotter?.turnIs(prev, next, Date.now());
+  }
+
+  /** Before the dispatch or supersede: the joined turn goes on the input all three commit paths read. */
+  private spotDispatched(input: { turnId?: number; joinsTurn?: number }): void {
+    if (input.turnId == null) return;
+    const joins = this.spotter?.joinsTurn(input.turnId);
+    if (joins !== undefined) input.joinsTurn = joins;
+    this.spotter?.dispatched(input.turnId, Date.now());
+  }
+
+  /** The answer queue's own failure (no first token) reaches the spotter too. */
+  private spotQueueFailures(deps: AnswerQueueDeps): AnswerQueueDeps {
+    return { ...deps, onNoFirstToken: (turnId: number) => { deps.onNoFirstToken(turnId); this.spotter?.answerFailed(turnId, Date.now()); } };
+  }
 
   /** Interviewer PCM → the energy VAD → the turn (Auto mode only). */
   private onInterviewerAudio(chunk: Buffer): void {
@@ -1084,6 +1225,7 @@ export class AppState {
     if (u.changed) {
       if (!u.speaking) this.lastVoiceOffAt = u.at;
       this.googleSTT?.notifyVoice?.(u.speaking);   // Deepgram: a stop flushes its buffer (Finalize, once per segment)
+      this.spotVoice(u.speaking, u.at);
       this.turn.speech(u.speaking, u.at);
       this.turnTick();
     }
@@ -1101,6 +1243,7 @@ export class AppState {
       this.actOnTurn(d);
     }
     const next = this.turn.nextTimerAt(Date.now());
+    if (this.turnTimer) clearTimeout(this.turnTimer);   // a turnTick inside this one armed it
     if (next !== null) this.turnTimer = setTimeout(() => this.turnTick(), Math.max(0, next - Date.now()));
   }
 
@@ -1116,8 +1259,8 @@ export class AppState {
             // machine itself ignores it if that turn already closed or was replaced.
             if (!this.isMeetingActive) return;
             const out = this.turn.detected('whisper', Date.now(), v, d.turn, d.finals, d.live);
-            if (out && out.outcome === 'declined') console.log(`[Main] turn: declined finals=${out.finals} turn=${out.turn}`);
-            if (out && out.outcome === 'revived') console.log(`[Main] turn: revived source=whisper-stale-early shared=${out.shared ?? 0} ageMs=${out.ageMs ?? 0} turn=${out.turn}`);
+            if (out && out.outcome === 'declined') { console.log(`[Main] turn: declined finals=${out.finals} turn=${out.turn}`); this.spotter?.ruleNo(out.turn, Date.now()); }
+            if (out && out.outcome === 'revived') { console.log(`[Main] turn: revived source=whisper-stale-early shared=${out.shared ?? 0} ageMs=${out.ageMs ?? 0} turn=${out.turn}`); this.spotter?.marked(out.turn, 'rule', Date.now()); }
             this.turnTick();
           });
         return;
@@ -1128,11 +1271,15 @@ export class AppState {
         { const sealed = sealedLine(d, this.turn.snapshot().id); if (sealed) console.log(sealed); }
         this.liveRouter?.noteInterviewerQuestion();   // the answered question is no longer the topic (an answer commit reopens the follow-up window)
         if (d.live.length === 0) this.liveRouter?.noteDetectorOnlyQuestion();   // stuck-Live watchdog: Live did not claim this turn
-        this.dispatchDetection(turnDispatchInput(base, d, this.turn.snapshot().id));
+        const input = turnDispatchInput(base, d, this.turn.snapshot().id);
+        this.spotDispatched(input);
+        this.dispatchDetection(input);
         return;
       }
       case 'supersede': {
         const base = this.turnDetectionOr(d);
+        const input = turnDispatchInput(base, d, this.turn.snapshot().id);
+        this.spotDispatched(input);
         // R21: the turn thinks it dispatched, but if `turnDedupId` was never set, the
         // head dispatch never reached the answer branch (dispatchDetection dropped it
         // as a duplicate of an already-answered question, or it never got that far) —
@@ -1140,10 +1287,9 @@ export class AppState {
         // through dispatchDetection exactly like a fresh dispatch: the deduper decides
         // again, dropping it if it's still a duplicate or answering it as a new bubble.
         if (this.turnDedupId === undefined) {
-          this.dispatchDetection(turnDispatchInput(base, d, this.turn.snapshot().id));
+          this.dispatchDetection(input);
           return;
         }
-        const input = turnDispatchInput(base, d, this.turn.snapshot().id);
         const anchorLog = JSON.stringify(d.text.slice(0, 80));
         // R31/m4: a supersede only ever fires at the same quiet a dispatch does — log the
         // same `turn: gate=` line dispatch already does, so the flight log always carries
@@ -1155,6 +1301,7 @@ export class AppState {
         this.chipDeduper.extend(this.turnDedupId, d.text);   // dedup state: at supersede time, even when the answer is still queued (turnFeed.commitSupersede)
         const deps = this.commitDeps();
         if (input.turnId != null) this.turn.answerDue(input.turnId, Date.now());
+        if (input.turnId != null) this.spotter?.answered(input.turnId, Date.now());
         commitSupersede(this.answerQueue, input.turnId, {
           inPlace: answerStart(deps, input, this.turnDedupId, 'inPlace'),   // the old generation is aborted, the answer on screen replaced
           fresh: answerStart(deps, input, this.turnDedupId, 'fresh'),       // QB3: a queued turn's merged question is an ordinary commit, never a rewrite of the previous bubble
@@ -1165,8 +1312,10 @@ export class AppState {
         console.log(`[Main] turn: close reason=${d.reason}`);
         this.turnDetection = null;
         this.turnDedupId = undefined;
+        const prev = this.turnSeenId;
         this.routerWiring.turnIdentity(this.turnSeenId, null);
         this.turnSeenId = null;
+        this.spotTurnIs(prev, null);
         return;
     }
   }
@@ -1214,10 +1363,12 @@ export class AppState {
   private syncTurnIdentity(): void {
     const id = this.turn.snapshot().id;
     if (id === this.turnSeenId) return;
+    const prev = this.turnSeenId;
     this.routerWiring.turnIdentity(this.turnSeenId, id);   // before turnSeenId is reassigned: closes the old turn, opens the new
     this.turnSeenId = id;
     this.turnDetection = null;
     this.turnDedupId = undefined;
+    this.spotTurnIs(prev, id);   // last: a kept call may mark the new turn inside it, and that detection must survive
   }
 
   private resetTurn(): void {
@@ -1231,6 +1382,7 @@ export class AppState {
     this.turnSeenId = null;
     this.interviewerVad = null;
     this.lastVoiceOffAt = null;
+    this.dropSpotter();
   }
   /**
    * Interviewer STT channel on/off. Only the INTERVIEWER channel — the user/mic
@@ -1380,6 +1532,7 @@ export class AppState {
 
       // D1: words the finals do not hold yet also mean the ear's next report is not a late one.
       if (!segment.isFinal && speaker === 'interviewer' && segment.text.trim()) this.turn.interim();
+      if (!segment.isFinal && speaker === 'interviewer' && segment.text.trim()) this.spotter?.words(Date.now());
 
       // Feed final recruiter (system audio) transcripts to negotiation tracker
       if (segment.isFinal && speaker === 'interviewer') {
@@ -1394,6 +1547,10 @@ export class AppState {
           if (this.turn.final(segment.text, at, prov) === 'absorbed') {
             this.absorbedFinals = [...this.absorbedFinals.filter((a) => at - a.at <= 60_000), { text: segment.text, at }];
             console.log(`[Main] turn: late-final absorbed words=${segment.text.trim().split(/\s+/).length} onsetAgeMs=${at - (prov?.onsetAt ?? at)}`);
+          } else if (this.spotter) {
+            this.syncTurnIdentity();
+            const id = this.turn.snapshot().id;
+            if (id !== null) this.spotter?.final(id, segment.text, at);
           }
           this.turnTick();
         }
@@ -1552,13 +1709,14 @@ export class AppState {
           this.onInterviewerAudio(chunk);
           // Live Mode tee — no-ops unless the live router is connected.
           this.liveRouter?.write(this.earPcm(chunk), this.systemAudioCapture?.getSampleRate() ?? 16000);
-          this.routerSession?.write(chunk, this.systemAudioCapture?.getSampleRate() ?? 16000);   // the 3.8 router's own tee (flag on only)
+          this.routerSession?.write(this.routerPcm(chunk), this.systemAudioCapture?.getSampleRate() ?? 16000);   // the 3.8 router's own tee (flag on only)
           this.archiveAudio('interviewer', chunk);   // after every other consumer; the raw chunk (not earPcm) so a fault drill's ear mute never reaches the archive
         });
         this.systemAudioCapture.on('sample_rate_changed', (rate: number) => {
           console.log(`[Main] SystemAudioCapture rate updated dynamically to ${rate}Hz`);
           // Forward to ALL active STT providers — STTProvider union includes setSampleRate
           this.googleSTT?.setSampleRate(rate);
+          this.spotVadDropped();
           this.interviewerVad = null;
         });
         this.systemAudioCapture.on('speech_ended', () => {
@@ -1673,12 +1831,13 @@ export class AppState {
         this.onInterviewerAudio(chunk);
         // Live Mode tee — no-ops unless the live router is connected.
         this.liveRouter?.write(this.earPcm(chunk), this.systemAudioCapture?.getSampleRate() ?? 16000);
-        this.routerSession?.write(chunk, this.systemAudioCapture?.getSampleRate() ?? 16000);   // the 3.8 router's own tee (flag on only)
+        this.routerSession?.write(this.routerPcm(chunk), this.systemAudioCapture?.getSampleRate() ?? 16000);   // the 3.8 router's own tee (flag on only)
         this.archiveAudio('interviewer', chunk);   // after every other consumer; the raw chunk (not earPcm) so a fault drill's ear mute never reaches the archive
       });
       this.systemAudioCapture.on('sample_rate_changed', (rate: number) => {
         console.log(`[Main] (Reconfigured) SystemAudioCapture rate updated dynamically to ${rate}Hz`);
         this.googleSTT?.setSampleRate(rate);
+        this.spotVadDropped();
         this.interviewerVad = null;
       });
       this.systemAudioCapture.on('speech_ended', () => {
@@ -1717,12 +1876,13 @@ export class AppState {
           this.onInterviewerAudio(chunk);
           // Live Mode tee — no-ops unless the live router is connected.
           this.liveRouter?.write(this.earPcm(chunk), this.systemAudioCapture?.getSampleRate() ?? 16000);
-          this.routerSession?.write(chunk, this.systemAudioCapture?.getSampleRate() ?? 16000);   // the 3.8 router's own tee (flag on only)
+          this.routerSession?.write(this.routerPcm(chunk), this.systemAudioCapture?.getSampleRate() ?? 16000);   // the 3.8 router's own tee (flag on only)
           this.archiveAudio('interviewer', chunk);   // after every other consumer; the raw chunk (not earPcm) so a fault drill's ear mute never reaches the archive
         });
         this.systemAudioCapture.on('sample_rate_changed', (rate: number) => {
           console.log(`[Main] (Reconfigured Default) SystemAudioCapture rate updated dynamically to ${rate}Hz`);
           this.googleSTT?.setSampleRate(rate);
+          this.spotVadDropped();
           this.interviewerVad = null;
         });
         this.systemAudioCapture.on('speech_ended', () => {
@@ -1934,6 +2094,7 @@ export class AppState {
   /** Stop + start of the system capture, for the error recovery and a change of the output device. */
   private restartSystemCapture(): void {
     // The new device may have another rate, and a VAD rebuilt at it never reports the old voice segment's stop.
+    this.spotVadDropped();
     if (this.interviewerVad?.speaking()) {
       const at = Date.now();
       this.lastVoiceOffAt = at;
@@ -2256,6 +2417,7 @@ export class AppState {
         // channel. Failure policy is hard-fail VISIBLE — status broadcasts to
         // the UI; the whisper→detector→chip chain keeps running regardless.
         if (this.liveMode !== 'off') {
+          this.applyPipeline();   // before the session: the spotter must hear its `up`
           this.startLiveRouter();
           this.startRouterSession();
           this.armFaultDrill();
@@ -2303,6 +2465,7 @@ export class AppState {
     // the mode isn't 'auto', but an already-armed timer would otherwise still
     // fire into a mode that no longer wants the answer.
     if (next !== 'auto') this.resetTurn();
+    this.applyPipeline();   // before a session start below, so the spotter hears its `up`
     if (next === 'off') {
       this.stopLiveRouter();
       this.stopRouterSession();
@@ -2318,6 +2481,7 @@ export class AppState {
   }
 
   public getPipelineStatus(): PipelineStatus {
+    if (this.spotterDown) return { ...this.pipeline, spotterDown: true };
     return { ...this.pipeline };
   }
 
@@ -2326,6 +2490,7 @@ export class AppState {
     SettingsManager.getInstance().set('pipelineVersion', v);
     this.pipeline = readPipelineChoice(this.routerModel.model);
     console.log(describePipeline(this.pipeline));
+    this.applyPipeline();
     this.broadcast('pipeline-status', this.getPipelineStatus());
     return this.getPipelineStatus();
   }
@@ -2387,6 +2552,8 @@ export class AppState {
       }
       // D1: the ear reporting an answered question again, after its turn closed and with nothing heard since, opens no new turn.
       if (lateReportDrop(this.turn, d, now, (line) => console.log(line))) return;
+      // Version 2 (rule 5, shadow for now): a 3.1 report the words do not support, on a turn 4 Live said "no" to.
+      if (d.source === 'live' && this.spotter?.report31(d.verdict, now) === 'ignore') return;
       if (d.source === 'live') this.turn.liveClaim(d.liveText ?? d.question, now);
       // The text lets a parked ("declined") turn tell whether this positive quotes it (turn revive); the machine ignores it otherwise.
       const out = this.turn.detected(d.source, now, undefined, undefined, undefined, undefined, d.source === 'live' ? (d.liveText ?? d.question) : d.question);
@@ -2396,7 +2563,9 @@ export class AppState {
       // sync before merging this detection in, so a fresh turn's state is not carried
       // over from the one it replaced.
       this.syncTurnIdentity();
-      this.turnDetection = pickTurnDetection(this.turnDetection, d);
+      const verified = d.verdict === 'match' || d.verdict === 'paraphrase';
+      this.turnDetection = this.turnDetection?.standIn && verified ? d : pickTurnDetection(this.turnDetection, d);
+      this.spotter?.marked(this.turnSeenId, d.source === 'live' ? '3.1' : 'rule', now);
       console.log(`[Main] dispatch: mark source=${d.source} anchor=${JSON.stringify((d.anchor ?? d.question).slice(0, 80))} verdict=${d.verdict} question=${JSON.stringify(d.question)}`);
       this.turnTick();
       return;
@@ -2461,9 +2630,11 @@ export class AppState {
     const dedupId = verdict.id;
     // D1: only a committed answer makes the ear's next report of this question a late one.
     if (d.turnId != null) this.turn.answerDue(d.turnId, Date.now());
+    if (d.turnId != null) this.spotter?.answered(d.turnId, Date.now());
     commitAnswer(this.answerQueue, d.turnId, answerStart(this.commitDeps(), d, dedupId, 'fresh'), () => {
       this.chipDeduper.unmarkAnswered(dedupId);
       if (d.turnId != null) this.turn.answerFailed(d.turnId, Date.now());
+      if (d.turnId != null) this.spotter?.answerFailed(d.turnId, Date.now());
       console.log(`[Main] answer queue: question un-marked answered turn=${d.turnId} (dropped before it started; a re-ask is answered)`);
     });
   }
@@ -2583,6 +2754,11 @@ export class AppState {
     return muteChunk(chunk, this.drillMutedEar !== null && this.drillMutedEar === this.liveRouter);
   }
 
+  /** The router session's PCM: zeros while the fault drill has muted it (until its next session event). */
+  private routerPcm(chunk: Buffer): Buffer {
+    return muteChunk(chunk, this.drillMutedRouter);
+  }
+
   /**
    * Fault drill (bundle-1 SPEC 7), armed at meeting start. parseDrill refuses unless unpackaged + harness start + router flag;
    * a refusal arms nothing and says why. router-drop closes the router session's socket; ear-mute feeds the current ear zeros.
@@ -2603,6 +2779,10 @@ export class AppState {
         if (f.kind === 'router-drop') {
           if (this.routerSession) this.routerSession.drillDrop();
           else console.log('[Drill] router-drop skipped: no router session');
+        } else if (f.kind === 'router-mute') {
+          // Only a 4 Live session sends the session event that ends the mute.
+          if (!this.routerSession || this.routerModel.model !== ROUTER4_MODEL) console.log('[Drill] router-mute skipped: no 4 Live session');
+          else { this.drillMutedRouter = true; console.log('[Drill] router-mute'); }
         } else {
           this.drillMutedEar = this.liveRouter;
           console.log(`[Drill] ear-mute model=${this.liveRouter?.getModel() ?? '-'}`);
@@ -2617,6 +2797,7 @@ export class AppState {
     for (const t of this.drillTimers) clearTimeout(t);
     this.drillTimers = [];
     this.drillMutedEar = null;
+    this.drillMutedRouter = false;
   }
 
   /**
@@ -2631,12 +2812,21 @@ export class AppState {
       getContext: () => { try { return this.knowledgeOrchestrator?.getRouterProfileSummary?.() ?? ''; } catch { return ''; } },
       model: this.routerModel.model,
       log: routerDiag,
+      // Given in both versions (else no switch mid-meeting), and only on 4 Live: a 3.8 session refuses to start with it.
+      ...(this.routerModel.model === ROUTER4_MODEL ? { spot: {
+        enabled: () => this.spotter !== null,
+        logAdvice: (a: SpotAdvice) => console.log(`[Spot] advice id=${a.gen}:${a.id} status=${a.status} relation=${a.relation} at=${a.at}`),
+      } } : {}),
     });
     s.on('state', (e: { up: boolean; at: number }) => this.routerWiring.onRouterState(e.up, e.at));
     s.on('turn', (ev) => this.routerWiring.onRouterTurn(ev));
     s.on('failed', (e: { reason: string }) => this.routerWiring.onRouterFailed(e.reason));
+    s.on('spot', (e: SpotEvent) => this.spotter?.spot(e));
+    s.on('spotVoid', (e: SpotVoidEvent) => this.spotter?.spotVoid(e));
+    s.on('session', (e: RouterSessionEvent) => this.onRouterSession(e));
     this.routerSession = s;
     void s.start();
+    this.watchSpotter();
   }
 
   private stopRouterSession(): void {
@@ -2955,6 +3145,8 @@ export class AppState {
 
     this.intelligenceManager.on('suggested_answer_end', (turnId: number | null, kind: 'completed' | 'aborted' | 'failed', generationId?: number | null) => {
       this.routerWiring.onEnd(turnId, kind)
+      // Version 2: a failure reaches the spotter before the queue starts the next turn below.
+      if (this.spotter && turnId != null && isAnswerFailure(kind, generationId) && this.routerArbiter.pipelineDecided(turnId)) this.spotter?.answerFailed(turnId, Date.now());
       if (turnId != null) this.answerQueue?.ended(turnId, kind)   // R22: the next queued turn starts when the last generation of this one ends
       // S2: a FAILED answer (error, empty, all legs failed, no stream) must not leave its question marked answered.
       const unmarkId = this.answerOutcome.ended(turnId, kind, generationId, turnId != null && !this.routerArbiter.pipelineDecided(turnId));   // keep the mark while Live may still be shown
