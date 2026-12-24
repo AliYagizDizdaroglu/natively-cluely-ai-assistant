@@ -84,14 +84,37 @@ describe('MicRecovery: a microphone that goes quiet without an error', () => {
         run(3);
         expect(opens).toHaveLength(1);
     });
-    it('a reopen that keeps throwing is retried at a steady slow pace, with no give-up', () => {
+    it('a reopen that keeps throwing: three tries at the fast pace, then one per 2 min, with no give-up', () => {
+        openError = new Error('No input device found');
+        run(3600);
+        const gaps = opens.slice(1).map((t, i) => t - opens[i]);
+        expect(gaps.slice(0, 2).every((g) => g >= 30 && g <= 35)).toBe(true);
+        expect(Math.min(...gaps.slice(2))).toBeGreaterThanOrEqual(120);
+        expect(Math.max(...gaps.slice(2))).toBeLessThanOrEqual(125);
+        expect(opens.length).toBeGreaterThanOrEqual(30);
+        expect(opens.length).toBeLessThanOrEqual(32);
+        expect(lines.filter((l) => l.includes('failed')).length).toBe(opens.length);
+    });
+    it('a chunk brings the fast pace back', () => {
         openError = new Error('No input device found');
         run(600);
-        expect(opens.length).toBeGreaterThanOrEqual(17);
-        const gaps = opens.slice(1).map((t, i) => t - opens[i]);
-        expect(Math.min(...gaps)).toBeGreaterThanOrEqual(30);
-        expect(Math.max(...gaps)).toBeLessThanOrEqual(35);
-        expect(lines.filter((l) => l.includes('failed')).length).toBe(opens.length);
+        talk(5);
+        const before = opens.length;
+        run(20);
+        expect(opens.length).toBe(before + 1);
+    });
+    it('a mic that is back during the 1.5 s wait is not torn down', () => {
+        talk(10);
+        run(16);
+        expect(stallLines()).toHaveLength(1);
+        talk(30);
+        expect(opens).toEqual([]);
+    });
+    it('a chunk during the wait after an error does not cancel that restart', () => {
+        talk(10);
+        recovery.failed('cpal error');
+        talk(5);
+        expect(opens).toHaveLength(1);
     });
 });
 
@@ -125,9 +148,10 @@ describe('MicRecovery: an error from the capture', () => {
         errorOnStart = 'start failed';
         talk(10);
         recovery.failed('cpal error');
-        run(120);
+        run(3600);
         const gaps = opens.slice(1).map((t, i) => t - opens[i]);
-        expect(gaps.length).toBeGreaterThanOrEqual(5);
+        expect(gaps.length).toBeGreaterThanOrEqual(28);
+        expect(opens.length).toBeLessThanOrEqual(33);
         expect(Math.min(...gaps)).toBeGreaterThanOrEqual(15);
         expect(lines.some((l) => l.includes('restarted successfully'))).toBe(false);
         expect(lines.some((l) => l.includes('failed: start failed'))).toBe(true);

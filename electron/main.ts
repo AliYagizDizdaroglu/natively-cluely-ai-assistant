@@ -2106,6 +2106,7 @@ export class AppState {
     console.log('[Main] Starting Meeting...', metadata);
     this.outputFollow.disarm();   // armed again once this meeting's capture has started
     this.micRecovery.disarm();
+    this.stopAudioTest();   // one left running (Settings open while a calendar starts the meeting) would hold the recovery off
 
     // PR #173: Reset audio recovery state for fresh session
     this._systemAudioRecoveryInProgress = false;
