@@ -30,6 +30,8 @@ export interface AnswerMessage {
     label?: string;
     /** The source label in force when the bubble was created; a later source event never relabels it. */
     sourceLabel?: string;
+    /** A 🎙 row that continues the answer above it: drawn as a divider. */
+    joined?: true;
     [k: string]: unknown;
 }
 
@@ -266,12 +268,16 @@ export function applyFinalAnswer(
     return [...prev, { ...finalize(null), ...storedTag(meta) }];
 }
 
-/** The 🎙 question bubble. replace=true rewrites the last 🎙 bubble's text. */
+/**
+ * The 🎙 question bubble. replace=true rewrites the last 🎙 bubble's text (and keeps its `joined`). A new row is
+ * `joined` only when the last message is the finished answer of turn `joinsTurn`.
+ */
 export function applyLiveQuestion(
     prev: AnswerMessage[],
     question: string,
     replace: boolean,
-    newId: () => string
+    newId: () => string,
+    joinsTurn?: number
 ): AnswerMessage[] {
     if (replace) {
         const i = lastIndexWhere(prev, (m) => m.role === 'user' && m.text.startsWith('🎙 '));
@@ -282,5 +288,8 @@ export function applyLiveQuestion(
         }
     }
 
-    return [...prev, { id: newId(), role: 'user', text: `🎙 ${question}` }];
+    const last = prev[prev.length - 1];
+    const joined = joinsTurn !== undefined && last?.role === 'system' && last.intent === 'what_to_answer'
+        && !last.isStreaming && !!last.text && last.turnId === joinsTurn;
+    return [...prev, { id: newId(), role: 'user', text: `🎙 ${question}`, ...(joined ? { joined: true as const } : {}) }];
 }

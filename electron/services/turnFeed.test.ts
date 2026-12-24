@@ -247,3 +247,28 @@ describe('lateReportDrop (D1)', () => {
         expect(log).not.toHaveBeenCalled();
     });
 });
+
+describe('answerStart: joinsTurn (Version 2 joined display)', () => {
+    const payloads = (d: Parameters<typeof answerStart>[1], mode: 'fresh' | 'inPlace') => {
+        const { deps } = commitRig();
+        const sent: unknown[] = [];
+        deps.broadcast = (_ch, p) => { sent.push(p); };
+        answerStart(deps, d, 11, mode)();
+        return sent;
+    };
+    const base = { question: 'What is a pod?', intent: 'verbal', source: 'whisper' };
+
+    it.each(['fresh', 'inPlace'] as const)('%s: without the field the payload is today\'s, with no such key', (mode) => {
+        for (const d of [det(4), { ...det(4), joinsTurn: undefined as number | undefined }]) {
+            const [p] = payloads(d, mode);
+            expect(p).toStrictEqual({ ...base, replace: mode === 'inPlace' });
+            expect(p).not.toHaveProperty('joinsTurn');
+        }
+    });
+
+    it.each(['fresh', 'inPlace'] as const)('%s: with it, the payload carries it (0 included)', (mode) => {
+        for (const joinsTurn of [3, 0]) {
+            expect(payloads({ ...det(4), joinsTurn }, mode)).toStrictEqual([{ ...base, replace: mode === 'inPlace', joinsTurn }]);
+        }
+    });
+});

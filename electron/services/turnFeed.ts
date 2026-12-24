@@ -108,11 +108,11 @@ export function lateReportDrop(
 }
 
 /** The subset of main.ts's DetectionInput the commit closures read. */
-export interface CommitDetection { question: string; intent: string; source: string; turnId?: number }
+export interface CommitDetection { question: string; intent: string; source: string; turnId?: number; joinsTurn?: number }
 
 /** main.ts's side effects, injected. The order of the calls in answerStart is today's order in dispatchDetection / the supersede branch. */
 export interface CommitDeps {
-    broadcast(channel: string, payload: { question: string; intent: string; source: string; replace: boolean }): void;
+    broadcast(channel: string, payload: { question: string; intent: string; source: string; replace: boolean; joinsTurn?: number }): void;
     turnAnswered(turnId: number, at: number): void;
     noteAnswered(): void;
     routerAnswered(turnId: number | undefined, question: string): void;
@@ -129,13 +129,15 @@ export interface CommitDeps {
  */
 export function answerStart(deps: CommitDeps, d: CommitDetection, dedupId: number, mode: 'fresh' | 'inPlace'): () => void {
     return () => {
+        // Version 2: the previous answered turn this question is joined to. The key is absent otherwise (Version 1 payloads are unchanged).
+        const joins = d.joinsTurn !== undefined ? { joinsTurn: d.joinsTurn } : {};
         if (mode === 'inPlace') {
             if (d.turnId != null) deps.outcomeDispatched(d.turnId, dedupId);
-            deps.broadcast('live-question', { question: d.question, intent: d.intent, source: d.source, replace: true });
+            deps.broadcast('live-question', { question: d.question, intent: d.intent, source: d.source, replace: true, ...joins });
             void deps.answerDetection(d, { replace: true }).catch((err: any) => deps.logError(`[Main] supersede-answer failed: ${err?.message ?? err}`));
             return;
         }
-        deps.broadcast('live-question', { question: d.question, intent: d.intent, source: d.source, replace: false });
+        deps.broadcast('live-question', { question: d.question, intent: d.intent, source: d.source, replace: false, ...joins });
         if (d.turnId != null) deps.turnAnswered(d.turnId, deps.now());   // D2: the one place an answer is committed to the screen
         deps.noteAnswered();
         deps.routerAnswered(d.turnId, d.question);

@@ -664,3 +664,81 @@ describe('the gemini-4-live source label is a Live label too', () => {
     });
 });
 
+
+describe('applyLiveQuestion: joinsTurn (Version 2 joined display)', () => {
+    let n = 0;
+    const id = () => `j${++n}`;
+    const answered = (turnId: number, over: Partial<AnswerMessage> = {}): AnswerMessage =>
+        ({ id: id(), role: 'system', intent: 'what_to_answer', text: `answer ${turnId}`, isStreaming: false, turnId, ...over });
+    const q = (text: string): AnswerMessage => ({ id: id(), role: 'user', text: `🎙 ${text}` });
+
+    it('joined: the last row is the finished answer of that turn', () => {
+        const prev = [q('one'), answered(1)];
+        const out = applyLiveQuestion(prev, 'two', false, () => 'new', 1);
+        expect(out[2]).toStrictEqual({ id: 'new', role: 'user', text: '🎙 two', joined: true });
+    });
+
+    it.each([
+        ['no joinsTurn', [answered(1)], undefined],
+        ['the last row is a typed question', [answered(1), { id: 't', role: 'user', text: 'typed' }], 1],
+        ['the answer is still streaming', [answered(1, { isStreaming: true })], 1],
+        ['the answer failed (error row)', [{ id: 'e', role: 'system', text: '❌ Error (what_to_answer): x', turnId: 1 }], 1],
+        ['the answer is empty', [answered(1, { text: '' })], 1],
+        ['it is another turn\'s answer', [answered(2)], 1],
+        ['another kind of answer', [answered(1, { intent: 'shorten' })], 1],
+        ['nothing on screen', [], 1],
+    ] as Array<[string, AnswerMessage[], number | undefined]>)('not joined, today\'s row: %s', (_name, prev, joinsTurn) => {
+        const out = applyLiveQuestion(prev, 'two', false, () => 'new', joinsTurn);
+        expect(out[out.length - 1]).toStrictEqual({ id: 'new', role: 'user', text: '🎙 two' });
+    });
+
+    it('a finished "(full answer)" of the previous turn is joined to', () => {
+        const prev = [q('one'), answered(1, { origin: 'live' }), answered(1, { append: true, label: '(full answer)', origin: 'pipeline' })];
+        expect(applyLiveQuestion(prev, 'two', false, () => 'new', 1)[3].joined).toBe(true);
+    });
+
+    it('three in a row: each joined to the one before', () => {
+        let msgs: AnswerMessage[] = [q('one'), answered(1)];
+        msgs = [...applyLiveQuestion(msgs, 'two', false, id, 1), answered(2)];
+        msgs = [...applyLiveQuestion(msgs, 'three', false, id, 2), answered(3)];
+        expect(msgs.filter((m) => m.role === 'user').map((m) => m.joined)).toEqual([undefined, true, true]);
+    });
+
+    it('a correction rewrites only the divider\'s text: the first question and answer are the same objects', () => {
+        const first = q('one'), ans = answered(1);
+        const added = applyLiveQuestion([first, ans], 'two', false, () => 'new', 1);
+        const streaming = [...added, answered(2, { isStreaming: true })];
+        // joinsTurn is not looked at on a correction: neither a missing nor a wrong one changes the row
+        for (const joinsTurn of [undefined, 99, 1]) {
+            const out = applyLiveQuestion(streaming, 'two, corrected', true, () => 'unused', joinsTurn);
+            expect(out).toHaveLength(4);
+            expect(out[0]).toBe(first);
+            expect(out[1]).toBe(ans);
+            expect(out[2]).toStrictEqual({ id: 'new', role: 'user', text: '🎙 two, corrected', joined: true });
+            expect(out[3]).toBe(streaming[3]);
+        }
+    });
+
+    it('a correction of a row that was not joined does not join it', () => {
+        const prev = [q('one'), answered(1), q('two')];
+        expect(applyLiveQuestion(prev, 'two!', true, () => 'unused', 1)[2]).toStrictEqual({ ...prev[2], text: '🎙 two!' });
+    });
+
+    it('a queued second question arrives as a normal add and leaves the first pair untouched', () => {
+        const first = q('one'), ans = answered(1);
+        const out = applyLiveQuestion([first, ans], 'two', false, () => 'new', 1);
+        expect(out[0]).toBe(first);
+        expect(out[1]).toBe(ans);
+        expect(out[2].joined).toBe(true);
+    });
+
+    it('a correction with no question row is added by the same rule', () => {
+        expect(applyLiveQuestion([answered(1)], 'two', true, () => 'new', 1)[1].joined).toBe(true);
+    });
+
+    it('known case: a late "(full answer)" of turn 1 lands under question 2 (no new code)', () => {
+        let msgs: AnswerMessage[] = applyLiveQuestion([q('one'), answered(1, { origin: 'live' })], 'two', false, id, 1);
+        msgs = applyAnswerToken(msgs, 'full one', false, id, undefined, { turnId: 1, origin: 'pipeline', append: true, label: '(full answer)' });
+        expect(msgs.map((m) => m.role === 'user' ? m.text : `${m.turnId}${m.append ? ' full' : ''}`)).toEqual(['🎙 one', '1', '🎙 two', '1 full']);
+    });
+});
