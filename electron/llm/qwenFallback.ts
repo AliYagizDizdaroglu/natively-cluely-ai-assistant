@@ -287,7 +287,7 @@ async function restartLlama(env: NodeJS.ProcessEnv, gen: number): Promise<void> 
 
 /**
  * The section 3 rule (q4-default PLAN), flag on: llama ready -> 'llama'; llama unavailable or down -> stop it, then warm Ollama: ok -> 'ollama',
- * failed -> 'none' (logged loudly). A READY server that exits mid-meeting is started once more (restartLlama), never Ollama: one restart
+ * failed -> 'none' (logged loudly). A READY server that exits mid-meeting, or is killed as frozen (checkLlamaFrozen), is started once more (restartLlama), never Ollama: one restart
  * per meeting; if it fails, or the server crashes again, there is no backup until the next meeting. Every await is followed by a
  * generation check: a meeting that ended, a quit, or a newer start makes this coroutine return without setting or warming anything.
  */
