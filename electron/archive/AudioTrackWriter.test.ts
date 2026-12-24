@@ -203,30 +203,93 @@ describe('AudioTrackWriter', () => {
         expect(Math.max(...fake.sizes)).toBeLessThanOrEqual(64_000);
     });
 
-    it('12. clock jump: pads 32 000 samples per call until aligned, never a big write, no FAILED', async () => {
+    it('12. clock jump (sleep): the silence is written in slices off the write() call, never a big write, no FAILED', async () => {
         const err = vi.spyOn(console, 'error').mockImplementation(() => {});
         const fake = new FakeStream();
         const w = new AudioTrackWriter('x', START, () => fake, label);
         for (let k = 1; k <= 50; k++) w.write(c48(500), 48000, START + 20 * k);
         await tick();
-        let at = START + 1_200_000;
-        let before = fake.sizes.length;
-        w.write(c48(500), 48000, at);
-        expect(fake.sizes.slice(before)).toEqual([64_000, 640]);
-        let calls = 1;
-        while (w.stats().writtenSamples < Math.round((at - START) * 16) - 320) {
-            await tick();
-            at += 20;
-            before = fake.sizes.length;
-            const padBefore = w.stats().paddedSamples;
-            w.write(c48(500), 48000, at);
-            expect(w.stats().paddedSamples - padBefore).toBeLessThanOrEqual(32_000);
-            calls++;
-            if (calls > 2000) throw new Error('never aligned');
-        }
-        expect(calls).toBeGreaterThan(500);
-        expect(Math.abs(w.stats().writtenSamples - Math.round((at - START) * 16))).toBeLessThanOrEqual(320);
+        const before = fake.sizes.length;
+        w.write(c48(500), 48000, START + 1_200_000);
+        expect(fake.sizes.length).toBe(before); // nothing is written on the audio path
+        for (let i = 0; i < 100_000 && w.stats().writtenSamples < 1_200_000 * 16; i++) await tick();
+        expect(w.stats().writtenSamples).toBe(1_200_000 * 16);
         expect(Math.max(...fake.sizes)).toBeLessThanOrEqual(64_000);
+        expect(fake.peak).toBeLessThanOrEqual(8 * 1024 * 1024);
         expect(err).not.toHaveBeenCalled();
+    });
+
+    /** 1 s of speech, a 5 min sleep, then 100 numbered 20 ms chunks arriving while the silence is still being written. */
+    const afterSleep = (w: AudioTrackWriter) => {
+        for (let k = 1; k <= 50; k++) w.write(c48(500), 48000, START + 20 * k);
+        for (let k = 1; k <= 100; k++) w.write(c48(k), 48000, START + 301_000 + 20 * k);
+    };
+
+    it('13. after a sleep the first speech is in one piece: exact content at its place on the timeline', async () => {
+        const f = newFile();
+        const w = new AudioTrackWriter(f, START, realStream, label);
+        afterSleep(w);
+        await w.close(303_000);
+        const { samples } = readWav(f);
+        expect(samples.length).toBe(303_000 * 16);
+        const at = 301_000 * 16;
+        expect(samples.subarray(16_000, at).every((v) => v === 0)).toBe(true);
+        for (let i = 0; i < 100 * 320; i++) if (samples[at + i] !== Math.floor(i / 320) + 1) throw new Error(`sample ${at + i} = ${samples[at + i]}`);
+        expect(w.stats().realSamples).toBe(150 * 320);
+    });
+
+    it('14. quit while the silence is still being written keeps the speech that was waiting', async () => {
+        const f = newFile();
+        const w = new AudioTrackWriter(f, START, realStream, label);
+        afterSleep(w);
+        await w.abandon();
+        const { samples } = readWav(f);
+        const tail = samples.subarray(samples.length - 100 * 320);
+        for (let i = 0; i < tail.length; i++) if (tail[i] !== Math.floor(i / 320) + 1) throw new Error(`tail sample ${i} = ${tail[i]}`);
+    });
+
+    it('15. a disk error during the catch-up fails the track once and close() still returns', async () => {
+        const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const fake = new FakeStream({ errorAfter: 60 });
+        const w = new AudioTrackWriter('x', START, () => fake, label);
+        afterSleep(w);
+        await w.close(303_000);
+        expect(err.mock.calls.filter((c) => String(c[0]).includes('[Archive] FAILED'))).toHaveLength(1);
+        expect(w.stats().error).toContain('ENOSPC');
+    });
+
+    it('16. stats carry the last capture sample rate and when real sound last arrived', () => {
+        const w = new AudioTrackWriter('x', START, () => new FakeStream(), label);
+        expect(w.stats().sampleRate).toBeNull();
+        expect(w.lastRealAtMs).toBeNull();
+        w.write(c48(5), 48000, START + 20);
+        w.write(chunk(44100, 20, 0), 44100, START + 40);
+        expect(w.stats().sampleRate).toBe(44100);
+        expect(w.lastRealAtMs).toBe(START + 20);
+        expect(w.lastAtMs).toBe(START + 40);
+    });
+
+    it('17. a second long hole among the waiting chunks keeps their order', async () => {
+        const f = newFile();
+        const w = new AudioTrackWriter(f, START, realStream, label);
+        w.write(c48(500), 48000, START + 20);
+        w.write(c48(1), 48000, START + 300_020);
+        w.write(c48(2), 48000, START + 600_020);
+        w.write(c48(3), 48000, START + 600_040);
+        await w.close(601_000);
+        const { samples } = readWav(f);
+        expect(samples.length).toBe(601_000 * 16);
+        expect([samples[300_000 * 16], samples[600_000 * 16], samples[600_020 * 16]]).toEqual([1, 2, 3]);
+    });
+
+    it('18. speech waiting behind a silence is capped like the disk backlog', () => {
+        const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const w = new AudioTrackWriter('x', START, () => new FakeStream(), label);
+        w.write(c48(500), 48000, START + 20);
+        const big = chunk(16000, 1000, 800);
+        for (let k = 1; k <= 300; k++) w.write(big, 16000, START + 600_000 + 1000 * k);
+        expect(w.stats().error).toContain('waiting behind a silence');
+        expect(err).toHaveBeenCalledTimes(1);
+        void w.abandon();
     });
 });

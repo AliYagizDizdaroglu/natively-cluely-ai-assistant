@@ -285,9 +285,11 @@ import { describeLocalLlamaAtStartup, llamaStartupCleanup, killLlamaSync, meetin
 import { describeQwenFallbackAtStartup, qwenMeetingStart, qwenMeetingEnd, qwenQuitRelease, qwenFallbackEnabled, qwenBreakerN } from './llm/qwenFallback'
 import { describeFollowUpParentAtStartup } from './llm/followUpParent'
 import { describeEarlierQuestionAtStartup } from './llm/earlierQuestion'
-import { InterviewArchive } from './archive/InterviewArchive'
+import { InterviewArchive, preserveCrashLogs, ArchiveStatus } from './archive/InterviewArchive'
 import { resolveArchiveMode, describeArchiveAtStartup } from './archive/archiveMode'
-import { readAppCommit, readDistBuiltAt } from './archive/appInfo'
+import { readBuildInfo } from './archive/appInfo'
+import { readSwitches } from './archive/setupInfo'
+import { AudioDevices } from './audio/AudioDevices'
 import { waitAtMost } from './archive/waitAtMost'
 
 // Where interviews are archived: local only, never under OneDrive-synced Desktop/Documents. Null off Windows.
@@ -567,9 +569,11 @@ export class AppState {
         diagLogPath: path.join(process.cwd(), 'verbal-diag.log'),
         readMeeting: id => DatabaseManager.getInstance().getMeetingExportRows(id),
         integrity: () => DatabaseManager.getInstance().getStartupIntegrity(),
-        appInfo: { commit: readAppCommit(app.getAppPath()), distBuiltAt: readDistBuiltAt(app.getAppPath()) },
+        appInfo: (this.buildInfo = readBuildInfo(app.getAppPath())),
         now: Date.now,
         openStream: f => fs.createWriteStream(f, { flags: 'a' }),
+        setup: () => this.archiveSetup(),
+        onStatus: status => this.broadcast('archive-status', status),
       })
       if (mode.on) this.intelligenceManager.setMeetingLifecycleListener(this.interviewArchive)
     }
@@ -1619,6 +1623,7 @@ export class AppState {
     // Remember the input id so the mic-recovery handler can recreate with the
     // same selection if the cpal stream errors out mid-meeting.
     this._lastRequestedInputDeviceId = inputDeviceId || undefined;
+    this._lastRequestedOutputDeviceId = outputDeviceId || undefined;
     // Reset mic recovery counter for the new device choice.
     this._micRecoveryAttempts = 0;
 
@@ -1720,6 +1725,7 @@ export class AppState {
         });
       } catch (err2) {
         console.error('[Main] Failed to initialize SystemAudioCapture (Default):', err2);
+        this.interviewArchive?.captureError('interviewer', (err2 as Error)?.message ?? 'no system audio capture');
         this.broadcastDeviceSelection({
           kind: 'output',
           requested: outputDeviceId || null,
@@ -1788,6 +1794,7 @@ export class AppState {
         });
       } catch (err2) {
         console.error('[Main] Failed to initialize MicrophoneCapture (Default):', err2);
+        this.interviewArchive?.captureError('me', (err2 as Error)?.message ?? 'no microphone capture');
         this.broadcastDeviceSelection({
           kind: 'input',
           requested: inputDeviceId || null,
@@ -1866,6 +1873,7 @@ export class AppState {
 
     this.systemAudioCapture.on('error', async (err: Error) => {
       if (!this.isMeetingActive) return; // Only attempt recovery during active meetings
+      this.interviewArchive?.captureError('interviewer', err.message);
 
       const now = Date.now();
       this._systemAudioLastFailureAt = now;
@@ -1918,12 +1926,14 @@ export class AppState {
   private _micRecoveryTimer: NodeJS.Timeout | null = null;
   /** Last input device id passed to reconfigureAudio; used by mic recovery. */
   private _lastRequestedInputDeviceId: string | undefined = undefined;
+  private _lastRequestedOutputDeviceId: string | undefined = undefined;
 
   private setupMicRecoveryHandler(): void {
     if (!this.microphoneCapture) return;
 
     this.microphoneCapture.on('error', async (err: Error) => {
       if (!this.isMeetingActive) return;
+      this.interviewArchive?.captureError('me', err.message);
 
       if (this._micRecoveryInProgress || this._micRecoveryAttempts >= 3) {
         console.warn(
@@ -2149,6 +2159,12 @@ export class AppState {
       this.intelligenceManager.setMeetingMetadata(metadata);
     }
 
+    // Known before the archive's first setup read (reconfigureAudio, which also sets them, runs later).
+    if (metadata?.audio) {
+      this._lastRequestedInputDeviceId = metadata.audio.inputDeviceId || undefined;
+      this._lastRequestedOutputDeviceId = metadata.audio.outputDeviceId || undefined;
+    }
+
     // Persist the interview every 60 s from here on, so a crash, kill or quit does not lose it.
     this.intelligenceManager.startMeetingAutosave();
 
@@ -2215,6 +2231,8 @@ export class AppState {
         console.log('[Main] Audio pipeline started successfully.');
       } catch (err) {
         console.error('[Main] Error initializing audio pipeline:', err);
+        this.interviewArchive?.captureError('interviewer', (err as Error).message);
+        this.interviewArchive?.captureError('me', (err as Error).message);
         // Notify UI so user knows microphone/audio failed to start
         this.broadcast('meeting-audio-error', (err as Error).message || 'Audio pipeline failed to start');
       }
@@ -2610,6 +2628,46 @@ export class AppState {
       chunk,
       (track === 'interviewer' ? this.systemAudioCapture : this.microphoneCapture)?.getSampleRate() ?? 48000,
     )
+  }
+
+  public getArchiveStatus(): ArchiveStatus {
+    return this.interviewArchive?.status() ?? { state: 'off', detail: 'recording is not available here' }
+  }
+
+  private buildInfo: ReturnType<typeof readBuildInfo> | null = null
+
+  private archiveDeviceNames: { inputs: string[]; outputs: string[] } | null = null   // listed once per run: a native call
+
+  /** The run's setup for the archive manifest. No secret: switches by allow-list, models, provider and device names. */
+  private archiveSetup(): Record<string, unknown> {
+    const { CredentialsManager } = require('./services/CredentialsManager')
+    const cm = CredentialsManager.getInstance()
+    if (!this.archiveDeviceNames) {
+      const t0 = Date.now()   // a synchronous native call on the meeting-start path: its cost is logged
+      this.archiveDeviceNames = {
+        inputs: AudioDevices.getInputDevices().map(d => d.name),
+        outputs: AudioDevices.getOutputDevices().map(d => d.name),
+      }
+      console.log(`[Archive] device listing took ${Date.now() - t0} ms`)
+    }
+    return {
+      switches: readSwitches(process.env),
+      models: {
+        answer: this.processingHelper.getLLMHelper().getCurrentModelId(),
+        default: cm.getDefaultModel(),
+        router: this.routerModel.model,
+        detector: process.env.NATIVELY_QUESTION_DETECTION_MODEL ?? 'openai/gpt-oss-20b',
+      },
+      stt: { provider: resolveSttProvider(cm.getSttProvider(), process.env.NATIVELY_STT_PROVIDER, app.isPackaged).provider, language: cm.getSttLanguage() },
+      liveMode: this.liveMode,
+      devices: {
+        requestedInput: this._lastRequestedInputDeviceId ?? 'default',
+        requestedOutput: this._lastRequestedOutputDeviceId ?? 'default',
+        ...this.archiveDeviceNames,
+      },
+      headMovedAt: this.buildInfo?.headMovedAt ?? null,
+      buildOlderThanHead: this.buildInfo?.buildOlderThanHead ?? null,
+    }
   }
 
   /** Startup: archive the interviews a crash, kill or quit left in staging. Runs after recovery has titled their rows. */
@@ -3833,9 +3891,12 @@ async function initializeApp() {
 
   // Reset the log file on every startup so each run starts clean.
   // The previous session's log is preserved as .log.1 for post-mortem use.
+  let preserved: string[] = []
   try {
     const logFile = getLogFile();
     if (logFile) {
+      const root = archiveRoot()
+      if (root) preserved = preserveCrashLogs(root, logFile)   // before the rename below: a crashed meeting keeps its log
       if (fs.existsSync(logFile)) {
         const prev = logFile + '.1';
         if (fs.existsSync(prev)) fs.unlinkSync(prev);
@@ -3844,6 +3905,7 @@ async function initializeApp() {
       fs.writeFileSync(logFile, `=== Natively session started ${new Date().toISOString()} ===\n`);
     }
   } catch { /* non-fatal */ }
+  for (const line of preserved) console.log(line)
 
   // Validate the verbal hedge's env once, here — after whenReady (so the log file above already
   // exists) and before credentials, IPC or any window. h40c re-review N1: this used to run right
