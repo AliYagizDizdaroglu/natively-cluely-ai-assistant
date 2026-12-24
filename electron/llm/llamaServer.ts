@@ -120,7 +120,7 @@ export function describeLocalLlamaAtStartup(
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
-// Lifecycle (q4-1210 Task 7): one server per meeting. States: off -> loading -> warming -> ready; down (the child exited, the load
+// Lifecycle (q4-1210 Task 7): one server per meeting. States: off -> loading -> warming -> ready; down (the child exited or froze, the load
 // timed out); unavailable (a file missing, a foreign listener on the port, not win32). One log line per transition. Every effect goes
 // through `LlamaDeps` so the tests spawn nothing; the defaults are the real ones. win32 kill path only (taskkill).
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -234,7 +234,12 @@ const HEALTH_REQUEST_TIMEOUT_MS = 2000;
 /** Timeout of a process lookup (netstat, the command-line read). */
 const LOOKUP_TIMEOUT_MS = 10_000;
 
-interface Session { pid: number | undefined; watchdogPid: number | undefined; exited: boolean; stopping: boolean; ctl: AbortController }
+interface Session {
+    pid: number | undefined; watchdogPid: number | undefined; exited: boolean; stopping: boolean; ctl: AbortController;
+    cfg: LlamaConfig;
+    /** The freeze check killed this server; `checking` is set while one runs. */
+    frozen?: boolean; checking?: boolean;
+}
 let state: LlamaState = 'off';
 let session: Session | null = null;
 let starting: Promise<void> | null = null;
@@ -252,7 +257,7 @@ const setState = (s: LlamaState) => { state = s; };
 let why = '';
 export const llamaState = (): LlamaState => state;
 export const llamaWhy = (): string => why;
-/** Called once when a READY server exits by itself (not on a stop or quit, nor during the load or warm-up). qwenFallback sets it per meeting. */
+/** Called once when a READY server exits by itself or is killed as frozen (not on a stop or quit, nor during the load or warm-up). qwenFallback sets it per meeting. */
 let onCrash: (() => void) | null = null;
 export const setLlamaCrashHandler = (cb: () => void): void => { onCrash = cb; };
 /** Test hook: the module state. */
@@ -392,7 +397,7 @@ async function runStart(env: NodeJS.ProcessEnv, d: LlamaDeps, myGen: number): Pr
         return unavailable(`commit ${n(r.commitUsedMB)}+${n(LLAMA_COMMIT_MB)} > ${Math.round(LLAMA_COMMIT_CEILING * 100)}% of ${n(r.commitLimitMB)} MB`);
     }
     if (r.vramFreeMB < LLAMA_VRAM_MB) return unavailable(`vram free ${n(r.vramFreeMB)} < ${n(LLAMA_VRAM_MB)} MiB`);
-    const s: Session = { pid: undefined, watchdogPid: undefined, exited: false, stopping: false, ctl: new AbortController() };
+    const s: Session = { pid: undefined, watchdogPid: undefined, exited: false, stopping: false, ctl: new AbortController(), cfg };
     session = s;
     const stale = await cleanStale(cfg, d, true);
     if (s.stopping) return;   // N2: stopped meanwhile: do not touch the module state a newer start may own
@@ -410,13 +415,12 @@ async function runStart(env: NodeJS.ProcessEnv, d: LlamaDeps, myGen: number): Pr
         s.exited = true; setState('down'); d.log(`spawn error ${e?.code ?? errMsg(e)}`);
     });
     child.on('exit', (code: number | null) => {
+        if (s.frozen) { forgetPids(s); return; }   // the freeze check's kill landed: it has logged and handed over already
         if (s.stopping || s.exited) return;
         const wasReady = state === 'ready';
         s.exited = true; setState('down'); d.log(`exited code=${code}`);
-        s.pid = undefined; s.watchdogPid = undefined;   // dead (the watchdog exits by itself within ~1 s): Windows may reuse the pids, so no later stop may kill them
-        if (!wasReady) return;
-        try { d.fs.renameSync(cfg.logFile, `${cfg.logFile}.crash`); } catch { /* evidence only */ }   // the next start truncates the log
-        const cb = onCrash; onCrash = null; cb?.();   // one-shot: one restart per meeting
+        forgetPids(s);
+        if (wasReady) afterCrash(s, d);
     });
     if (s.pid !== undefined) {
         d.log(`spawned pid=${s.pid}`);
@@ -448,6 +452,62 @@ async function runStart(env: NodeJS.ProcessEnv, d: LlamaDeps, myGen: number): Pr
     d.log(`ready ${d.now() - t0}ms`);
     await warmUp(s, cfg, d);   // a failure marks the session exited and the state down (M4)
     if (!s.exited && !s.stopping) setState('ready');
+}
+
+/** The process is gone (the watchdog exits by itself within ~1 s): Windows may reuse the pids, so no later stop may kill them. */
+function forgetPids(s: Session): void { s.pid = undefined; s.watchdogPid = undefined; }
+
+/** A READY server is lost (it exited, or was killed as frozen): keep its log, then hand over. */
+function afterCrash(s: Session, d: LlamaDeps): void {
+    try { d.fs.renameSync(s.cfg.logFile, `${s.cfg.logFile}.crash`); } catch { /* evidence only */ }   // the next start truncates the log
+    const cb = onCrash; onCrash = null; cb?.();   // one-shot: one restart per meeting
+}
+
+// ---- the freeze check ----
+// Provenance (24 Dec 2026, busy.mjs, the app's arguments, 18 real prompts): /health answered in at most 10 ms during the cold first
+// request, during generation and under a 10-process CPU load (528 polls, 0 failures). A suspended server: /health never answers.
+export const FREEZE_HEALTH_TIMEOUT_MS = 1500;
+export const FREEZE_HEALTH_TRIES = 2;
+export const FREEZE_HEALTH_GAP_MS = 500;
+
+/**
+ * A server that is alive but never answers would stay `ready` for the whole meeting. The leg calls this when it gets no first word or
+ * goes silent mid-answer. ANY HTTP answer from /health (200 or 503) means alive: nothing changes. No answer on every try: the crash path
+ * (state down, our pid killed, the one-shot handler; once that is used up there is no restart, and later answers skip the backup at once).
+ * KNOWN LIMIT, on purpose: a server whose HTTP thread answers /health while generation is stuck is reported alive and not killed, because
+ * a slow server must never be killed as frozen. A stop, a quit or a new session during the check wins. Never throws.
+ */
+export async function checkLlamaFrozen(reason: string, partial?: Partial<LlamaDeps>): Promise<void> {
+    const s = session;
+    if (state !== 'ready' || !s || s.exited || s.checking) return;
+    const d = merge(partial);
+    const current = () => session === s && state === 'ready' && !s.exited && !s.stopping;
+    s.checking = true;
+    try {
+        for (let i = 0; i < FREEZE_HEALTH_TRIES; i++) {
+            if (i > 0) await d.sleep(FREEZE_HEALTH_GAP_MS, s.ctl.signal);   // rejects on a stop
+            if (!current()) return;
+            const probe = new AbortController();
+            const timer = setTimeout(() => probe.abort(), FREEZE_HEALTH_TIMEOUT_MS);
+            const onStop = () => probe.abort();
+            s.ctl.signal.addEventListener('abort', onStop, { once: true });
+            try {
+                await d.fetch(`http://127.0.0.1:${s.cfg.port}/health`, { signal: probe.signal });
+                if (current()) d.log(`health ok after ${reason}`);
+                return;
+            } catch { /* no answer */ } finally { clearTimeout(timer); s.ctl.signal.removeEventListener('abort', onStop); }
+        }
+        if (!current()) return;
+        s.exited = true; s.frozen = true; setState('down');
+        why = `frozen (no health answer after ${reason})`; d.log(why);   // the last line: llamaWhy() carries it to the restart
+        if (s.pid !== undefined) await killPid(s.pid, d);   // the pids stay until the exit event: after a failed kill, the meeting end tries again
+        if (session !== s || s.stopping) return;
+        afterCrash(s, d);
+    } catch (e) {
+        if (!s.stopping) d.log(`freeze check failed ${errMsg(e)}`);
+    } finally {
+        s.checking = false;
+    }
 }
 
 function spawnWatchdog(s: Session, d: LlamaDeps): void {

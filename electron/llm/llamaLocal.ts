@@ -1,6 +1,6 @@
 import { QWEN_FIRST_TOKEN_MS, QWEN_TOTAL_MS } from './qwenFallback';
 import { QwenDeadlineError, QwenTotalTimeoutError, type QwenDoneInfo } from './qwenLocal';
-import { LLAMA_DEFAULT_PORT, LLAMA_SAMPLING } from './llamaServer';
+import { LLAMA_DEFAULT_PORT, LLAMA_SAMPLING, checkLlamaFrozen } from './llamaServer';
 import { CUE_RULE } from './prompts';
 
 export { LLAMA_DEFAULT_PORT, LLAMA_SAMPLING };   // defined in llamaServer.ts (a leaf module): the leg, the warm-up and the server must agree on them
@@ -17,6 +17,21 @@ export function cueRuleToUser(system: string, user: string): { system: string; u
     return { system: parts.join(''), user: `${CUE_RULE.trim()}\n\n${user}` };
 }
 
+/**
+ * No bytes for this long after the first piece = the answer has stalled. Provenance (24 Dec 2026, busy.mjs, the app's arguments, 18 real
+ * prompts): the longest gap between streamed chunks was 96 ms (72 ms under a CPU load). A llama winner has no mid-answer re-ask today
+ * (LLMHelper's deliverQwen keeps the partial answer); should it get one, this value must leave it
+ * room: the answer stall of 10 s less a 2 s reserve.
+ */
+export const LLAMA_SILENCE_MS = 4000;
+
+/**
+ * The end of the silence limit is a second, short timer: after an app stall longer than the limit, Node runs the overdue first timer before
+ * it reads the socket, and the second timer leaves room for that read, so bytes already waiting are not taken for silence (B-review M1:
+ * without it, 4 of 4 healthy answers were cut after a 4.5 s block).
+ */
+const SILENCE_LAST_STEP_MS = 250;
+
 /** What ollamaChatStream's done info carries, plus the length of the reasoning text llama-server streamed and this leg never yields. */
 export type LlamaDoneInfo = QwenDoneInfo & { reasoningChars: number };
 
@@ -26,6 +41,8 @@ export type LlamaChatArgs = {
     /** The leg's stop signal; the request is aborted when it fires. */
     signal?: AbortSignal;
     firstTokenMs?: number;
+    /** Overrides LLAMA_SILENCE_MS (tests with real timers). */
+    silenceMs?: number;
     port?: number;
     onDone?: (info: LlamaDoneInfo) => void;
     fetchImpl?: typeof fetch;
@@ -34,12 +51,14 @@ export type LlamaChatArgs = {
 /**
  * One streamed llama-server chat (OpenAI-compatible SSE) on the hedge's two strings: the ollamaChatStream contract. Yields only non-empty
  * `delta.content`; `delta.reasoning_content` is counted, never yielded. The first-token deadline (QWEN_FIRST_TOKEN_MS, 8,333 ms) is
- * cleared at the first piece; the whole request is bounded by QWEN_TOTAL_MS; the request is ALWAYS aborted in `finally` (a consumer
+ * cleared at the first piece; after it, a single read that brings no bytes for LLAMA_SILENCE_MS ends the answer (the time the consumer
+ * holds a piece is not counted). Either of the two asks checkLlamaFrozen whether the server still answers. The whole request is bounded by QWEN_TOTAL_MS; the request is ALWAYS aborted in `finally` (a consumer
  * .return(), a supersede, a normal end). Never AbortSignal.any: it leaks under Electron 33. Failures throw: refused, non-200, a server
  * error line, a malformed line, the deadlines.
  */
 export async function* llamaChatStream(a: LlamaChatArgs): AsyncGenerator<string, void, unknown> {
     const firstTokenMs = a.firstTokenMs ?? QWEN_FIRST_TOKEN_MS;
+    const silenceMs = a.silenceMs ?? LLAMA_SILENCE_MS;
     const fetchImpl = a.fetchImpl ?? ((...args: Parameters<typeof fetch>) => globalThis.fetch(...args));
     const ctl = new AbortController();
     let deadlineHit = false;
@@ -47,6 +66,7 @@ export async function* llamaChatStream(a: LlamaChatArgs): AsyncGenerator<string,
     let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => { deadlineHit = true; ctl.abort(); }, firstTokenMs);
     const clearDeadline = () => { if (timer) { clearTimeout(timer); timer = null; } };
     let totalHit = false;
+    let silenceHit = false;
     const totalTimer = setTimeout(() => { totalHit = true; ctl.abort(); }, QWEN_TOTAL_MS);
     const onStop = () => ctl.abort();
     if (a.signal) { if (a.signal.aborted) ctl.abort(); else a.signal.addEventListener('abort', onStop, { once: true }); }
@@ -83,7 +103,14 @@ export async function* llamaChatStream(a: LlamaChatArgs): AsyncGenerator<string,
             return typeof piece === 'string' && piece ? piece : null;
         };
         outer: for (;;) {
-            const { value, done } = await reader.read();
+            // Armed around the read only: a slow consumer parks the generator at `yield`, which is not the server's silence.
+            // In two steps (SILENCE_LAST_STEP_MS); `silence` always names the timer in force.
+            let silence = sawFirst ? setTimeout(() => {
+                silence = setTimeout(() => { silenceHit = true; ctl.abort(); }, SILENCE_LAST_STEP_MS);
+            }, silenceMs - SILENCE_LAST_STEP_MS) : undefined;
+            let chunk: Awaited<ReturnType<typeof reader.read>>;
+            try { chunk = await reader.read(); } finally { clearTimeout(silence); }
+            const { value, done } = chunk;
             if (done) break;
             buf += dec.decode(value, { stream: true });
             let i: number;
@@ -102,7 +129,8 @@ export async function* llamaChatStream(a: LlamaChatArgs): AsyncGenerator<string,
             });
         }
     } catch (e) {
-        if (deadlineHit && !sawFirst) throw new QwenDeadlineError(firstTokenMs);
+        if (deadlineHit && !sawFirst) { void checkLlamaFrozen('missed first word'); throw new QwenDeadlineError(firstTokenMs); }
+        if (silenceHit) { void checkLlamaFrozen('silence mid-answer'); throw new Error(`llama-server silent for ${silenceMs}ms mid-answer`); }
         if (totalHit) throw new QwenTotalTimeoutError(QWEN_TOTAL_MS);
         throw e;
     } finally {
