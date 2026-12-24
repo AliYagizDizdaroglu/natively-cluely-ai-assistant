@@ -2801,7 +2801,7 @@ export class AppState {
       send, addHistory: (text, q) => this.intelligenceManager.addAssistantMessage(text, q),
       diag: routerDiag, capture: (line) => console.log(line), hidden: (line) => console.log(line),
       markShown: (turnId, shown, past) => this.intelligenceManager.markTurnShown(turnId, shown, past),
-      liveAnswer: (_turnId, text, q) => this.intelligenceManager.logLiveAnswer(q ?? 'What to Answer', text, this.routerModel.model),
+      liveAnswer: (turnId, text, q) => this.intelligenceManager.logLiveAnswer(turnId, q ?? 'What to Answer', text, this.routerModel.model),
       liveLabel: this.routerModel.model,
       toolMode: this.routerModel.model === ROUTER4_MODEL,
     })

@@ -71,6 +71,7 @@ export class SessionTracker {
     private archiveUsage: any[] = [];
     // R1 H1: the router's word on whether a turn's pipeline answer was on screen, for rows logged after it said so.
     private turnShown = new Map<number, boolean>();
+    private turnFrom = new Map<number, number>();   // the first row of a turn a later mark may still change: rows before a supersede are settled
     private sessionStartTime: number = Date.now();
 
     // Rolling summarization: epoch summaries preserve early context when arrays are compacted
@@ -500,11 +501,12 @@ export class SessionTracker {
     /** `past`: rows already logged for the turn change too; false when only the answers still to come are meant. */
     markTurnShown(turn: number, shown: boolean, past: boolean): void {
         this.turnShown.set(turn, shown);
-        if (past) for (const u of this.archiveUsage) if (u.turn === turn) u.shown = shown;
+        if (!past) { this.turnFrom.set(turn, this.archiveUsage.length); return; }   // a supersede
+        for (const u of this.archiveUsage.slice(this.turnFrom.get(turn) ?? 0)) if (u.turn === turn && !u.live) u.shown = shown;
     }
 
     pushUsage(entry: any): void {
-        const shown = entry.turn != null ? this.turnShown.get(entry.turn) : undefined;
+        const shown = entry.turn != null && !entry.live ? this.turnShown.get(entry.turn) : undefined;   // a Live row is what was on screen
         if (shown !== undefined) entry.shown = shown;
         this.fullUsage.push(entry);
         this.archiveUsage.push(entry);
@@ -538,6 +540,7 @@ export class SessionTracker {
         this.archiveTranscript = [];
         this.archiveUsage = [];
         this.turnShown.clear();
+        this.turnFrom.clear();
         this.transcriptEpochSummaries = [];
         this.sessionStartTime = Date.now();
         this.lastAssistantMessage = null;

@@ -19,6 +19,7 @@ import { qwenBreakerReset, qwenBreakerFailure, qwenBreakerEntry, setBackupForTes
 import { llamaConfig, localLlamaEnabled } from './llamaServer';
 import { plan, resetSdk, sdkModels, captureConsole, generateContentStream, type SdkStep } from './hedgeTestKit';
 import { CUE_RULE } from './prompts';
+import { setPromptArchiveSink } from './promptCapture';
 
 const MSG = 'How would you shard this?';
 const ENV = ['NATIVELY_VERBAL_HEDGE', 'NATIVELY_VERBAL_HEDGE_TRIGGER_MS', 'NATIVELY_QWEN_FALLBACK', 'NATIVELY_LOCAL_LLAMA', 'NATIVELY_LLAMA_PORT', 'NATIVELY_QWEN_START_MS', 'NATIVELY_QWEN_STALL_MS', 'NATIVELY_GEMINI_THINKING_LEVEL', 'NATIVELY_VERBAL_PRIMARY_MODEL'];
@@ -140,6 +141,17 @@ describe('q4-1214 B: the cue rule moves to the user message on the llama leg onl
         const gem = geminiSystems();
         expect(gem.length).toBeGreaterThan(0);
         for (const s of gem) expect(s.includes(CUE_RULE)).toBe(true);
+    });
+    it('the interview archive gets the exact two strings llama-server was sent (the cue rule moved to the user turn)', async () => {
+        const lines: any[] = [];
+        setPromptArchiveSink((l) => lines.push(l));
+        try { await run(CUE_MSG, true); } finally { setPromptArchiveSink(null); }
+        const [sys, user] = llamaCalls()[0].body.messages;
+        const mine = lines.filter((l) => l.leg === 'qwen-llama');
+        expect(mine).toHaveLength(1);
+        expect(mine[0]).toMatchObject({ system: sys.content, user: user.content });
+        expect(mine[0].user.startsWith(CUE_RULE.trim())).toBe(true);
+        expect(mine[0].system).not.toContain('[CUES FIRST]');
     });
     it('llama leg: a cue and a non-cue question send the same system message', async () => {
         await run(CUE_MSG, true);

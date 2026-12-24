@@ -612,6 +612,11 @@ export class IntelligenceEngine extends EventEmitter {
             if (this.turnHistorySink && options.turnId != null) this.turnHistorySink(options.turnId, fullAnswer, settled ?? undefined);
             else this.session.addAssistantMessage(fullAnswer, settled ?? undefined);
 
+            // CQ-05 fix: only emit the "complete" event after a non-aborted stream.
+            // The renderer already has all tokens — this is for metadata only (e.g. copying, history).
+            this.emit('suggested_answer', fullAnswer, question || 'What to Answer', confidence, options.replaceAnswer === true, options.turnId ?? undefined);
+
+            // After the final: a replacing answer with no token tells the arbiter only there, and its row must get that mark.
             this.session.pushUsage({
                 type: 'assist',
                 timestamp: Date.now(),
@@ -622,10 +627,6 @@ export class IntelligenceEngine extends EventEmitter {
                 shown: true,   // the router says otherwise through SessionTracker.markTurnShown
             });
             unrecorded = '';
-
-            // CQ-05 fix: only emit the "complete" event after a non-aborted stream.
-            // The renderer already has all tokens — this is for metadata only (e.g. copying, history).
-            this.emit('suggested_answer', fullAnswer, question || 'What to Answer', confidence, options.replaceAnswer === true, options.turnId ?? undefined);
 
             endKind = placeholderFailure ? 'failed' : 'completed';
             this.setMode('idle');
@@ -811,6 +812,7 @@ export class IntelligenceEngine extends EventEmitter {
         console.log('[IntelligenceEngine] runClarify called');
         this.setMode('clarify');
 
+        let unrecorded = '';
         try {
             if (!this.clarifyLLM) {
                 console.error('[IntelligenceEngine] ClarifyLLM not initialized');
@@ -835,10 +837,11 @@ export class IntelligenceEngine extends EventEmitter {
                     break;
                 }
                 this.emit('clarify_token', token);
-                fullClarification += token;
+                fullClarification += token; unrecorded = fullClarification;
             }
 
             if (streamAborted) {
+                this.logPartial(null, 'aborted', unrecorded);
                 this.setMode('idle');
                 return null;
             }
@@ -861,6 +864,7 @@ export class IntelligenceEngine extends EventEmitter {
             return fullClarification;
 
         } catch (error) {
+            this.logPartial(null, 'failed', unrecorded);
             this.emit('error', error as Error, 'clarify');
             this.setMode('idle');
             return null;
@@ -875,6 +879,7 @@ export class IntelligenceEngine extends EventEmitter {
         console.log('[IntelligenceEngine] runFollowUpQuestions called');
         this.setMode('follow_up_questions');
 
+        let unrecorded = '';
         try {
             if (!this.followUpQuestionsLLM) {
                 console.error('[IntelligenceEngine] FollowUpQuestionsLLM not initialized');
@@ -896,10 +901,11 @@ export class IntelligenceEngine extends EventEmitter {
             for await (const token of stream) {
                 if (this.currentGenerationId !== generationId) {
                     console.log('[IntelligenceEngine] _follow_up_questions stream aborted by new generation');
+                    this.logPartial(null, 'aborted', unrecorded);
                     break;
                 }
                 this.emit('follow_up_questions_token', token);
-                fullQuestions += token;
+                fullQuestions += token; unrecorded = fullQuestions;
             }
 
             if (fullQuestions && this.currentGenerationId === generationId) {
@@ -917,6 +923,7 @@ export class IntelligenceEngine extends EventEmitter {
             return fullQuestions;
 
         } catch (error) {
+            this.logPartial(null, 'failed', unrecorded);
             this.emit('error', error as Error, 'follow_up_questions');
             this.setMode('idle');
             return null;

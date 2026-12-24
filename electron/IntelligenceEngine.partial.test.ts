@@ -77,6 +77,53 @@ describe('partial answers are logged', () => {
         expect(turns).toEqual([12]);
     });
 
+    // recap, clarify and follow-up questions: each stopped by another generation, or thrown, after text was on screen
+    const modes = [
+        ['recapLLM', 'runRecap', 'recap_token'],
+        ['clarifyLLM', 'runClarify', 'clarify_token'],
+        ['followUpQuestionsLLM', 'runFollowUpQuestions', 'follow_up_questions_token'],
+    ] as const;
+    const modeEngine = (llm: string, gen: () => AsyncGenerator<string>) => {
+        const session = new SessionTracker();
+        vi.spyOn(session, 'getFormattedContext').mockReturnValue('[INTERVIEWER]: synthetic');
+        const e = new IntelligenceEngine({} as any, session);
+        e.on('error', () => {});
+        (e as any)[llm] = { generateStream: gen };
+        return e;
+    };
+
+    it.each(modes)('%s superseded mid-stream logs its text', async (llm, run, event) => {
+        const out = partials();
+        let release!: () => void;
+        const gate = new Promise<void>((r) => { release = r; });
+        const engine = modeEngine(llm, async function* () { yield 'Shown words '; await gate; yield 'more'; });
+        const seen: string[] = [];
+        engine.on(event as any, (t: string) => seen.push(t));
+        const p = engine[run]();
+        await vi.waitFor(() => expect(seen.length).toBe(1));
+        engine.abortCurrentAnswer();
+        release();
+        await p;
+        expect(out).toEqual([{ turn: null, kind: 'aborted', text: 'Shown words ' }]);
+    });
+
+    it.each(modes)('%s thrown mid-stream logs its text', async (llm, run) => {
+        const out = partials();
+        await modeEngine(llm, async function* () { yield 'Shown words '; throw new Error('boom'); })[run]();
+        expect(out).toEqual([{ turn: null, kind: 'failed', text: 'Shown words ' }]);
+    });
+
+    it('a tokenless replacement of a shown Live answer is recorded as shown', async () => {
+        partials();
+        stub(async function* () { yield 'ok'; });
+        const session = new SessionTracker();
+        const engine = new IntelligenceEngine({} as any, session);
+        session.markTurnShown(4, false, true);                                   // Live was on screen for the turn
+        engine.on('suggested_answer', () => session.markTurnShown(4, true, false));   // the arbiter on the replacing final
+        await engine.runWhatShouldISay('Q?', 1.0, undefined, { ...OPTS, turnId: 4, replaceAnswer: true });
+        expect(session.getArchiveUsage().map((r) => r.shown)).toEqual([true]);
+    });
+
     it('a brainstorm stopped mid-stream logs its text', async () => {
         const out = partials();
         const engine = engineOf();

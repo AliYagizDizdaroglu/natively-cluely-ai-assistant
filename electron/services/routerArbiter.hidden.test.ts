@@ -74,6 +74,15 @@ describe('RouterArbiter: hidden router text', () => {
     expect(h.answers).toEqual([[1, 'Yes, I have used it for two years.', 'Q?']]);
   });
 
+  it('an appended pipeline answer is marked shown, rows already logged too', () => {
+    const h = harness();
+    h.go(Q); h.a.turnDispatched(1, Q, Q, 'vad', 'Q?');
+    h.a.forward(tok(1, 'pipeline text'));
+    h.go(Q + 100); h.a.routerTurn(rt(1, 'Yes, I have', Q + 100));
+    h.go(Q + 11_000);   // the Live cap: the pipeline answer goes on screen under the Live one
+    expect(h.marks).toEqual([[1, false, true], [1, true, true]]);
+  });
+
   it('a supersede of a shown Live answer: the replacing pipeline answer is shown, the earlier one stays hidden', () => {
     const h = harness();
     h.go(Q); h.a.turnDispatched(1, Q, Q, 'vad', 'Q?');

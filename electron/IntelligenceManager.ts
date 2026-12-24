@@ -280,8 +280,8 @@ export class IntelligenceManager extends EventEmitter {
     }
 
     /** A Live answer the router showed: a usage row like the pipeline's, so the interview export has it with its writer. */
-    logLiveAnswer(question: string, answer: string, answeredBy: string): void {
-        this.session.pushUsage({ type: 'assist', timestamp: Date.now(), question, answer, answeredBy, shown: true });
+    logLiveAnswer(turn: number, question: string, answer: string, answeredBy: string): void {
+        this.session.pushUsage({ type: 'assist', timestamp: Date.now(), question, answer, answeredBy, turn, live: true, shown: true });
     }
 
     abortCurrentAnswer(): void {
