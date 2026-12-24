@@ -3,7 +3,7 @@ import {
     turnSealEnabled, turnRescueEnabled, answerQueueEnabled, answerCapMs, answerStallMs, answerStartStallMs,
     describeAnswerStartStallAtStartup,
     describeTurnSealAtStartup, describeTurnRescueAtStartup, describeAnswerQueueAtStartup, describeAnswerCapAtStartup, describeAnswerStallAtStartup,
-    sealedLine, staleDrop, answerStart, commitAnswer, commitSupersede, type CommitDeps,
+    sealedLine, staleDrop, lateReportDrop, answerStart, commitAnswer, commitSupersede, type CommitDeps,
 } from './turnFeed';
 import { createAnswerQueue } from './answerQueue';
 import type { TurnDecision } from './interviewerTurn';
@@ -59,7 +59,7 @@ describe('sealedLine', () => {
 });
 
 describe('staleDrop (R11): the rescue call for a stale-mark drop', () => {
-    const mkTurn = (out: unknown) => ({ rescue: vi.fn(() => out as any) });
+    const mkTurn = (out: unknown) => ({ rescue: vi.fn(() => out as any), rescueLive: vi.fn(() => out as any) });
     const d = (source: 'live' | 'whisper') => ({ source, question: 'How would you debug model serving latency?' });
 
     it('a whisper positive on: calls rescue(now, question); revived writes the line and asks for a tick', () => {
@@ -70,9 +70,20 @@ describe('staleDrop (R11): the rescue call for a stale-mark drop', () => {
         expect(log).toHaveBeenCalledWith('[Main] turn: revived source=whisper-stale shared=4 turn=26');
     });
 
-    it('a Live stale-mark never calls rescue', () => {
+    it('D2: a Live stale-mark offers its ANCHOR to rescueLive, never to the whisper rescue', () => {
+        const turn = mkTurn({ outcome: 'revived', score: 1, finals: 1, turn: 3, shared: 5 });
+        const log = vi.fn();
+        expect(staleDrop(turn, { ...d('live'), anchor: 'the quoted half' }, true, 9, log)).toEqual({ tick: true });
+        expect(turn.rescueLive).toHaveBeenCalledWith(9, 'the quoted half', 'How would you debug model serving latency?');
+        expect(turn.rescue).not.toHaveBeenCalled();
+        expect(log).toHaveBeenCalledWith('[Main] turn: revived source=live-stale shared=5 turn=3');
+    });
+
+    it('D2: a Live stale-mark with no anchor, or with the flag off, offers nothing', () => {
         const turn = mkTurn({ outcome: 'revived', score: 1, finals: 1, turn: 1, shared: 9 });
         expect(staleDrop(turn, d('live'), true, 1, vi.fn())).toEqual({ tick: false });
+        expect(staleDrop(turn, { ...d('live'), anchor: 'x' }, false, 1, vi.fn())).toEqual({ tick: false });
+        expect(turn.rescueLive).not.toHaveBeenCalled();
         expect(turn.rescue).not.toHaveBeenCalled();
     });
 
@@ -209,5 +220,30 @@ describe('commitAnswer / commitSupersede (R22, QI1, QB3) through a real queue', 
         commitAnswer(q, 2, answerStart(deps, det(2), 11, 'fresh'), () => unmark(11));
         q.clear('reset');
         expect(unmark).toHaveBeenCalledWith(11);
+    });
+});
+
+describe('lateReportDrop (D1)', () => {
+    const mkTurn = (out: unknown) => ({ lateReport: vi.fn(() => out as any) });
+    const d = (source: 'live' | 'whisper') => ({ source, question: 'What is a pod?', anchor: 'What is a pod', verdict: 'unverifiable' });
+
+    it('a late live report is dropped with one line', () => {
+        const log = vi.fn();
+        const turn = mkTurn({ voiceMs: 120, sinceAnswerMs: 15000 });
+        expect(lateReportDrop(turn, d('live'), 7, log)).toBe(true);
+        expect(turn.lateReport).toHaveBeenCalledWith(7);
+        expect(log).toHaveBeenCalledWith('[Main] dispatch: drop source=live anchor="What is a pod" verdict=unverifiable reason=late-report voiceMs=120 sinceAnswerMs=15000 question="What is a pod?"');
+    });
+
+    it('a whisper detection is never asked', () => {
+        const turn = mkTurn({ voiceMs: 0, sinceAnswerMs: 1 });
+        expect(lateReportDrop(turn, d('whisper'), 7, vi.fn())).toBe(false);
+        expect(turn.lateReport).not.toHaveBeenCalled();
+    });
+
+    it('not late: kept, no line', () => {
+        const log = vi.fn();
+        expect(lateReportDrop(mkTurn(null), d('live'), 7, log)).toBe(false);
+        expect(log).not.toHaveBeenCalled();
     });
 });

@@ -277,7 +277,7 @@ import { createAnswerQueue, type AnswerQueue } from './services/answerQueue'
 import {
   turnSealEnabled, turnRescueEnabled, lateEchoParaphraseEnabled, describeLateEchoParaphraseAtStartup, answerQueueEnabled, answerStallMs, answerStartStallMs,
   describeTurnSealAtStartup, describeTurnRescueAtStartup, describeAnswerQueueAtStartup, describeAnswerCapAtStartup, describeAnswerStallAtStartup, describeAnswerStartStallAtStartup,
-  sealedLine, staleDrop, answerStart, commitAnswer, commitSupersede, type CommitDeps,
+  sealedLine, staleDrop, lateReportDrop, answerStart, commitAnswer, commitSupersede, type CommitDeps,
 } from './services/turnFeed'
 import { describeVerbalHedgeAtStartup } from './llm/verbalHedge'
 import { describeAnswerGuardAtStartup } from './llm/answerGuard'
@@ -1136,6 +1136,7 @@ export class AppState {
         { const sealed = sealedLine(d, this.turn.snapshot().id); if (sealed) console.log(sealed); }
         this.chipDeduper.extend(this.turnDedupId, d.text);   // dedup state: at supersede time, even when the answer is still queued (turnFeed.commitSupersede)
         const deps = this.commitDeps();
+        if (input.turnId != null) this.turn.answerDue(input.turnId, Date.now());
         commitSupersede(this.answerQueue, input.turnId, {
           inPlace: answerStart(deps, input, this.turnDedupId, 'inPlace'),   // the old generation is aborted, the answer on screen replaced
           fresh: answerStart(deps, input, this.turnDedupId, 'fresh'),       // QB3: a queued turn's merged question is an ordinary commit, never a rewrite of the previous bubble
@@ -1358,6 +1359,9 @@ export class AppState {
       };
       helper.getLauncherWindow()?.webContents.send('native-audio-transcript', payload);
       helper.getOverlayWindow()?.webContents.send('native-audio-transcript', payload);
+
+      // D1: words the finals do not hold yet also mean the ear's next report is not a late one.
+      if (!segment.isFinal && speaker === 'interviewer' && segment.text.trim()) this.turn.interim();
 
       // Feed final recruiter (system audio) transcripts to negotiation tracker
       if (segment.isFinal && speaker === 'interviewer') {
@@ -2300,6 +2304,8 @@ export class AppState {
         }
         return;
       }
+      // D1: the ear reporting an answered question again, after its turn closed and with nothing heard since, opens no new turn.
+      if (lateReportDrop(this.turn, d, now, (line) => console.log(line))) return;
       if (d.source === 'live') this.turn.liveClaim(d.liveText ?? d.question, now);
       // The text lets a parked ("declined") turn tell whether this positive quotes it (turn revive); the machine ignores it otherwise.
       const out = this.turn.detected(d.source, now, undefined, undefined, undefined, undefined, d.source === 'live' ? (d.liveText ?? d.question) : d.question);
@@ -2372,8 +2378,11 @@ export class AppState {
     // answerDetection) runs when the answer queue starts this turn: at once when idle, else when the answer in front of it ends.
     // The mark above stays at submit, so a duplicate is still dropped while its turn waits; a dropped entry un-marks (clear()).
     const dedupId = verdict.id;
+    // D1: only a committed answer makes the ear's next report of this question a late one.
+    if (d.turnId != null) this.turn.answerDue(d.turnId, Date.now());
     commitAnswer(this.answerQueue, d.turnId, answerStart(this.commitDeps(), d, dedupId, 'fresh'), () => {
       this.chipDeduper.unmarkAnswered(dedupId);
+      if (d.turnId != null) this.turn.answerFailed(d.turnId, Date.now());
       console.log(`[Main] answer queue: question un-marked answered turn=${d.turnId} (dropped before it started; a re-ask is answered)`);
     });
   }
@@ -2827,6 +2836,7 @@ export class AppState {
       const unmarkId = this.answerOutcome.ended(turnId, kind, generationId, turnId != null && !this.routerArbiter.pipelineDecided(turnId));   // keep the mark while Live may still be shown
       if (unmarkId !== undefined) {
         this.chipDeduper.unmarkAnswered(unmarkId);
+        if (turnId != null) this.turn.answerFailed(turnId, Date.now());
         console.log(`[Main] answer failed turn=${turnId} kind=${kind}: question un-marked answered (a re-ask is answered)`);
       }
     })

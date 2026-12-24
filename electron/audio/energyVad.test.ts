@@ -86,12 +86,31 @@ describe('createEnergyVad in steady noise', () => {
         expect(t[3].at).toBeLessThan(19000);
         expect(vad.speaking()).toBe(false);
     });
-    it('30 s of pause-free speech with varying level gets no voice-off until it ends', () => {
+    it('30 s of pause-free speech in 100 ms pieces gets no voice-off until it ends (pieces of 140 ms or more do)', () => {
         const vad = createEnergyVad({ sampleRate: RATE });
         const cycle = Buffer.concat([pcm(0.1, -20), pcm(0.1, -28), pcm(0.1, -35)]);
         const t = run(vad, [pcm(1, null), ...Array<Buffer>(100).fill(cycle), pcm(1, null)]);
         expect(t.map((x) => x.speaking)).toEqual([true, false]);
         expect(t[1].at).toBeGreaterThan(30600);
+    });
+    // The exact stamps below are frame counts: 5 s = 250 frames, 2nd percentile = sorted[5].
+    it('pins the 5 s window and the 2nd percentile: noise after silence is learned exactly 4.9 s after its onset', () => {
+        const vad = createEnergyVad({ sampleRate: RATE });
+        const t = run(vad, [pcm(6, null), pcm(8, -35)]);
+        // off needs at most 5 silent frames left in the ring, so frame 246 of the noise is the first quiet one
+        expect(t).toEqual([{ speaking: true, at: 6020 }, { speaking: false, at: 10900 }]);
+    });
+    it('pins that the ring must be full and does not yet hold the judged frame: noise from t=0 goes off stamped at 5000', () => {
+        const vad = createEnergyVad({ sampleRate: RATE });
+        const t = run(vad, [pcm(6, -35)]);
+        expect(t).toEqual([{ speaking: true, at: 20 }, { speaking: false, at: 5000 }]);
+    });
+    it('pins that the quiet-history floor still applies once the ring is full', () => {
+        const vad = createEnergyVad({ sampleRate: RATE });
+        // 0.2 s of digital zeros pulls the ring's 2nd percentile to -100; only the hiss history keeps -40 below threshold
+        const t = run(vad, [pcm(10, -48), pcm(0.2, null), pcm(0.5, -40), pcm(0.5, -48)]);
+        expect(t).toEqual([]);
+        expect(vad.thresholdDbfs()).toBeGreaterThan(-42);
     });
 });
 

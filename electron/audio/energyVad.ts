@@ -95,7 +95,7 @@ export function createEnergyVad(opts: EnergyVadOptions): EnergyVad {
             const frameEnd = at - (n - 1 - k) * frameMs;
             const level = frameDbfs(working, k * frameBytes, frameSamples);
             const loud = level >= threshold(); // against history so far — the frame being judged is not yet in it
-            if (!loud) recordLevel(history, historyCapacity, level); // the quiet history tracks background only — speech must never raise it
+            if (!loud) recordLevel(history, historyCapacity, level); // the quiet history takes only frames judged quiet; after a false stop those can include speech
             recordLevel(recent, recentCapacity, level);
 
             if (loud) {
