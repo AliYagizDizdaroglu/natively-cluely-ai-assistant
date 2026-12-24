@@ -19,7 +19,7 @@ const last = (arr) => (arr.length ? arr[arr.length - 1] : null);
  * The router gates, over the log since the app started. Every line is "PASS <label>" or "FAIL <label>[ — detail]"
  * so the caller can print one row per line. `env.NATIVELY_ROUTER_CONTEXT_SHA12` unset (the smoke) prints the sha
  * and does not gate it.
- * The model expected is gemini-4-live only when env.NATIVELY_LIVE_ROUTER_MODEL says so; a log with another one fails.
+ * The model expected is gemini-4-live (the app's default) unless env.NATIVELY_LIVE_ROUTER_MODEL says gemini-3.8-live; a log with another one fails.
  */
 export function routerPreflight(logSinceStart, env) {
     const log = String(logSinceStart);
@@ -34,7 +34,7 @@ export function routerPreflight(logSinceStart, env) {
     const c = last(connects);
     const field = (name) => c?.match(new RegExp(`\\b${name}=(\\S+)`))?.[1] ?? null;
     const block = field('block_sha12'), instr = field('instruction_sha12'), ctx = field('context_sha12'), chars = Number(field('context_chars'));
-    const four = env?.NATIVELY_LIVE_ROUTER_MODEL === ROUTER4_MODEL;
+    const four = (env?.NATIVELY_LIVE_ROUTER_MODEL ?? ROUTER4_MODEL) === ROUTER4_MODEL;
     const wantModel = four ? ROUTER4_MODEL : 'gemini-3.8-live';
     const model = field('model');
     const [wantBlock, wantInstr] = four ? ['-', EXPECTED_ROUTER4_INSTRUCTION_SHA12] : [EXPECTED_BLOCK_SHA12, EXPECTED_INSTRUCTION_SHA12];

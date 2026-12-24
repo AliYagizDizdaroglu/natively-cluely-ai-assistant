@@ -988,7 +988,7 @@ export class AppState {
   //   'auto'    — detected question is answered immediately (hands-free)
   private liveRouter: GeminiLiveRouter | null = null;
   private liveMode: 'off' | 'suggest' | 'auto' = 'auto';   // 'auto' at every launch, whatever was saved last (user ruling 2026-10-18)
-  // The 3.8 Live router (router-default): a second Live session beside the ear, an arbiter that decides which
+  // The Live router (router-default; gemini-4-live since 2026-12-24): a second Live session beside the ear, an arbiter that decides which
   // answer is shown, and the wiring module that holds the glue. On by default (user ruling 2026-10-18);
   // NATIVELY_LIVE_ROUTER=0 turns all of it off.
   private readonly routerEnabled = process.env.NATIVELY_LIVE_ROUTER !== '0';
