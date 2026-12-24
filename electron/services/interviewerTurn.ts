@@ -141,6 +141,9 @@ export type TurnDecision =
     | { kind: 'supersede'; text: string; live: string[]; replaces: string; finals: number; fromLive: boolean; sealed?: true }
     | { kind: 'close'; reason: 'candidate' | 'continuation-expired' | 'not-a-question' | 'nothing-heard' };
 
+/** markSpotted()'s answer: only `marked` changes anything. */
+export type SpottedMark = 'marked' | 'already' | 'dispatched' | 'gone';
+
 export interface FinalProvenance { onsetAt?: number; textSinceAt?: number }
 
 export interface InterviewerTurn {
@@ -162,6 +165,11 @@ export interface InterviewerTurn {
      */
     detected(source: 'live' | 'whisper', at: number, verdict?: 'question' | 'not-a-question', forTurn?: number, forFinals?: number, forLive?: number, text?: string): DetectedOutcome | void;
     candidateSpoke(at: number): void;
+    /**
+     * Version 2: the spotter calls turn `turnId` a question. By id, never by words: detected() would step aside from a parked
+     * short question. It opens no turn, adds no live text and never ages a turn out.
+     */
+    markSpotted(turnId: number, at: number): SpottedMark;
     /**
      * Bundle-2 R10: a whisper detector positive that main dropped as a `stale-mark` (it is worded like the question just answered)
      * may still belong to the most recent DECLINED turn. Revives it iff the verdict is at most 20 s old, the text shares >= 2 topic words with
@@ -620,6 +628,19 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
         candidateSpoke(at: number): void {
             if (!turn) return; // nothing open to close
             turn.candidateAt = at;
+        },
+
+        markSpotted(turnId: number, at: number): SpottedMark {
+            const t = turn;
+            if (!t || t.id !== turnId || t.candidateAt !== null || t.notAQuestion) return 'gone';
+            // A parked turn tick(at) would close is gone already, whichever timer runs first.
+            if (t.declined && !t.speaking && at - declinedStaleSince(t, at) >= c.continuationMs) return 'gone';
+            if (t.dispatched) return 'dispatched';
+            if (t.detected) return 'already';
+            t.declined = null;
+            t.detected = true;
+            t.detectedAt = at;
+            return 'marked';
         },
 
         rescue(at: number, text: string): DetectedOutcome | void {
