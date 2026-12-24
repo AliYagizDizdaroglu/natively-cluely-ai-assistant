@@ -77,7 +77,7 @@ function make() {
 /** A spotter with a 4 Live session up since 0. */
 const up = () => { const h = make(); h.session('up', 0); return h; };
 
-describe('rule 1 and binding: a call marks the turn whose stop came 800 ms or more before it', () => {
+describe('rule 1 and binding: a call marks the turn whose stop came 600 ms or more before it', () => {
     it('marks the open turn and names the question type', () => {
         for (const [type, intent] of [['coding_heavy', 'coding'], ['verbal_technical', 'verbal'], ['behavioral', 'behavioral']] as const) {
             const h = up();
@@ -87,29 +87,37 @@ describe('rule 1 and binding: a call marks the turn whose stop came 800 ms or mo
             expect(h.lines('[Spot] call=')).toEqual(['[Spot] call=question id=1:c1 turn=1 afterStopMs=1200 used=yes why=marked']);
         }
     });
+    it.each(['question', 'no'] as const)('the 0.6 s minimum holds for a "%s" too', (kind) => {
+        for (const [after, used] of [[590, 'used=no why=no-stop'], [610, 'used=yes']] as const) {
+            const h = up();
+            h.say(1, 1000, 3000);
+            h.call(kind, 3000 + after);
+            expect(h.lines('[Spot] call=')[0]).toContain(used);
+        }
+    });
     it('no type given = intent null', () => {
         const h = up();
         h.say(1, 1000, 3000);
         h.call('question', 4200);
         expect(h.marks[0].intent).toBeNull();
     });
-    it('0.79 s after the stop: not this stop (no-stop); 0.80 s: it is', () => {
+    it('0.59 s after the stop: not this stop (no-stop); 0.61 s: it is', () => {
         const a = up();
         a.say(1, 1000, 3000);
-        a.call('question', 3790);
+        a.call('question', 3590);
         expect(a.marks).toEqual([]);
         expect(a.lines('[Spot] call=')[0]).toBe('[Spot] call=question id=1:c1 turn=- afterStopMs=- used=no why=no-stop');
         const b = up();
         b.say(1, 1000, 3000);
-        b.call('question', 3800);
+        b.call('question', 3610);
         expect(b.marks).toHaveLength(1);
     });
-    it('noise with no stop: the call is not used and counts as no call, so Groq is asked', () => {
+    it('noise with no stop: a "no" is not used and counts as no call, so Groq is asked', () => {
         const h = up();
         h.on(1000); h.open(1, 1000);
         h.final(1, 3000);
-        h.call('question', 4000);
-        expect(h.marks).toEqual([]);
+        h.call('no', 4000);
+        expect(h.lines('[Spot] call=')[0]).toContain('used=no why=no-stop');
         h.go(4999);
         expect(h.asked).toHaveLength(0);
         h.go(5000);
@@ -130,6 +138,113 @@ describe('rule 1 and binding: a call marks the turn whose stop came 800 ms or mo
         h.hook((t) => h.dispatch(t, 4200));
         h.call('question', 4200);
         expect(h.lines('[Spot] turn=1 first=')).toEqual(['[Spot] turn=1 first=4l live31=0']);
+    });
+});
+
+describe('a turn uses up voice only as far as its own last final', () => {
+    it('the user talks between the stop and the final: the voice goes with the words to the new turn', () => {
+        const h = up();
+        h.on(1000); h.open(1, 1000); h.off(4000);
+        h.open(null, 4400);                 // closed before its final arrived
+        h.open(2, 4700); h.final(2, 4700);
+        h.call('question', 5300);
+        expect(h.marks.map((m) => m.turn)).toEqual([2]);
+        expect(h.lines('[Spot] call=')[0]).toContain('turn=2 afterStopMs=- used=yes why=no-stop');   // that stop is older than turn 2's words
+    });
+    it('a follow-up that joined the answered turn is used up when that turn closes: its call reaches no later turn', () => {
+        const h = up();
+        h.say(1, 1000, 3000); h.dispatch(1, 4200); h.answered(1, 4200);
+        h.on(6000); h.off(8000); h.final(1, 8500);
+        h.open(null, 9000);
+        h.call('question', 9400);
+        h.on(20_000); h.open(2, 20_000);
+        expect(h.marks).toEqual([]);
+    });
+    it('a "no" for a voice the closed turn and the new one both saw belongs to the new one', () => {
+        const h = up();
+        h.on(1000); h.open(1, 1000); h.off(4000);
+        h.open(null, 4400); h.open(2, 4700); h.final(2, 4700);
+        h.s.marked(2, 'rule', 5200);
+        h.call('no', 5300);
+        expect(h.noEasy).toEqual([2]);
+    });
+});
+
+describe('a call with no usable voice stop (ruling 25 Dec)', () => {
+    /** Turn 1 answered; turn 2 is being spoken with the detector stuck on "speaking": only the old stop exists. */
+    const noisy = () => {
+        const h = up();
+        h.say(1, 1000, 3000); h.dispatch(1, 4200);
+        h.on(20_000); h.open(2, 20_000);
+        return h;
+    };
+    it('a "question" marks the open turn that already has words from a final', () => {
+        const h = noisy();
+        h.final(2, 24_000);
+        h.call('question', 25_000);
+        expect(h.marks.map((m) => m.turn)).toEqual([2]);
+        expect(h.lines('[Spot] call=')[0]).toBe('[Spot] call=question id=1:c1 turn=2 afterStopMs=- used=yes why=no-stop');
+    });
+    it('the same when its only stop is older than its first words', () => {
+        const h = up();
+        h.on(1000); h.open(1, 1000); h.off(1200);      // a sound, then the question under a detector stuck on "speaking"
+        h.on(5000); h.words(5500); h.final(1, 7000);
+        h.call('question', 8000);
+        expect(h.marks.map((m) => m.turn)).toEqual([1]);
+        expect(h.lines('[Spot] call=')[0]).toContain('afterStopMs=- used=yes why=no-stop');
+        h.s.marked(1, 'rule', 8100);
+        h.call('no', 8200);
+        expect(h.noEasy).toEqual([]);                    // the question beside it wins
+    });
+    it('a short line whose final came after its stop: the question beside a "no" still wins', () => {
+        const h = up();
+        h.on(1000); h.open(1, 1000); h.off(1200); h.final(1, 2000);
+        h.call('question', 2500);
+        h.s.marked(1, 'rule', 2600);
+        h.call('no', 2700);
+        expect(h.noEasy).toEqual([]);
+    });
+    it('no final before the call: kept as rule 3, and placed only by a stop that fits', () => {
+        const h = noisy();
+        h.words(23_000);
+        h.call('question', 25_000);
+        expect(h.marks).toEqual([]);
+        expect(h.lines('[Spot] call=')[0]).toBe('[Spot] call=question id=1:c1 turn=- afterStopMs=- used=kept why=no-stop');
+        h.final(2, 25_500);
+        expect(h.marks).toEqual([]);
+        h.off(24_000);                                  // the stop arrives late and fits
+        expect(h.marks.map((m) => m.turn)).toEqual([2]);
+    });
+    it('no stop at all and no turn: kept, and it expires', () => {
+        const h = up();
+        h.call('question', 1000);
+        expect(h.lines('[Spot] call=')[0]).toContain('used=kept why=no-stop');
+        h.go(31_000);
+        expect(h.lines('[Spot] call=')[1]).toBe('[Spot] call=question id=1:c1 turn=- afterStopMs=- used=no why=expired');
+    });
+    it('a turn with its own stop after its words is judged by time as before', () => {
+        const h = up();
+        h.say(1, 1000, 3000); h.dispatch(1, 4200);
+        h.on(5000); h.open(2, 5000); h.words(5500); h.off(6000); h.final(2, 6500);
+        h.call('question', 6500);                       // 0.5 s after turn 2's stop: the earlier line's call
+        expect(h.marks).toEqual([]);
+        expect(h.lines('[Spot] call=')[0]).toContain('used=kept');
+    });
+    it.each([['soon after its stop, voice back', 4300, 4400], ['long after it, no voice since', null, 9000]] as const)(
+        'a "no" %s is still stored', (_n, voiceAt, callAt) => {
+            const h = up();
+            h.say(1, 1000, 3000); h.s.marked(1, 'rule', 3100); h.dispatch(1, 4200);
+            if (voiceAt !== null) h.on(voiceAt);
+            h.call('no', callAt);
+            expect(h.noEasy).toEqual([1]);
+        });
+    it('a "no" from a stop long ago, with voice since, is not stored on the earlier turn', () => {
+        const old = up();
+        old.say(1, 1000, 3000); old.s.marked(1, 'rule', 3100); old.dispatch(1, 4200);
+        old.on(8000);
+        old.call('no', 9000);
+        expect(old.lines('[Spot] call=')[0]).toBe('[Spot] call=no id=1:c1 turn=- afterStopMs=- used=no why=no-stop');
+        expect(old.noEasy).toEqual([]);
     });
 });
 
@@ -159,11 +274,11 @@ describe('used up, and the kept question (rule 3)', () => {
         h.open(2, 7500);
         expect(h.marks).toEqual([{ turn: 2, by: '4l', intent: null, at: 7500 }]);
     });
-    it('rule 3 fits by time: a new turn whose own stop is under 0.8 s before the call does not take it', () => {
+    it('rule 3 fits by time: a new turn whose own stop is under 0.6 s before the call does not take it', () => {
         const h = sent();
         h.on(5000); h.off(6000);
         h.call('question', 7200);
-        h.on(6300); h.off(6500);   // the follow-up went on: its last stop is 0.7 s before the call
+        h.on(6300); h.off(6610);   // the follow-up went on: its last stop is 0.59 s before the call
         h.open(2, 7500);
         expect(h.marks).toEqual([]);
     });
@@ -468,7 +583,7 @@ describe('report31: rule 5 in shadow', () => {
     it('a call still unplaced', () => {
         const h = up(); h.say(1, 1000, 3000); h.dispatch(1, 4200);
         h.on(5000); h.off(6000); h.call('question', 7200);
-        h.on(6300); h.off(6500); h.open(2, 7500); h.final(2, 7500);   // too late a stop for the kept call
+        h.on(6300); h.off(6700); h.open(2, 7500); h.final(2, 7500);   // too late a stop for the kept call
         h.call('no', 8000); h.ruleNo(2, 8200);
         expect(run(h)).toContain('why=call-unplaced');
     });

@@ -42,7 +42,8 @@ export interface Spotter {
     reset(): void;
 }
 
-const BIND_MS = 800;           // all 90 lab calls came 0.99-1.82 s after the voice stopped (design v2, "The details")
+const BIND_MS = 600;           // lab a1, 25 Dec 2026: earliest 0.712 s, n=11 noisy (clean lines 1.0-1.3 s)
+const STALE_STOP_MS = 3000;    // a "no" this long after a stop, with voice since, is not about it: the slowest lab call took 1.82 s
 const GROQ_WAIT_MS = 2000;     // same source
 const GROQ_MIN_CONFIDENCE = 0.6;   // the detector's own checks (QuestionDetector.ts:324-336)
 const GROQ_MIN_WORDS = 3;
@@ -68,6 +69,8 @@ interface Turn {
     at: number;                      // last touched, for dropping old records
     finals: string[];
     wordsAt: number | null;
+    wordsFrom: number | null;        // the first words, interim or final
+    finalAt: number | null;          // the turn has used up voice as far as this
     declined: boolean;               // the text rule's "no" still describes the text
     declinedAt: number | null;       // the last "no" from the rule or Groq
     dispatchedAt: number | null;
@@ -84,7 +87,7 @@ interface Turn {
     joins: { turn: number | undefined } | null;
 }
 
-interface Kept { key: string; stop: number; at: number; intent: SpotIntent | null }
+interface Kept { key: string; stop: number | null; at: number; intent: SpotIntent | null }
 
 export function createSpotter(deps: SpotterDeps): Spotter {
     let voices: Voice[] = [];
@@ -112,7 +115,7 @@ export function createSpotter(deps: SpotterDeps): Spotter {
     const record = (id: number, at: number): Turn => {
         let t = turns.get(id);
         if (!t) {
-            t = { id, from: boundary, at, finals: [], wordsAt: null, declined: false, declinedAt: null, dispatchedAt: null, closedAt: null, answered: false, failedAt: null, first: null, ruleYes: false, disagreed: false, groqAsked: false, groqNoFinals: null, live31: 0, deafJudged: false, joins: null };
+            t = { id, from: boundary, at, finals: [], wordsAt: null, wordsFrom: null, finalAt: null, declined: false, declinedAt: null, dispatchedAt: null, closedAt: null, answered: false, failedAt: null, first: null, ruleYes: false, disagreed: false, groqAsked: false, groqNoFinals: null, live31: 0, deafJudged: false, joins: null };
             turns.set(id, t);
         }
         t.at = at;
@@ -166,18 +169,32 @@ export function createSpotter(deps: SpotterDeps): Spotter {
     const callLine = (kind: SpotEvent['kind'], key: string, turn: number | null, after: number | null, used: 'yes' | 'no' | 'kept', why: string): void =>
         log(`call=${kind} id=${key} turn=${turn ?? '-'} afterStopMs=${after ?? '-'} used=${used} why=${why}`);
 
-    const question = (key: string, v: Stopped, at: number, intent: SpotIntent | null): void => {
-        v.question = true;
-        const after = at - v.stop;
-        const keep = (why: string): void => { kept.push({ key, stop: v.stop, at, intent }); callLine('question', key, null, after, 'kept', why); };
+    /** `v`: the latest stop at least BIND_MS before the call, if there is one. */
+    const question = (key: string, v: Stopped | null, at: number, intent: SpotIntent | null): void => {
         const t = currentTurn();
-        if (t && t.dispatchedAt === null && v.stop > t.from) {
-            mark(t, '4l', intent, (r) => {
-                if (r === 'gone') keep('no-turn');
-                else callLine('question', key, t.id, after, r === 'dispatched' ? 'no' : 'yes', r === 'dispatched' ? 'answered' : r);
-            });
+        const open = t && t.dispatchedAt === null ? t : null;
+        const mine = open ? lastStopOf(open) : null;
+        // No stop of this turn, or only one from before its words: the detector is stuck on "speaking" (ruling 25 Dec).
+        const noStop = open !== null && (mine === null || (open.wordsFrom !== null && mine.stop < open.wordsFrom));
+        const after = v && !noStop ? at - v.stop : null;
+        const keep = (why: string): void => { kept.push({ key, stop: v?.stop ?? null, at, intent }); callLine('question', key, null, after, 'kept', why); };
+        const give = (to: Turn, why: string | null): void => mark(to, '4l', intent, (r) => {
+            if (r === 'gone') keep('no-turn');
+            else callLine('question', key, to.id, after, r === 'dispatched' ? 'no' : 'yes', r === 'dispatched' ? 'answered' : why ?? r);
+        });
+        if (open && noStop) {
+            if (open.finals.length === 0) { keep('no-stop'); return; }
+            if (mine) mine.question = true;
+            give(open, 'no-stop');
             return;
         }
+        if (!v) {
+            if (open) callLine('question', key, null, null, 'no', 'no-stop');   // the turn's own stop is under BIND_MS old
+            else keep('no-stop');
+            return;
+        }
+        v.question = true;
+        if (open && v.stop > open.from) { give(open, null); return; }
         const covering = [...turns.values()].find((x) => x.dispatchedAt !== null && x.from < v.stop && v.stop <= x.dispatchedAt);
         if (covering && !voiceSince(covering.dispatchedAt!)) callLine('question', key, covering.id, after, 'no', 'answered');
         else keep(covering || t ? 'follow-up' : 'no-turn');
@@ -267,7 +284,7 @@ export function createSpotter(deps: SpotterDeps): Spotter {
     /** Does everything that is due, then arms the timer for the next. Safe to re-enter: state changes before each call out. */
     const pump = (): void => {
         const now = deps.now();
-        for (const k of kept.filter((x) => now - x.at >= KEEP_CALL_MS)) callLine('question', k.key, null, k.at - k.stop, 'no', 'expired');
+        for (const k of kept.filter((x) => now - x.at >= KEEP_CALL_MS)) callLine('question', k.key, null, k.stop === null ? null : k.at - k.stop, 'no', 'expired');
         kept = kept.filter((x) => now - x.at < KEEP_CALL_MS);
         const due = groqDue();
         if (due && due.at <= now) ask(due.t, due.why);
@@ -307,19 +324,25 @@ export function createSpotter(deps: SpotterDeps): Spotter {
             placeKept();
         }),
 
-        words: (at) => input(() => { const t = currentTurn(); if (t) { t.wordsAt = at; t.at = at; } }),
+        words: (at) => input(() => { const t = currentTurn(); if (t) { t.wordsAt = at; t.wordsFrom ??= at; t.at = at; } }),
 
         final: (turnId, text, at) => input(() => {
             const t = record(turnId, at);
             t.finals.push(text);
             t.wordsAt = at;
+            t.wordsFrom ??= at;
+            t.finalAt = at;
             t.declined = false;       // grown: the machine asks the rule again
             placeKept();
         }),
 
         turnIs: (prev, next, at) => input(() => {
             const p = prev === null || prev === next ? undefined : turns.get(prev);
-            if (p && p.dispatchedAt === null) { p.closedAt = at; boundary = Math.max(boundary, at); }
+            if (p) {
+                if (p.dispatchedAt === null) p.closedAt = at;
+                // Not the close: the user talking can close a turn before the next one's final has arrived.
+                boundary = Math.max(boundary, p.finalAt ?? -Infinity);
+            }
             current = next;
             if (next !== null) record(next, at);
             placeKept();
@@ -344,7 +367,7 @@ export function createSpotter(deps: SpotterDeps): Spotter {
             t.dispatchedAt = at;
             t.at = at;
             boundary = Math.max(boundary, at);
-            kept = kept.filter((k) => k.stop > at);
+            kept = kept.filter((k) => (k.stop ?? k.at) > at);
         }),
 
         answered: (turnId, _at) => input(() => { const t = turns.get(turnId); if (t) t.answered = true; }),
@@ -358,11 +381,13 @@ export function createSpotter(deps: SpotterDeps): Spotter {
             lastCallAt = Math.max(lastCallAt, e.at);
             deafStreak = 0; deafPause = DEAF_PAUSE_MS; deafPausedUntil = -Infinity;
             const v = [...voices].reverse().find((x): x is Stopped => x.stop !== null && x.stop <= e.at - BIND_MS);
-            if (!v) { callLine(e.kind, key, null, null, 'no', 'no-stop'); return; }
-            if (e.kind === 'question') { question(key, v, e.at, e.type ? INTENT[e.type] : null); return; }
+            if (e.kind === 'question') { question(key, v ?? null, e.at, e.type ? INTENT[e.type] : null); return; }
+            const open = currentTurn();
+            const stale = v && e.at - v.stop > STALE_STOP_MS && voiceSince(v.stop) && !(open && open.dispatchedAt === null && v.stop > open.from);
+            if (!v || stale) { callLine('no', key, null, null, 'no', 'no-stop'); return; }
             v.no.add(key);
             calls.set(key, v);
-            const t = [...turns.values()].find((x) => v.stop > x.from && v.stop <= end(x));
+            const t = [...turns.values()].reverse().find((x) => v.stop > x.from && v.stop <= end(x));
             callLine('no', key, t?.id ?? null, e.at - v.stop, 'yes', 'stored');
             if (t) disagree(t);
         }),
