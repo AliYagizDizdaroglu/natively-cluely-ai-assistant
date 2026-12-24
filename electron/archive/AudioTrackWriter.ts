@@ -16,7 +16,10 @@ const GAP_ALWAYS_PAD_MS = 2000;
 // the rest is carried to later chunks.
 const MAX_PAD_SAMPLES_PER_WRITE = 32_000;
 const ZERO = Buffer.alloc(2 * MAX_PAD_SAMPLES_PER_WRITE); // shared, never mutated
-const CLOSE_PAD_SLICE_BYTES = 32_000; // 1 s
+const PAD_SLICE_BYTES = 32_000; // 1 s
+// A hole this long is a sleep or a dead device, not jitter: padding it 2 s per chunk would cut the first speech after it
+// into 20 ms pieces (1 h gap = the first ~36 s). The silence is written first, off the audio path, and chunks wait.
+const LONG_GAP_SAMPLES = 10 * RATE;
 // 8 MiB = 262 s of 16 kHz audio queued: the disk has stopped.
 const BACKLOG_MAX_BYTES = 8 * 1024 * 1024;
 
@@ -39,8 +42,11 @@ export interface TrackStats {
     syncMsTotal: number;
     syncMsMax: number;
     backlogMaxBytes: number;
+    sampleRate: number | null;   // the capture's rate at the last chunk (the file itself is always 16 kHz)
     error: string | null;
 }
+
+interface Held { s: Buffer; zero: boolean; atMs: number }
 
 export class AudioTrackWriter {
     private stream: TrackStream | null = null;
@@ -58,6 +64,11 @@ export class AudioTrackWriter {
     private carrying = false;
     private streamClosed: Promise<void> | null = null;
     lastAtMs: number | null = null;
+    lastRealAtMs: number | null = null;
+    private sampleRate: number | null = null;
+    private held: Held[] | null = null;   // chunks waiting behind a long silence that is still being written
+    private heldBytes = 0;
+    private catching: Promise<void> | null = null;
 
     constructor(
         private readonly file: string,
@@ -81,12 +92,24 @@ export class AudioTrackWriter {
 
     private writeInner(chunk: Buffer, sampleRate: number, atMs: number): void {
         const s = resampleTo16kMono(chunk, sampleRate, 1);
-        const n = s.length / 2;
         let zero = true;
         for (let i = 0; i < s.length; i++) if (s[i] !== 0) { zero = false; break; }
         this.chunks++;
         this.lastAtMs = atMs;
+        if (!zero) this.lastRealAtMs = atMs;
+        this.sampleRate = sampleRate;
+        if (this.held) {
+            this.held.push({ s, zero, atMs });
+            this.heldBytes += s.length;
+            if (this.heldBytes > BACKLOG_MAX_BYTES) this.fail(new Error(`${this.heldBytes} bytes waiting behind a silence exceed ${BACKLOG_MAX_BYTES}`));
+            return;
+        }
+        this.place({ s, zero, atMs });
+    }
 
+    /** Puts one 16 kHz chunk on the timeline. */
+    private place({ s, zero, atMs }: Held): void {
+        const n = s.length / 2;
         const target = Math.round((atMs - this.startMs) * 16);
         const deficit = target - this.written - n;
 
@@ -100,6 +123,12 @@ export class AudioTrackWriter {
         const first = this.stream === null;
         const stream = this.ensureStream();
         const pad = (first || this.prevZero || this.carrying) ? deficit > PAD_MIN_SAMPLES : deficit > GAP_ALWAYS_PAD_MS * 16;
+        if (pad && deficit > LONG_GAP_SAMPLES) {
+            this.held = [{ s, zero, atMs }];
+            this.heldBytes = s.length;
+            this.catching = this.catchUp(stream, deficit);
+            return;
+        }
         if (pad) {
             const p = Math.min(deficit, MAX_PAD_SAMPLES_PER_WRITE);
             stream.write(ZERO.subarray(0, 2 * p));
@@ -116,6 +145,49 @@ export class AudioTrackWriter {
         }
         this.prevZero = zero;
         this.checkBacklog(stream);
+    }
+
+    private async catchUp(stream: TrackStream, samples: number): Promise<void> {
+        try {
+            await new Promise<void>((resolve) => setImmediate(resolve)); // leave the audio path first
+            await this.writeSilence(stream, samples);
+            const waiting = this.held ?? [];
+            this.held = null;
+            this.heldBytes = 0;
+            for (const h of waiting) {
+                if (this.failed) break;
+                // another long hole among the waiting chunks starts a new catch-up; the rest wait behind it
+                if (this.held) { (this.held as Held[]).push(h); this.heldBytes += h.s.length; }
+                else this.place(h);
+            }
+        } catch (err) {
+            this.fail(err);
+        }
+    }
+
+    /** Writes `samples` of silence in 1 s slices, waiting for the disk between them. */
+    private async writeSilence(stream: TrackStream, samples: number): Promise<void> {
+        let remaining = samples * 2;
+        // One listener set per call, not per slice (a listener per slice would trip MaxListeners).
+        let wake: (() => void) | null = null;
+        const onWake = () => { const w = wake; wake = null; w?.(); };
+        stream.on('drain', onWake);
+        stream.on('close', onWake);
+        stream.on('error', onWake);
+        try {
+            while (remaining > 0 && !this.failed) {
+                const bytes = Math.min(remaining, PAD_SLICE_BYTES);
+                const ok = stream.write(ZERO.subarray(0, bytes));
+                this.written += bytes / 2;
+                this.paddedSamples += bytes / 2;
+                remaining -= bytes;
+                if (!ok && !this.failed) await new Promise<void>((resolve) => { wake = resolve; });
+            }
+        } finally {
+            stream.removeListener('drain', onWake);
+            stream.removeListener('close', onWake);
+            stream.removeListener('error', onWake);
+        }
     }
 
     private ensureStream(): TrackStream {
@@ -147,28 +219,14 @@ export class AudioTrackWriter {
     async close(durationMs: number): Promise<void> {
         const stream = this.stream;
         if (!stream) return;
+        while (this.catching) {
+            const c = this.catching;
+            this.catching = null;
+            await c;
+        }
         if (!this.failed) {
             try {
-                const total = Math.round(durationMs * RATE / 1000);
-                let remaining = (total - this.written) * 2;
-                // One drain/close listener pair for the whole tail (a listener per slice would trip MaxListeners).
-                let wake: (() => void) | null = null;
-                const onWake = () => { const w = wake; wake = null; w?.(); };
-                stream.on('drain', onWake);
-                stream.on('close', onWake);
-                try {
-                    while (remaining > 0 && !this.failed) {
-                        const bytes = Math.min(remaining, CLOSE_PAD_SLICE_BYTES);
-                        const ok = stream.write(ZERO.subarray(0, bytes));
-                        this.written += bytes / 2;
-                        this.paddedSamples += bytes / 2;
-                        remaining -= bytes;
-                        if (!ok) await new Promise<void>((resolve) => { wake = resolve; });
-                    }
-                } finally {
-                    stream.removeListener('drain', onWake);
-                    stream.removeListener('close', onWake);
-                }
+                await this.writeSilence(stream, Math.round(durationMs * RATE / 1000) - this.written);
             } catch (err) {
                 this.fail(err);
             }
@@ -184,6 +242,12 @@ export class AudioTrackWriter {
     abandon(): Promise<void> {
         const stream = this.stream;
         if (!stream) return Promise.resolve();
+        // Speech still waiting behind a silence: queue it now (its place on the timeline is lost, the audio is not).
+        const waiting = this.failed ? null : this.held;
+        this.held = null;
+        try {
+            for (const h of waiting ?? []) { stream.write(h.s); this.written += h.s.length / 2; if (!h.zero) this.realSamples += h.s.length / 2; }
+        } catch { /* process is exiting */ }
         this.failed = true; // no further writes
         try { stream.end(); } catch { /* process is exiting */ }
         return (this.streamClosed ?? Promise.resolve()).then(() => fixWavHeader(this.file)).then((): void => undefined, (): void => undefined);
@@ -199,6 +263,7 @@ export class AudioTrackWriter {
             syncMsTotal: this.syncMsTotal,
             syncMsMax: this.syncMsMax,
             backlogMaxBytes: this.backlogMax,
+            sampleRate: this.sampleRate,
             error: this.error,
         };
     }
