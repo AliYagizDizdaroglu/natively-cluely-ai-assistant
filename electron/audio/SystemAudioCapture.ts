@@ -6,6 +6,29 @@ import { loadNativeModule } from './nativeModuleLoader';
 const NativeModule: any = loadNativeModule();
 const { SystemAudioCapture: RustAudioCapture } = NativeModule || {};
 
+/**
+ * Native objects a restart() replaced. native stop() joins a thread that can sit 3 s in an event wait, blocking the main
+ * process, so it is not called during a meeting. They stay referenced (the native Drop would join too, at garbage
+ * collection) and are stopped after Stop, one per RELEASE_GAP_MS. Module-wide: any capture that starts puts it off.
+ */
+const retired: any[] = [];
+const RELEASE_GAP_MS = 2000;
+let releaseTimer: NodeJS.Timeout | null = null;
+
+function releaseRetired(): void {
+    if (releaseTimer || !retired.length) return;
+    releaseTimer = setTimeout(() => {
+        releaseTimer = null;
+        try { retired.shift()?.stop(); } catch (e) { console.error('[SystemAudioCapture] Error stopping:', e); }
+        releaseRetired();
+    }, RELEASE_GAP_MS);
+}
+
+function postponeRelease(): void {
+    if (releaseTimer) clearTimeout(releaseTimer);
+    releaseTimer = null;
+}
+
 export class SystemAudioCapture extends EventEmitter {
     private isRecording: boolean = false;
     private deviceId: string | null = null;
@@ -13,6 +36,9 @@ export class SystemAudioCapture extends EventEmitter {
     private monitor: any = null;
     private chunkCount: number = 0;
     private sampleRatePollTimers: NodeJS.Timeout[] = [];
+    /** The rate last sent with 'sample_rate_changed'. Separate from detectedSampleRate, which any getSampleRate() call updates. */
+    private announcedSampleRate = 48000;
+    private generation = 0;   // one per start(): a stopped stream's queued callbacks must not land in the next one
 
     constructor(deviceId?: string | null) {
         super();
@@ -48,11 +74,41 @@ export class SystemAudioCapture extends EventEmitter {
         return this.detectedSampleRate;
     }
 
+    private announceRate(): void {
+        const rate = this.getSampleRate();
+        if (rate && rate !== this.announcedSampleRate) {
+            this.announcedSampleRate = rate;
+            console.log(`[SystemAudioCapture] Detected sample rate: ${rate}Hz`);
+            this.emit('sample_rate_changed', rate);
+        }
+    }
+
+    /**
+     * Start a new native object, which opens the current device, without stopping the old one first (see `retired`).
+     * The generation moves at once, so the old stream is ignored even if its device becomes active again.
+     */
+    public restart(): void {
+        if (this.monitor) {
+            this.clearSampleRatePolls();
+            this.generation++;
+            retired.push(this.monitor);
+            this.monitor = null;
+            this.isRecording = false;
+        }
+        this.start();
+    }
+
+    private clearSampleRatePolls(): void {
+        for (const t of this.sampleRatePollTimers) clearTimeout(t);
+        this.sampleRatePollTimers = [];
+    }
+
     /**
      * Start capturing audio
      */
     public start(): void {
         if (this.isRecording) return;
+        postponeRelease();
 
         if (!RustAudioCapture) {
             console.error('[SystemAudioCapture] Cannot start: Rust module missing');
@@ -75,11 +131,13 @@ export class SystemAudioCapture extends EventEmitter {
         try {
             console.log('[SystemAudioCapture] Starting native capture...');
             this.chunkCount = 0;
+            const generation = ++this.generation;
 
             this.isRecording = true; // Set BEFORE start() to prevent re-entrant calls
 
             this.monitor.start((err: Error | null, chunk: Buffer) => {
                 // napi v3 ThreadsafeFunction passes (err, arg) format
+                if (generation !== this.generation) return;
                 if (err) {
                     console.error('[SystemAudioCapture] Callback error:', err);
                     this.isRecording = false; // Allow recovery via restart
@@ -91,12 +149,14 @@ export class SystemAudioCapture extends EventEmitter {
                     if (this.chunkCount <= 3 || this.chunkCount % 200 === 0) {
                         console.log(`[SystemAudioCapture] Chunk #${this.chunkCount}: ${chunk.length} bytes from Rust`);
                     }
+                    this.announceRate();   // before the chunk: the new device's rate may differ
                     const buffer = Buffer.from(chunk);
                     this.emit('data', buffer);
                 }
             }, (err: Error | null, _ended: boolean) => {
                 // Speech-ended callback from Rust SilenceSuppressor.
                 // _ended is always `true` when fired (Rust only invokes on speech→silence transition).
+                if (generation !== this.generation) return;
                 if (err) {
                     console.error('[SystemAudioCapture] Speech ended callback error:', err);
                     return;
@@ -109,16 +169,7 @@ export class SystemAudioCapture extends EventEmitter {
             // always returns the constructor default (48000), not the real hardware rate.
             // Fetch real sample rate as soon as monitor starts
             if (typeof this.monitor.getSampleRate === 'function' || typeof this.monitor.get_sample_rate === 'function') {
-                const pollRate = () => {
-                    const rate = typeof this.monitor?.getSampleRate === 'function' 
-                        ? this.monitor.getSampleRate() 
-                        : this.monitor?.get_sample_rate?.();
-                    if (rate && rate !== this.detectedSampleRate) {
-                        this.detectedSampleRate = rate;
-                        console.log(`[SystemAudioCapture] Detected sample rate: ${rate}Hz`);
-                        this.emit('sample_rate_changed', rate);
-                    }
-                };
+                const pollRate = () => this.announceRate();
                 
                 // Poll quickly initially, then once after SCK is likely fully initialized.
                 // Store timer IDs so stop() can cancel them if called before they fire —
@@ -140,12 +191,12 @@ export class SystemAudioCapture extends EventEmitter {
      * Stop capturing
      */
     public stop(): void {
+        releaseRetired();   // the meeting is over (or a start() follows at once and puts it off)
         if (!this.isRecording) return;
 
         // Cancel pending sample-rate polls before nulling the monitor to prevent
         // stale timers from reading a null or re-created monitor on the next start().
-        for (const t of this.sampleRatePollTimers) clearTimeout(t);
-        this.sampleRatePollTimers = [];
+        this.clearSampleRatePolls();
 
         console.log('[SystemAudioCapture] Stopping capture...');
         try {

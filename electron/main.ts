@@ -291,6 +291,7 @@ import { readBuildInfo } from './archive/appInfo'
 import { readSwitches } from './archive/setupInfo'
 import { AudioDevices } from './audio/AudioDevices'
 import { waitAtMost } from './archive/waitAtMost'
+import { OutputFollow } from './audio/outputFollow'
 
 // Where interviews are archived: local only, never under OneDrive-synced Desktop/Documents. Null off Windows.
 const archiveRoot = (): string | null =>
@@ -1900,9 +1901,9 @@ export class AppState {
         });
         this._systemAudioRecoveryTimer = null;
 
+        if (!this.outputFollow.isArmed()) return;   // the meeting ended during the delay
         // Restart the audio captures without disturbing the STT provider or the session
-        this.systemAudioCapture?.stop();
-        this.systemAudioCapture?.start();
+        this.restartSystemCapture();
 
         this._systemAudioSuccessfulRestarts++;
         this._systemAudioConsecutiveFailures = 0;
@@ -1915,6 +1916,40 @@ export class AppState {
         this._systemAudioRecoveryInProgress = false;
       }
     });
+  }
+
+  /** Stop + start of the system capture, for the error recovery and a change of the output device. */
+  private restartSystemCapture(): void {
+    // The new device may have another rate, and a VAD rebuilt at it never reports the old voice segment's stop.
+    if (this.interviewerVad?.speaking()) {
+      const at = Date.now();
+      this.lastVoiceOffAt = at;
+      this.googleSTT?.notifyVoice?.(false);
+      this.turn.speech(false, at);
+      this.turnTick();
+    }
+    this.interviewerVad = null;
+    this.googleSTT?.notifySpeechEnded?.();   // a batching STT sends what it holds while the rate is still the old one
+    this.interviewArchive?.markGap('interviewer');   // pad the hole at the next chunk, also when it is under 2 s
+    this.systemAudioCapture?.restart();   // a changed rate arrives as 'sample_rate_changed' before the first chunk
+  }
+
+  private outputFollow = new OutputFollow({
+    chosenId: () => this._lastRequestedOutputDeviceId,
+    listOutputIds: () => AudioDevices.getOutputDevices().map(d => d.id),
+    recoveryPending: () => this._systemAudioRecoveryInProgress,
+    resetRecoveryBudget: () => { this._systemAudioRecoveryAttempts = 0; },
+    restart: () => this.restartSystemCapture(),
+    log: line => console.log(line),
+  });
+
+  /** The overlay saw the default output or the set of outputs change. */
+  public onOutputDevicesChanged(reason: unknown): void {
+    if (reason !== 'replug' && reason !== 'default' && reason !== 'outputs') {
+      console.warn('[AudioRecovery] refused an output-device report with an unknown reason');
+      return;
+    }
+    this.outputFollow.changed(reason);
   }
 
   // Mic-side equivalent of setupAudioRecoveryHandler. Pre-fix the cpal err_fn
@@ -2083,6 +2118,7 @@ export class AppState {
 
   public async startMeeting(metadata?: any): Promise<void> {
     console.log('[Main] Starting Meeting...', metadata);
+    this.outputFollow.disarm();   // armed again once this meeting's capture has started
 
     // PR #173: Reset audio recovery state for fresh session
     this._systemAudioRecoveryInProgress = false;
@@ -2201,6 +2237,7 @@ export class AppState {
         // Start System Audio
         this.systemAudioCapture?.start();
         this.googleSTT?.start();
+        this.outputFollow.arm();
 
         // Live Mode (optional): Gemini Live listener on the same interviewer
         // channel. Failure policy is hard-fail VISIBLE — status broadcasts to
@@ -2715,6 +2752,7 @@ export class AppState {
     // Only after a brief grace window do we flip isMeetingActive=false — otherwise
     // late-arriving final transcripts get filtered out by isActive guards downstream
     // and the user sees their last words vanish.
+    this.outputFollow.disarm();   // before the stop: a device report during the grace window must not restart it
     this.systemAudioCapture?.stop();
     this.microphoneCapture?.stop();
     this.stopLiveRouter();

@@ -31,6 +31,7 @@ import { analytics } from "./lib/analytics/analytics.service"
 import { ErrorBoundary } from "./components/ErrorBoundary"
 import ModesSettings from "./components/settings/ModesSettings"
 import { ProfileIntelligenceSettings } from "./components/ProfileIntelligenceSettings"
+import { watchOutputDevices } from "./hooks/useOutputDeviceWatch"
 
 const queryClient = new QueryClient()
 
@@ -329,6 +330,12 @@ const App: React.FC = () => {
       if (removeOpenSettingsTab) removeOpenSettingsTab();
     }
   }, []);
+
+  // The overlay lives as long as a meeting does, so it is the one window that reports output-device changes.
+  useEffect(() => {
+    if (!isOverlayWindow || !navigator.mediaDevices) return;
+    return watchOutputDevices(navigator.mediaDevices, (reason) => window.electronAPI?.reportOutputDeviceChange?.(reason));
+  }, [isOverlayWindow]);
 
   // Listen for overlay opacity changes — scoped to overlay window only
   useEffect(() => {
