@@ -11,6 +11,7 @@ export class MicrophoneCapture extends EventEmitter {
     private monitor: any = null;
     private isRecording: boolean = false;
     private deviceId: string | null = null;
+    private stalled = false;
 
     constructor(deviceId?: string | null) {
         super();
@@ -84,7 +85,7 @@ export class MicrophoneCapture extends EventEmitter {
                     this.emit('error', err);
                     return;
                 }
-                if (chunk && chunk.length > 0) {
+                if (chunk && chunk.length > 0 && !this.stalled) {
                     // Debug: log occasionally
                     if (Math.random() < 0.05) {
                         console.log(`[MicrophoneCapture] Emitting chunk: ${chunk.length} bytes to JS`);
@@ -107,6 +108,11 @@ export class MicrophoneCapture extends EventEmitter {
             this.isRecording = false;
             this.emit('error', error);
         }
+    }
+
+    /** Fault drill mic-stall: this instance goes silent for good, with no error (what a device that dies unsignalled does). */
+    public drillStall(): void {
+        this.stalled = true;
     }
 
     /**

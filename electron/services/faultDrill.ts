@@ -1,6 +1,7 @@
 /**
- * Fault drill (bundle-1 SPEC 7): a harness-only way to break the Live router on a schedule, so the smoke can watch the
- * recovery paths work live. NATIVELY_FAULT_DRILL="router-drop@<sec>,ear-mute@<sec>", seconds after meeting start.
+ * Fault drill (bundle-1 SPEC 7): a harness-only way to break the Live router or the microphone on a schedule, so the smoke can
+ * watch the recovery paths work live. NATIVELY_FAULT_DRILL="router-drop@<sec>,ear-mute@<sec>,mic-stall@<sec>", seconds after
+ * meeting start. mic-stall: the capture that is the microphone then drops every later chunk, without an error.
  *
  * Honoured only when ALL hold, checked in this order, and the first failure is the logged reason:
  *   packaged      the build is packaged
@@ -11,7 +12,7 @@
  */
 import { QWEN_BREAKER_N } from '../llm/qwenFallback';
 
-export type DrillKind = 'router-drop' | 'ear-mute';
+export type DrillKind = 'router-drop' | 'ear-mute' | 'mic-stall';
 export interface DrillFault { kind: DrillKind; atSec: number }
 /** ok: `faults` is set. Refused: `reason` is set, and `token` too for 'parse'. (A flat shape: the electron tsconfig is not strict, so a discriminated union would not narrow.) */
 export interface DrillParse {
@@ -21,7 +22,7 @@ export interface DrillParse {
     token?: string;
 }
 
-const KINDS: readonly string[] = ['router-drop', 'ear-mute'];
+const KINDS: readonly string[] = ['router-drop', 'ear-mute', 'mic-stall'];
 
 export function parseDrill(spec: string, env: { packaged: boolean; harness: boolean; routerOn: boolean }): DrillParse {
     if (env.packaged) return { ok: false, reason: 'packaged' };

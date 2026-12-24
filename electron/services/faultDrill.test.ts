@@ -11,6 +11,12 @@ describe('parseDrill', () => {
             faults: [{ kind: 'router-drop', atSec: 600 }, { kind: 'ear-mute', atSec: 1500 }],
         });
     });
+    it('parses mic-stall beside the router faults', () => {
+        expect(parseDrill('mic-stall@60,ear-mute@5', ok)).toEqual({
+            ok: true,
+            faults: [{ kind: 'mic-stall', atSec: 60 }, { kind: 'ear-mute', atSec: 5 }],
+        });
+    });
     it('parses a single fault and decimal seconds', () => {
         expect(parseDrill('ear-mute@12.5', ok)).toEqual({ ok: true, faults: [{ kind: 'ear-mute', atSec: 12.5 }] });
     });
