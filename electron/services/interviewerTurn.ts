@@ -147,6 +147,10 @@ export interface InterviewerTurn {
     speech(active: boolean, at: number): void;
     final(text: string, at: number, prov?: FinalProvenance): 'absorbed' | 'joined';
     answered(turnId: number, at: number): void;
+    /** D1: main committed this turn's answer (started or queued). Only such a turn is "answered" to lateReport(). */
+    answerDue(turnId: number, at: number): void;
+    /** D1: that answer did not happen (failed, or dropped from the queue): the turn closed unanswered, or will. */
+    answerFailed(turnId: number, at: number): void;
     voiceHeard(at: number): void;
     liveClaim(text: string, at: number): void;
     /**
@@ -167,15 +171,17 @@ export interface InterviewerTurn {
     /**
      * D2: the stricter rescue for an ear (source=live) report that main dropped as `stale-mark`. The ear reports only questions, so no
      * unterminated-final or question-cue test: revives the declined turn (verdict <= 20 s old) iff `anchor` (what the ear quotes) has >= 3
-     * topic words, >= 60 % of them in that turn's finals and under half of them in the answered question. Needs the `rescue` option.
+     * topic words, >= 60 % of them in that turn's finals and under half of them in the answered question, and iff `said` (the ear's own
+     * words) passes the same: the anchor is only the closest transcript line. A newer open turn the ear alone heard is kept. Needs `rescue`.
      */
-    rescueLive(at: number, anchor: string): DetectedOutcome | void;
+    rescueLive(at: number, anchor: string, said: string): DetectedOutcome | void;
     /** D1: a non-empty interviewer interim arrived (words the finals do not hold yet). */
     interim(): void;
     /**
      * D1: non-null iff an ear (source=live) report arriving now is a late report of an answered question: (1) no turn is open, or the
-     * open one has no worded final and was not opened by voice; (2) the last closed turn was answered, or sealed (its answer is queued);
-     * (3) since the last dispatch no interviewer words and under LATE_REPORT_VOICE_MS of voice. null when the VAD was never seen.
+     * open one has no worded final and was not opened by voice; (2) the last closed turn has an answer due (answerDue, not failed since);
+     * (3) since the last dispatch with a transcript no interviewer words and under LATE_REPORT_VOICE_MS of voice; (4) no worded turn
+     * closed unanswered in the last 30 s. null when the VAD was never seen.
      */
     lateReport(at: number): { voiceMs: number; sinceAnswerMs: number } | null;
     tick(now: number): TurnDecision;
@@ -220,6 +226,8 @@ interface OpenTurn {
     stalePositive: { at: number; text: string } | null;
     /** D1: speech() opened this turn (or a voice that was on carried over into it). */
     openedByVoice: boolean;
+    /** D1: answerDue(); null: no answer committed, or it failed. */
+    answerDueAt: number | null;
 }
 
 /** What the machine remembers of the turn it closed last (D2): only what the late-final absorb rule reads. */
@@ -233,7 +241,7 @@ interface ClosedTurn {
     voiceAfterDispatch: boolean;
     /** D2: the text it dispatched ('' when none). */
     text: string;
-    /** D1: when its answer was committed (or, sealed and still queued, dispatched); null: not answered. */
+    /** D1: the turn's answerDueAt; null: not answered. */
     answerDueAt: number | null;
 }
 
@@ -243,6 +251,8 @@ interface ClosedTurn {
  * learning the noise); the shortest question holds 900 ms.
  */
 const LATE_REPORT_VOICE_MS = 500;
+/** D1: the ear lags its question by 8-25 s (24 Dec runs): this long after a worded turn closed unanswered, its report may be that question. */
+const LATE_REPORT_UNANSWERED_MS = 30_000;
 
 /**
  * D2 (item B02: a short question answered, a 2.5 s pause, 13 more words): the second turn is declined and the ear's report of it is
@@ -296,6 +306,9 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
     let voiceOnAt: number | null = null;
     let voicedAtDispatch = 0;
     let wordsSinceDispatch = false;
+    // D1: when a turn with words last closed (or its answer failed) with no answer.
+    let unansweredAt: number | null = null;
+    const noteClosed = (t: OpenTurn, at: number): void => { if (t.answerDueAt === null && t.finals.some((f) => f.text)) unansweredAt = at; };
     const voicedUpTo = (at: number): number => voicedMs + (voiceOnAt === null ? 0 : Math.max(0, at - voiceOnAt));
     // D2: the answered question(s) a revived turn must not merely repeat: the last dispatched text and the last committed one (a queued
     // answer is dispatched before it is committed).
@@ -303,17 +316,16 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
     let answeredText = '';
     const markDispatch = (at: number): void => { voicedAtDispatch = voicedUpTo(at); wordsSinceDispatch = false; };
 
-    const answerDueAt = (t: OpenTurn): number | null => t.dispatched ? (t.answeredAt ?? (t.sealedAt !== null ? t.dispatched.at : null)) : null;
-
     /** Closes the open turn `t` at `closedAt` and remembers it (D2). Every close goes through here, tick's and reopenIfStale's. */
     const close = (t: OpenTurn, closedAt: number): void => {
+        noteClosed(t, closedAt);
         lastClosed = {
             id: t.id,
             closedAt,
             answeredAt: t.dispatched ? t.answeredAt : null,
             sealed: false,
             voiceAfterDispatch: t.voiceOnsAfterDispatch.some((v) => v <= closedAt),
-            answerDueAt: answerDueAt(t),
+            answerDueAt: t.answerDueAt,
             text: t.dispatched?.text ?? '',
         };
         turn = null;
@@ -332,13 +344,14 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
      */
     const sealClose = (t: OpenTurn, now: number): void => {
         const dispatchedAt = t.dispatched!.at;
+        noteClosed(t, now);
         lastClosed = {
             id: t.id,
             closedAt: t.sealedAt!,
             answeredAt: t.answeredAt,
             sealed: true,
             voiceAfterDispatch: t.voiceOnsAfterDispatch.some((v) => v <= now),
-            answerDueAt: answerDueAt(t),
+            answerDueAt: t.answerDueAt,
             text: t.dispatched!.text,
         };
         inherit = t.vadSeen && (t.speaking || t.lastSpeechAt > dispatchedAt) ? { speaking: t.speaking, lastSpeechAt: t.lastSpeechAt > dispatchedAt ? t.lastSpeechAt : -Infinity } : null;
@@ -379,6 +392,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
                 verdictAt: null,
                 stalePositive: null,
                 openedByVoice: false,
+                answerDueAt: null,
             };
         }
         return turn;
@@ -503,8 +517,18 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
         },
 
         answered(turnId: number, at: number): void {
-            if (turn && turn.id === turnId) { turn.answeredAt = at; answeredText = turn.dispatched?.text ?? answeredText; }
+            if (turn && turn.id === turnId) { turn.answeredAt = at; turn.answerDueAt = at; answeredText = turn.dispatched?.text ?? answeredText; }
             else if (lastClosed && lastClosed.id === turnId) { lastClosed.answeredAt = at; lastClosed.answerDueAt = at; answeredText = lastClosed.text; } // a held answer can land after the close
+        },
+
+        answerDue(turnId: number, at: number): void {
+            if (turn && turn.id === turnId) turn.answerDueAt = at;   // main commits in the same tick as the dispatch: the turn is open
+        },
+
+        answerFailed(turnId: number, at: number): void {
+            if (turn && turn.id === turnId) turn.answerDueAt = null;
+            else if (lastClosed && lastClosed.id === turnId) lastClosed.answerDueAt = null;
+            unansweredAt = at;
         },
 
         voiceHeard(at: number): void {
@@ -582,7 +606,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
                     // A voice that is on stays on: the VAD sends no new transition until it stops, so a fresh turn
                     // that did not know would see quiet and dispatch mid-question (what the flag off does: the turn
                     // closed at the verdict and the later speech(true) opened this one already speaking).
-                    if (wasSpeaking) { t.speaking = true; t.vadSeen = true; t.openedByVoice = true; }
+                    if (wasSpeaking) { t.speaking = true; t.vadSeen = true; }
                     if (carried !== undefined) { t.live.push(carried); if (!t.vadSeen) t.lastSpeechAt = at; }
                     steppedAside = { outcome: 'stepped-aside', turn: steppedFrom };
                 }
@@ -607,10 +631,12 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             return reviveDeclined(at, (finals) => rescueShared(finals, text), text);
         },
 
-        rescueLive(at: number, anchor: string): DetectedOutcome | void {
+        rescueLive(at: number, anchor: string, said: string): DetectedOutcome | void {
             if (!rescueOn) return;
             reopenIfStale(at);
-            return reviveDeclined(at, (finals) => liveRescueShared(finals, anchor, [dispatchedText, answeredText]), anchor);
+            if (turn && !turn.declined && turn.live.length > 0) return;
+            const answered = [dispatchedText, answeredText];
+            return reviveDeclined(at, (finals) => liveRescueShared(finals, said, answered) === null ? null : liveRescueShared(finals, anchor, answered), anchor);
         },
 
         interim(): void {
@@ -620,6 +646,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
         lateReport(at: number): { voiceMs: number; sinceAnswerMs: number } | null {
             reopenIfStale(at);
             if (!vadEverSeen || wordsSinceDispatch) return null;
+            if (unansweredAt !== null && at - unansweredAt <= LATE_REPORT_UNANSWERED_MS) return null;
             if (turn && (turn.openedByVoice || turn.finals.some((f) => f.text))) return null;
             const answeredAt = lastClosed?.answerDueAt ?? null;
             if (answeredAt === null) return null;
@@ -657,7 +684,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
                         const { text, fromLive } = textOf(t);
                         const replaces = t.dispatched.text;
                         t.dispatched = { at: now, text }; // the dispatch time moves to now
-                        markDispatch(now);
+                        if (!fromLive) markDispatch(now);
                         dispatchedText = text;
                         t.pendingAfterDispatch = false;
                         const seals = sealOn && completeQuestion(text);   // R6: the joined text is a complete question: sealed from here
@@ -701,7 +728,8 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             const failSafe = fs !== null && now >= fs;
             if (atGate || unfinishedHoldElapsed || failSafe) {
                 t.dispatched = { at: now, text };
-                markDispatch(now);
+                // A dispatch from the ear alone comes late, maybe after the next question was spoken: its voice must stay counted.
+                if (!fromLive) markDispatch(now);
                 dispatchedText = text;
                 const seals = sealOn && completeQuestion(text);   // R6: a complete question seals its turn at its dispatch
                 if (seals) t.sealedAt = now;
@@ -748,6 +776,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             vadEverSeen = false;
             voicedMs = 0;
             voiceOnAt = null;
+            unansweredAt = null;
             markDispatch(0);
             dispatchedText = '';
             answeredText = '';

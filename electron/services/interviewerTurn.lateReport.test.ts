@@ -25,7 +25,7 @@ function drain(m: Machine, from: number, until: number): TurnDecision[] {
 const Q = 'How would you debug model serving latency after a cache invalidation?';
 
 /** A voiced question, answered at T+4000, closed by T+20000 (sealed: "?"). */
-function answered(m: Machine, opts: { vad?: boolean; commit?: boolean; text?: string } = {}): void {
+function answered(m: Machine, opts: { vad?: boolean; commit?: boolean; queued?: boolean; text?: string } = {}): void {
     const vad = opts.vad ?? true;
     if (vad) m.speech(true, T);
     m.final(opts.text ?? Q, T + 2000);
@@ -33,7 +33,8 @@ function answered(m: Machine, opts: { vad?: boolean; commit?: boolean; text?: st
     m.detected('whisper', T + 2200);
     const d = drain(m, T + 2200, T + 4000);
     expect(d.filter((x) => x.kind === 'dispatch')).toHaveLength(1);
-    if (opts.commit ?? true) m.answered(1, T + 4000);
+    if (opts.queued) m.answerDue(1, T + 4000);
+    else if (opts.commit ?? true) m.answered(1, T + 4000);
     expect(drain(m, T + 4000, T + 20000).map((x) => x.kind)).toEqual(['close']);
     expect(m.snapshot().open).toBe(false);
 }
@@ -47,7 +48,7 @@ describe('D1 lateReport: a late report of an answered question', () => {
 
     it('a sealed turn whose answer is still queued counts as answered', () => {
         const m = mk();
-        answered(m, { commit: false });
+        answered(m, { queued: true });
         expect(m.lateReport(T + 24000)).toMatchObject({ voiceMs: 0 });
     });
 

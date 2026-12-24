@@ -56,7 +56,7 @@ describe('D2 rescueLive: the ear quotes a declined second half', () => {
     it('revives the declined turn even though its final ends with a period: one dispatch of its own finals', () => {
         const m = mk();
         halves(m);
-        expect(m.rescueLive(T + 34000, ANCHOR)).toMatchObject({ outcome: 'revived', finals: 1 });
+        expect(m.rescueLive(T + 34000, ANCHOR, ANCHOR)).toMatchObject({ outcome: 'revived', finals: 1 });
         const d = drain(m, T + 34000, T + 50000).filter((x) => x.kind === 'dispatch');
         expect(d).toHaveLength(1);
         expect(d[0]).toMatchObject({ text: TAIL });
@@ -67,28 +67,28 @@ describe('D2 rescueLive: the ear quotes a declined second half', () => {
         halves(m);
         drain(m, T + 32000, T + 45000);
         expect(m.snapshot().open).toBe(false);
-        expect(m.rescueLive(T + 46000, ANCHOR)).toMatchObject({ outcome: 'revived' });
+        expect(m.rescueLive(T + 46000, ANCHOR, ANCHOR)).toMatchObject({ outcome: 'revived' });
     });
 
     it('rescue off: nothing', () => {
         const m = mk(false);
         halves(m);
-        expect(m.rescueLive(T + 34000, ANCHOR)).toBeUndefined();
+        expect(m.rescueLive(T + 34000, ANCHOR, ANCHOR)).toBeUndefined();
     });
 
     it('the verdict + 20.0 s still revives, + 20.001 s does not', () => {
         const a = mk();
         halves(a);
-        expect(a.rescueLive(T + 52000, ANCHOR)).toMatchObject({ outcome: 'revived' });
+        expect(a.rescueLive(T + 52000, ANCHOR, ANCHOR)).toMatchObject({ outcome: 'revived' });
         const b = mk();
         halves(b);
-        expect(b.rescueLive(T + 52001, ANCHOR)).toBeUndefined();
+        expect(b.rescueLive(T + 52001, ANCHOR, ANCHOR)).toBeUndefined();
     });
 
     it('fewer than 3 topic words in the anchor: nothing', () => {
         const m = mk();
         halves(m);
-        expect(m.rescueLive(T + 34000, 'ordering guarantee')).toBeUndefined();
+        expect(m.rescueLive(T + 34000, 'ordering guarantee', 'ordering guarantee')).toBeUndefined();
     });
 
     it.each([
@@ -97,7 +97,7 @@ describe('D2 rescueLive: the ear quotes a declined second half', () => {
     ])('%s', (_n, anchor, revives) => {
         const m = mk();
         halves(m);
-        expect(m.rescueLive(T + 34000, anchor) !== undefined).toBe(revives);
+        expect(m.rescueLive(T + 34000, anchor, anchor) !== undefined).toBe(revives);
     });
 
     it.each([
@@ -106,19 +106,19 @@ describe('D2 rescueLive: the ear quotes a declined second half', () => {
     ])('%s', (_n, anchor, revives) => {
         const m = mk();
         halves(m, 'Shard Kafka consumers while the ordering guarantee must survive rebalancing.');
-        expect(m.rescueLive(T + 34000, anchor) !== undefined).toBe(revives);
+        expect(m.rescueLive(T + 34000, anchor, anchor) !== undefined).toBe(revives);
     });
 
     it('the ear re-announcing the answered question, with a scenario sentence in front: stays dropped', () => {
         const m = mk();
         halves(m);
-        expect(m.rescueLive(T + 34000, 'Imagine heavy traffic. How would you shard Kafka consumers?')).toBeUndefined();
+        expect(m.rescueLive(T + 34000, 'Imagine heavy traffic. How would you shard Kafka consumers?', 'Imagine heavy traffic. How would you shard Kafka consumers?')).toBeUndefined();
     });
 
     it('a statement after a question that the ear does not quote: stays dropped', () => {
         const m = mk();
         halves(m, 'Take your time.');
-        expect(m.rescueLive(T + 34000, HEAD)).toBeUndefined();
+        expect(m.rescueLive(T + 34000, HEAD, HEAD)).toBeUndefined();
     });
 
     it('a newer open turn with finals blocks the reopening of an older declined one', () => {
@@ -126,13 +126,13 @@ describe('D2 rescueLive: the ear quotes a declined second half', () => {
         halves(m);
         drain(m, T + 32000, T + 45000);
         m.final('Something else entirely now', T + 46000);
-        expect(m.rescueLive(T + 47000, ANCHOR)).toBeUndefined();
+        expect(m.rescueLive(T + 47000, ANCHOR, ANCHOR)).toBeUndefined();
     });
 
     it('no declined turn: nothing', () => {
         const m = mk();
         answered(m, { text: HEAD });
-        expect(m.rescueLive(T + 24000, ANCHOR)).toBeUndefined();
+        expect(m.rescueLive(T + 24000, ANCHOR, ANCHOR)).toBeUndefined();
     });
 
     it('the answered question is remembered when the answer is committed after the turn closed (answer queue)', () => {
@@ -143,7 +143,7 @@ describe('D2 rescueLive: the ear quotes a declined second half', () => {
         m.final('Shard Kafka consumers, the ordering must survive.', T + 30000);
         m.speech(false, T + 30100);
         m.detected('whisper', T + 32000, 'not-a-question', m.snapshot().id!, 1, 0);
-        expect(m.rescueLive(T + 34000, 'shard Kafka consumers ordering')).toBeUndefined();
+        expect(m.rescueLive(T + 34000, 'shard Kafka consumers ordering', 'shard Kafka consumers ordering')).toBeUndefined();
     });
 
     // Two answered texts are checked, each covering a case the other misses.
@@ -154,7 +154,7 @@ describe('D2 rescueLive: the ear quotes a declined second half', () => {
         n.final('Shard Kafka consumers, the ordering must survive.', T + 30000);
         n.speech(false, T + 30100);
         n.detected('whisper', T + 32000, 'not-a-question', n.snapshot().id!, 1, 0);
-        expect(n.rescueLive(T + 34000, 'shard Kafka consumers ordering')).toBeUndefined();
+        expect(n.rescueLive(T + 34000, 'shard Kafka consumers ordering', 'shard Kafka consumers ordering')).toBeUndefined();
     });
 
     it('a later dispatch that main dropped does not hide the committed answer', () => {
@@ -167,6 +167,6 @@ describe('D2 rescueLive: the ear quotes a declined second half', () => {
         m.final('Shard Kafka consumers, the ordering must survive.', T + 50000);
         m.speech(false, T + 50100);
         m.detected('whisper', T + 52000, 'not-a-question', m.snapshot().id!, 1, 0);
-        expect(m.rescueLive(T + 54000, 'shard Kafka consumers ordering')).toBeUndefined();
+        expect(m.rescueLive(T + 54000, 'shard Kafka consumers ordering', 'shard Kafka consumers ordering')).toBeUndefined();
     });
 });
