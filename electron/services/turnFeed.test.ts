@@ -70,9 +70,20 @@ describe('staleDrop (R11): the rescue call for a stale-mark drop', () => {
         expect(log).toHaveBeenCalledWith('[Main] turn: revived source=whisper-stale shared=4 turn=26');
     });
 
-    it('a Live stale-mark never calls rescue', () => {
+    it('D2: a Live stale-mark offers its ANCHOR to rescueLive, never to the whisper rescue', () => {
+        const turn = mkTurn({ outcome: 'revived', score: 1, finals: 1, turn: 3, shared: 5 });
+        const log = vi.fn();
+        expect(staleDrop(turn, { ...d('live'), anchor: 'the quoted half' }, true, 9, log)).toEqual({ tick: true });
+        expect(turn.rescueLive).toHaveBeenCalledWith(9, 'the quoted half');
+        expect(turn.rescue).not.toHaveBeenCalled();
+        expect(log).toHaveBeenCalledWith('[Main] turn: revived source=live-stale shared=5 turn=3');
+    });
+
+    it('D2: a Live stale-mark with no anchor, or with the flag off, offers nothing', () => {
         const turn = mkTurn({ outcome: 'revived', score: 1, finals: 1, turn: 1, shared: 9 });
         expect(staleDrop(turn, d('live'), true, 1, vi.fn())).toEqual({ tick: false });
+        expect(staleDrop(turn, { ...d('live'), anchor: 'x' }, false, 1, vi.fn())).toEqual({ tick: false });
+        expect(turn.rescueLive).not.toHaveBeenCalled();
         expect(turn.rescue).not.toHaveBeenCalled();
     });
 

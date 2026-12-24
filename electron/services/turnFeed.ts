@@ -70,20 +70,23 @@ export function sealedLine(d: TurnDecision, turnId: number | null): string | nul
 }
 
 /**
- * R11: a detection main dropped as `stale-mark`. Only a whisper positive, only with the rescue flag on, is offered to the machine;
- * Live stale-marks, `late-echo` drops and every other reason never reach this. `revived` logs and asks main for a tick.
+ * R11 + D2: a detection main dropped as `stale-mark`, offered to the machine with the rescue flag on: a whisper positive to rescue()
+ * (its text), a Live one to the stricter rescueLive() (its anchor, what the ear quotes). `late-echo` drops and every other reason never
+ * reach this. `revived` logs and asks main for a tick.
  */
 export function staleDrop(
-    turn: Pick<InterviewerTurn, 'rescue'>,
-    d: { source: 'live' | 'whisper'; question: string },
+    turn: Pick<InterviewerTurn, 'rescue' | 'rescueLive'>,
+    d: { source: 'live' | 'whisper'; question: string; anchor?: string },
     rescueOn: boolean,
     now: number,
     log: (line: string) => void,
 ): { tick: boolean } {
-    if (!rescueOn || d.source !== 'whisper') return { tick: false };
-    const out = turn.rescue(now, d.question);
+    if (!rescueOn) return { tick: false };
+    const live = d.source === 'live';
+    if (live && !d.anchor) return { tick: false };
+    const out = live ? turn.rescueLive(now, d.anchor!) : turn.rescue(now, d.question);
     if (out && out.outcome === 'revived') {
-        log(`[Main] turn: revived source=whisper-stale shared=${out.shared ?? 0} turn=${out.turn}`);
+        log(`[Main] turn: revived source=${d.source}-stale shared=${out.shared ?? 0} turn=${out.turn}`);
         return { tick: true };
     }
     if (out && out.outcome === 'stored') log(`[Main] turn: stale positive stored turn=${out.turn} finals=${out.finals}`);

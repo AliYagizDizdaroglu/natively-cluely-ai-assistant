@@ -164,6 +164,12 @@ export interface InterviewerTurn {
      * the turn's finals, and the turn's last final is unterminated (no `.`/`!`). Does nothing when the `rescue` option is off.
      */
     rescue(at: number, text: string): DetectedOutcome | void;
+    /**
+     * D2: the stricter rescue for an ear (source=live) report that main dropped as `stale-mark`. The ear reports only questions, so no
+     * unterminated-final or question-cue test: revives the declined turn (verdict <= 20 s old) iff `anchor` (what the ear quotes) has >= 3
+     * topic words, >= 60 % of them in that turn's finals and under half of them in the answered question. Needs the `rescue` option.
+     */
+    rescueLive(at: number, anchor: string): DetectedOutcome | void;
     /** D1: a non-empty interviewer interim arrived (words the finals do not hold yet). */
     interim(): void;
     /**
@@ -225,6 +231,8 @@ interface ClosedTurn {
     sealed: boolean;
     /** A voice-on in (dispatch, closedAt], snapshotted AT the close: a voice-on after the close never counts (N1). */
     voiceAfterDispatch: boolean;
+    /** D2: the text it dispatched ('' when none). */
+    text: string;
     /** D1: when its answer was committed (or, sealed and still queued, dispatched); null: not answered. */
     answerDueAt: number | null;
 }
@@ -235,6 +243,25 @@ interface ClosedTurn {
  * learning the noise); the shortest question holds 900 ms.
  */
 const LATE_REPORT_VOICE_MS = 500;
+
+/**
+ * D2 (item B02: a short question answered, a 2.5 s pause, 13 more words): the second turn is declined and the ear's report of it is
+ * worded like the first half. The shares keep the ear's ordinary re-announcement of the answered question dropped.
+ */
+const LIVE_RESCUE_MIN_WORDS = 3;
+const LIVE_RESCUE_MIN_OWN = 0.6;
+const LIVE_RESCUE_MAX_ANSWERED = 0.5;
+
+/** D2's content gates: how many topic words of the quoted text the declined turn's finals hold, or null when a gate fails. */
+export function liveRescueShared(finals: { text: string }[], anchor: string, answered: string[]): number | null {
+    const quoted = [...topicWords(anchor)];
+    if (quoted.length < LIVE_RESCUE_MIN_WORDS) return null;
+    const countIn = (text: string): number => { const set = topicWords(text); return quoted.filter((w) => set.has(w)).length; };
+    const own = countIn(finals.map((f) => f.text).join(' '));
+    if (own / quoted.length < LIVE_RESCUE_MIN_OWN) return null;
+    if (answered.some((a) => countIn(a) / quoted.length >= LIVE_RESCUE_MAX_ANSWERED)) return null;
+    return own;
+}
 
 /** The R10 content gates, shared by rescue() and the early path in detected(): the topic words `text` shares with the finals, or null when a gate fails. */
 function rescueShared(finals: { text: string }[], text: string): number | null {
@@ -270,6 +297,10 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
     let voicedAtDispatch = 0;
     let wordsSinceDispatch = false;
     const voicedUpTo = (at: number): number => voicedMs + (voiceOnAt === null ? 0 : Math.max(0, at - voiceOnAt));
+    // D2: the answered question(s) a revived turn must not merely repeat: the last dispatched text and the last committed one (a queued
+    // answer is dispatched before it is committed).
+    let dispatchedText = '';
+    let answeredText = '';
     const markDispatch = (at: number): void => { voicedAtDispatch = voicedUpTo(at); wordsSinceDispatch = false; };
 
     const answerDueAt = (t: OpenTurn): number | null => t.dispatched ? (t.answeredAt ?? (t.sealedAt !== null ? t.dispatched.at : null)) : null;
@@ -283,6 +314,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             sealed: false,
             voiceAfterDispatch: t.voiceOnsAfterDispatch.some((v) => v <= closedAt),
             answerDueAt: answerDueAt(t),
+            text: t.dispatched?.text ?? '',
         };
         turn = null;
     };
@@ -307,6 +339,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             sealed: true,
             voiceAfterDispatch: t.voiceOnsAfterDispatch.some((v) => v <= now),
             answerDueAt: answerDueAt(t),
+            text: t.dispatched!.text,
         };
         inherit = t.vadSeen && (t.speaking || t.lastSpeechAt > dispatchedAt) ? { speaking: t.speaking, lastSpeechAt: t.lastSpeechAt > dispatchedAt ? t.lastSpeechAt : -Infinity } : null;
         turn = null;
@@ -349,6 +382,33 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             };
         }
         return turn;
+    };
+
+    /**
+     * R10/D2: the declined turn a late positive may revive (the parked one, or the last closed not-a-question), when its verdict is at
+     * most 20 s old and `gate` accepts its finals; null otherwise. A newer open turn with finals blocks a closed one (Rm2).
+     */
+    const reviveDeclined = (at: number, gate: (finals: { text: string }[]) => number | null, claim: string): DetectedOutcome | void => {
+        const parked = turn !== null && turn.declined !== null;
+        const src = parked ? turn : lastDeclined;
+        if (!src || src.finals.length === 0) return;
+        const verdictAt = parked ? src.declined!.at : src.verdictAt;
+        if (verdictAt === null || at - verdictAt > RESCUE_WINDOW_MS) return;
+        const shared = gate(src.finals);
+        if (shared === null) return;
+        const joined = src.finals.map((f) => f.text).join(' ');
+        if (!parked) {
+            // Rm2: a newer open turn WITH finals blocks the rescue; one without is discarded silently.
+            if (turn && turn.finals.length > 0) return;
+            const speaking = turn?.speaking ?? false;
+            turn = { ...src, declined: null, notAQuestion: false, candidateAt: null, classifyAsked: true, speaking };
+            lastDeclined = null;
+        }
+        const t = turn!;
+        t.declined = null;
+        t.detected = true;   // M4: the revive branch's own `detected` is set by detected() after it returns
+        t.detectedAt = at;
+        return { outcome: 'revived', score: overlap(claim, joined), finals: t.finals.length, turn: t.id, shared };
     };
 
     /**
@@ -443,8 +503,8 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
         },
 
         answered(turnId: number, at: number): void {
-            if (turn && turn.id === turnId) turn.answeredAt = at;
-            else if (lastClosed && lastClosed.id === turnId) { lastClosed.answeredAt = at; lastClosed.answerDueAt = at; } // a held answer can land after the close
+            if (turn && turn.id === turnId) { turn.answeredAt = at; answeredText = turn.dispatched?.text ?? answeredText; }
+            else if (lastClosed && lastClosed.id === turnId) { lastClosed.answeredAt = at; lastClosed.answerDueAt = at; answeredText = lastClosed.text; } // a held answer can land after the close
         },
 
         voiceHeard(at: number): void {
@@ -544,26 +604,13 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             // R10 early shape: an open, undetected, not-parked turn with finals (a rejoined turn that was declined before qualifies too) remembers the positive for its next applied "no" verdict (latest wins).
             // The backward path below never fired for such a turn (a newer open turn WITH finals blocks it, Rm2), so returning here changes nothing else.
             if (turn && !turn.declined && !turn.detected && turn.finals.length > 0) { turn.stalePositive = { at, text }; return { outcome: 'stored', turn: turn.id, finals: turn.finals.length }; }
-            const parked = turn !== null && turn.declined !== null;
-            const src = parked ? turn : lastDeclined;
-            if (!src || src.finals.length === 0) return;
-            const verdictAt = parked ? src.declined!.at : src.verdictAt;
-            if (verdictAt === null || at - verdictAt > RESCUE_WINDOW_MS) return;
-            const shared = rescueShared(src.finals, text);
-            if (shared === null) return;
-            const joined = src.finals.map((f) => f.text).join(' ');
-            if (!parked) {
-                // Rm2: a newer open turn WITH finals blocks the rescue; one without is discarded silently.
-                if (turn && turn.finals.length > 0) return;
-                const speaking = turn?.speaking ?? false;
-                turn = { ...src, declined: null, notAQuestion: false, candidateAt: null, classifyAsked: true, speaking };
-                lastDeclined = null;
-            }
-            const t = turn!;
-            t.declined = null;
-            t.detected = true;   // M4: the revive branch's own `detected` is set by detected() after it returns
-            t.detectedAt = at;
-            return { outcome: 'revived', score: overlap(text, joined), finals: t.finals.length, turn: t.id, shared };
+            return reviveDeclined(at, (finals) => rescueShared(finals, text), text);
+        },
+
+        rescueLive(at: number, anchor: string): DetectedOutcome | void {
+            if (!rescueOn) return;
+            reopenIfStale(at);
+            return reviveDeclined(at, (finals) => liveRescueShared(finals, anchor, [dispatchedText, answeredText]), anchor);
         },
 
         interim(): void {
@@ -611,6 +658,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
                         const replaces = t.dispatched.text;
                         t.dispatched = { at: now, text }; // the dispatch time moves to now
                         markDispatch(now);
+                        dispatchedText = text;
                         t.pendingAfterDispatch = false;
                         const seals = sealOn && completeQuestion(text);   // R6: the joined text is a complete question: sealed from here
                         if (seals) t.sealedAt = now;
@@ -654,6 +702,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             if (atGate || unfinishedHoldElapsed || failSafe) {
                 t.dispatched = { at: now, text };
                 markDispatch(now);
+                dispatchedText = text;
                 const seals = sealOn && completeQuestion(text);   // R6: a complete question seals its turn at its dispatch
                 if (seals) t.sealedAt = now;
                 return { kind: 'dispatch', text, live: [...t.live], finished: isFinished, gateMs: c.gateMs, finals: t.finals.length, fromLive, ...(seals ? { sealed: true as const } : {}) };
@@ -700,6 +749,8 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             voicedMs = 0;
             voiceOnAt = null;
             markDispatch(0);
+            dispatchedText = '';
+            answeredText = '';
         },
 
         speechEnd() {
