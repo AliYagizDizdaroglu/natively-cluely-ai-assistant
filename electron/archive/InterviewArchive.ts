@@ -216,7 +216,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
             this.open = rec;
             this.failedStarts.delete(id);
             this.ownedThisProcess.add(id);
-            setPromptArchiveSink((line) => this.capturePromptLine(line));
+            setPromptArchiveSink((line) => this.capturePromptLine(line), (files, turn) => this.copyScreenshots(files, turn));
             if (!this.checkpointTimer) {
                 this.checkpointTimer = setInterval(() => { void this.checkpoint(); }, CHECKPOINT_MS);
                 this.checkpointTimer.unref?.();
@@ -279,6 +279,20 @@ export class InterviewArchive implements MeetingLifecycleListener {
         const dt = performance.now() - t0;
         r.promptSyncTotal += dt;
         if (dt > r.promptSyncMax) r.promptSyncMax = dt;
+    }
+
+    /** R1 L6: the app deletes old screenshots, so the ones an answer used are copied into the recording. Async, off the answer path. */
+    copyScreenshots(files: string[], turn: number | null): void {
+        const r = this.open;
+        if (!r) return;
+        const dir = path.join(r.dir, 'screenshots');
+        for (const file of files) {
+            const name = path.basename(file);
+            void this.track(fs.promises.mkdir(dir, { recursive: true })
+                .then(() => fs.promises.copyFile(file, path.join(dir, name)))
+                .then(() => console.log(`[Archive] screenshot meeting=${r.id} turn=${turn ?? 'none'} file=${name}`),
+                    (err) => this.logFailed(r.id, 'screenshot', errMsg(err))));
+        }
     }
 
     private snapshotStats(r: Recording): { tracks: Record<Track, TrackMeta>; lastAudioAtMs: number | null } {

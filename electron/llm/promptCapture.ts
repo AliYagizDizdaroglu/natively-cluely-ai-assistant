@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "async_hooks";
 import fs from "fs";
 import path from "path";
 
@@ -34,7 +35,16 @@ export interface CapturedPrompt {
     system: string;
     /** The user turn as sent: context block, transcript with the pinned question, trailer. */
     user: string;
+    /** The machine turn being answered; null = no turn (manual, typed). */
+    turn?: number | null;
+    /** Who the strings were for: `gemini:<level>`, `qwen-llama`, `qwen-ollama`, `router-system`. */
+    leg?: string;
+    /** File names of the images sent with it (never their bytes). */
+    images?: string[];
 }
+
+/** The answer being written, set by IntelligenceEngine around a generation so a capture deep in LLMHelper knows its turn. */
+export const answerContext = new AsyncLocalStorage<{ turn: number | null }>();
 
 export const CAPTURE_FILE = "verbal-prompts.log";
 
@@ -44,9 +54,38 @@ export function capturePromptsEnabled(env: NodeJS.ProcessEnv = process.env): boo
 
 // The interview archive's per-meeting sink (electron/archive/InterviewArchive.ts). Set only while a recording is open.
 let archiveSink: ((line: CapturedPrompt) => void) | null = null;
+let imageSink: ((files: string[], turn: number | null) => void) | null = null;
 
-export function setPromptArchiveSink(sink: ((line: CapturedPrompt) => void) | null): void {
+export function setPromptArchiveSink(
+    sink: ((line: CapturedPrompt) => void) | null,
+    images: ((files: string[], turn: number | null) => void) | null = null,
+): void {
     archiveSink = sink;
+    imageSink = sink ? images : null;
+}
+
+/** A capture for the archive only (never verbal-prompts.log, whose lines the flight harness pairs): one per request leg. */
+export function captureArchivePrompt(entry: { model: string; system: string; user: string; leg: string }, imagePaths?: string[]): void {
+    if (!archiveSink) return;
+    try {
+        archiveSink({
+            at: new Date().toISOString(), model: entry.model, system: entry.system, user: entry.user,
+            turn: answerContext.getStore()?.turn ?? null, leg: entry.leg,
+            ...(imagePaths?.length ? { images: imagePaths.map((p) => path.basename(p)) } : {}),
+        });
+    } catch {
+        /* swallow - a capture must never break an answer */
+    }
+}
+
+/** An answer is being made from these screenshots: the archive keeps a copy. */
+export function noteAnswerImages(files: string[] | undefined): void {
+    if (!imageSink || !files?.length) return;
+    try {
+        imageSink(files, answerContext.getStore()?.turn ?? null);
+    } catch {
+        /* swallow */
+    }
 }
 
 export function capturePrompt(
@@ -55,7 +94,8 @@ export function capturePrompt(
 ): void {
     const fileOn = capturePromptsEnabled(opts.env ?? process.env);
     if (!fileOn && !archiveSink) return;
-    const line: CapturedPrompt = { at: (opts.now?.() ?? new Date()).toISOString(), ...entry };
+    const store = answerContext.getStore();
+    const line: CapturedPrompt = { at: (opts.now?.() ?? new Date()).toISOString(), ...entry, ...(store ? { turn: store.turn } : {}) };
     if (archiveSink) {
         try {
             archiveSink(line);

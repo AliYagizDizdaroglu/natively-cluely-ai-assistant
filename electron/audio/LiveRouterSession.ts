@@ -2,6 +2,7 @@ import { EventEmitter } from 'events';
 import { createHash } from 'crypto';
 import { resampleTo16kMono, type LiveConnectFn, type LiveSessionLike } from './GeminiLiveRouter';
 import { ROUTER_INSTRUCTION, ROUTER_BLOCK_B, ROUTER4_INSTRUCTION } from './routerInstruction';
+import { captureArchivePrompt } from '../llm/promptCapture';
 
 export const ROUTER_MODEL = 'gemini-3.8-live';
 export const INSTRUCTION_SHA256 = 'e29bf3810128854c115214a50205ac7aa992e84bfcf35dd13147340a8cd41f3f';
@@ -72,6 +73,7 @@ const isAllZero = (b: Buffer): boolean => { for (let i = 0; i < b.length; i++) i
 const isLoud = (pcm: Buffer): boolean => { for (let i = 0; i + 1 < pcm.length; i += 2) if (Math.abs(pcm.readInt16LE(i)) >= QUIET_PEAK) return true; return false; };
 
 export class LiveRouterSession extends EventEmitter {
+  private capturedSystem: string | null = null;   // R1 L5: the instruction last written to the interview archive
   private generation = 0;   // the live session's; callbacks of any other are stale (or the standby's)
   private lastGen = 0;
   private session: LiveSessionLike | null = null;
@@ -239,11 +241,16 @@ export class LiveRouterSession extends EventEmitter {
       ? `block_sha12=- instruction_sha12=${ROUTER4_INSTRUCTION_SHA256.slice(0, 12)}`
       : `block_sha12=${BLOCK_B_SHA256.slice(0, 12)} instruction_sha12=${INSTRUCTION_SHA256.slice(0, 12)}`;
     this.log(`[Router] session connect model=${this.model} ${shas} context_sha12=${sha256(ctx).slice(0, 12)} context_chars=${ctx.length}`);
+    const system = this.toolMode ? ROUTER4_INSTRUCTION : buildRouterSystem(ctx);
+    if (system !== this.capturedSystem) {
+      this.capturedSystem = system;
+      captureArchivePrompt({ model: this.model, system, user: '', leg: 'router-system' });
+    }
     return this.connectFn({
       apiKey, model: this.model,
       config: {
         responseModalities: ['AUDIO'],
-        systemInstruction: { parts: [{ text: this.toolMode ? ROUTER4_INSTRUCTION : buildRouterSystem(ctx) }] },
+        systemInstruction: { parts: [{ text: system }] },
         inputAudioTranscription: {},
         outputAudioTranscription: {},
         contextWindowCompression: { slidingWindow: {} },
