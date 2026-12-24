@@ -17,6 +17,13 @@ import {
 // every entry point is guarded, nothing is awaited on the audio or prompt path.
 
 const CHECKPOINT_MS = 60_000;
+const STATUS_MS = 2000;
+// The mic sends about 9 chunks a second even in silence, so none for this long is a dead mic. The interviewer's loopback
+// sends nothing at all while nothing plays: its silence says nothing, and only a known error is shown.
+const MIC_STALL_MS = 15_000;
+const MIC_START_MS = 30_000;   // before the first chunk: the device is still opening
+const BEHIND_BYTES = 1024 * 1024; // about 30 s of one track not on disk yet (the track itself gives up at 8 MiB)
+const WHO: Record<Track, string> = { interviewer: 'the interviewer', me: 'you' };
 const MIN_REAL_SEC_TO_KEEP = 30; // D10: a meeting with no lines and no answers is kept only with this much real audio
 const RENAME_RETRY_MS = [200, 400, 800];
 // Same cap as an audio track: 8 MiB queued means the disk has stopped (prompts are ~32 MB/h, so this is minutes of backlog).
@@ -32,6 +39,9 @@ export type ExportRows =
     | { ok: true; meeting: any; transcripts: any[]; interactions: any[] }
     | { ok: false; reason: string };
 
+/** What the overlay's dot shows. "recording" means sound is really arriving on both tracks, not merely "started". */
+export interface ArchiveStatus { state: 'off' | 'recording' | 'silent' | 'failed'; detail: string }
+
 export interface InterviewArchiveDeps {
     root: string;
     recording: boolean;
@@ -42,7 +52,11 @@ export interface InterviewArchiveDeps {
     integrity(): string;
     appInfo: { commit: string; distBuiltAt: string | null };
     now(): number;
+    /** The run's setup (switches, models, devices) for the manifest; read at the start, each checkpoint and the close. */
+    setup?(): Record<string, unknown>;
     openStream(file: string): TrackStream;
+    /** Called when status() changes. */
+    onStatus?(status: ArchiveStatus): void;
     /** Test hook: called after each archive-job step; a throw aborts the job (simulates a kill). */
     onStep?(meetingId: string, step: string): void;
 }
@@ -56,7 +70,7 @@ class JobAborted extends Error {
 
 interface TrackMeta {
     chunks: number; wavSec: number; realSec: number; paddedSec: number; droppedZeroSec: number;
-    syncMsTotal: number; syncMsMax: number; backlogMaxKB: number; error: string | null;
+    syncMsTotal: number; syncMsMax: number; backlogMaxKB: number; sampleRate: number | null; error: string | null;
 }
 
 interface Recording {
@@ -70,6 +84,7 @@ interface Recording {
     promptSyncTotal: number;
     promptSyncMax: number;
     promptFailed: boolean;
+    openedAtMs: number;
     checkpointRunning: boolean;
     checkpointFailedLogged: boolean;
     metaChain: Promise<void>;
@@ -100,7 +115,7 @@ function trackMeta(s: TrackStats): TrackMeta {
     return {
         chunks: s.chunks, wavSec: s.writtenSamples / 16000, realSec: s.realSamples / 16000, paddedSec: s.paddedSamples / 16000,
         droppedZeroSec: s.droppedZeroSamples / 16000, syncMsTotal: s.syncMsTotal, syncMsMax: s.syncMsMax,
-        backlogMaxKB: Math.round(s.backlogMaxBytes / 1024), error: s.error,
+        backlogMaxKB: Math.round(s.backlogMaxBytes / 1024), sampleRate: s.sampleRate, error: s.error,
     };
 }
 
@@ -139,6 +154,53 @@ function firstLine(file: string): string | null {
     }
 }
 
+const LOG_NAMES = ['natively_debug.log', 'natively_debug.log.1'] as const;
+
+/**
+ * At startup, BEFORE the debug log becomes .log.1: every meeting still in staging whose session wrote that log gets its own
+ * copy, so a second restart before the sweep cannot delete it. Synchronous (runs before the app is up), never throws;
+ * returns the lines to log once the new log exists.
+ */
+export function preserveCrashLogs(root: string, debugLogPath: string): string[] {
+    const notes: string[] = [];
+    let ids: string[] = [];
+    try {
+        ids = fs.readdirSync(path.join(root, '.staging'), { withFileTypes: true })
+            .filter((e) => e.isDirectory() && !e.name.endsWith(DISCARD_SUFFIX)).map((e) => e.name);
+    } catch { return notes; }
+    for (const id of ids) {
+        try {
+            const dir = path.join(root, '.staging', id);
+            const wanted = JSON.parse(fs.readFileSync(path.join(dir, 'recording.json'), 'utf8')).sessionHeader;
+            if (!wanted) continue;
+            const size = (file: string): number => { try { return fs.statSync(file).size; } catch { return -1; } };
+            // Already kept (an earlier start): the same log under its rotated name adds nothing.
+            const keptSize = Math.max(...LOG_NAMES.map((n) => path.join(dir, 'logs', n)).map((f) => (firstLine(f) === wanted ? size(f) : -1)));
+            const current = firstLine(debugLogPath);
+            const rotated = firstLine(debugLogPath + '.1');
+            const copies: Array<[string, string]> = [];
+            if (current === wanted) {
+                copies.push([debugLogPath, LOG_NAMES[0]]);
+            } else if (rotated === wanted) {
+                // Rotated in-session at 10 MB: .1 is the first part, the current file (no session header) the rest.
+                copies.push([debugLogPath + '.1', LOG_NAMES[1]]);
+                if (current !== null && !current.startsWith('=== Natively session started')) copies.push([debugLogPath, LOG_NAMES[0]]);
+            }
+            if (!copies.length || keptSize >= size(copies[0][0])) continue;
+            fs.mkdirSync(path.join(dir, 'logs'), { recursive: true });
+            for (const [from, name] of copies) {
+                const dst = path.join(dir, 'logs', name);
+                fs.copyFileSync(from, dst + '.tmp');
+                fs.renameSync(dst + '.tmp', dst);
+            }
+            notes.push(`[Archive] preserved meeting=${id} logs=${copies.map(([, n]) => n).join(',')}`);
+        } catch (err) {
+            notes.push(`[Archive] FAILED meeting=${id} step=preserve reason=${errMsg(err)} (meeting unaffected; staging kept)`);
+        }
+    }
+    return notes;
+}
+
 export class InterviewArchive implements MeetingLifecycleListener {
     private open: Recording | null = null;
     private checkpointTimer: ReturnType<typeof setInterval> | null = null;
@@ -148,6 +210,10 @@ export class InterviewArchive implements MeetingLifecycleListener {
     private readonly sessionHeader: string | null;
     readonly ownedThisProcess = new Set<string>();
     private readonly failedStarts = new Set<string>();
+    private pendingStart: { id: string; startMs: number; splitFrom: string | null; diagOffset: number; reason: string } | null = null;
+    private readonly captureErrors = new Set<Track>(); // cleared by the next chunk of that track, or the meeting's end
+    private statusTimer: ReturnType<typeof setInterval> | null = null;
+    private lastStatus = JSON.stringify({ state: 'off', detail: 'no meeting is being recorded' });
 
     constructor(private readonly deps: InterviewArchiveDeps) {
         this.sessionHeader = deps.debugLogPath ? firstLine(deps.debugLogPath) : null;
@@ -179,6 +245,81 @@ export class InterviewArchive implements MeetingLifecycleListener {
         return p;
     }
 
+    // ---------------------------------------------------------------- status
+
+    status(): ArchiveStatus {
+        if (!this.deps.recording) return { state: 'off', detail: `recording is off (${this.deps.modeReason})` };
+        const r = this.open;
+        if (!r) {
+            return this.pendingStart
+                ? { state: 'failed', detail: 'not recording: it could not start, trying again every minute' }
+                : { state: 'off', detail: 'no meeting is being recorded' };
+        }
+        const now = this.deps.now();
+        const broken: string[] = [];
+        let behind = false;
+        for (const t of TRACKS) {
+            const w = r.tracks[t];
+            if (w.stats().error !== null) broken.push(`${t === 'me' ? 'your' : 'the interviewer'} audio is not being saved`);
+            else if (this.captureErrors.has(t)) broken.push(t === 'me' ? 'your microphone capture failed' : 'the interviewer audio capture failed');
+            else if (t === 'me' && now - (w.lastAtMs ?? r.openedAtMs) > (w.lastAtMs === null ? MIC_START_MS : MIC_STALL_MS)) {
+                broken.push('no audio arriving from your microphone');
+            }
+            if (w.queuedBytes > BEHIND_BYTES) behind = true;
+        }
+        if (behind) broken.push('the disk is not keeping up');
+        if (r.promptFailed) broken.push('the prompts are not being saved');
+        if (broken.length) return { state: 'failed', detail: broken.join('; ') };
+        const quiet = TRACKS.filter((t) => r.tracks[t].lastRealAtMs === null).map((t) => `no sound from ${WHO[t]} yet`);
+        const late = r.meta.recordingStartedAtMs
+            ? ` since ${localStamp(r.meta.recordingStartedAtMs).hm} (nothing before that was recorded)` : '';
+        return quiet.length
+            ? { state: 'silent', detail: quiet.join('; ') + (late && `; saving only${late}`) }
+            : { state: 'recording', detail: `recording both sides${late}` };
+    }
+
+    /** main.ts knows a capture failed (error, recovery given up, pipeline not started). Never throws. */
+    captureError(track: Track, reason: string): void {
+        if (!this.deps.recording || (!this.open && !this.pendingStart)) return;
+        this.captureErrors.add(track);
+        console.log(`[Archive] capture error meeting=${this.open?.id ?? this.pendingStart?.id} track=${track} reason=${reason}`);
+        this.refreshStatus();
+    }
+
+    /** Tells the listener when the status changed. Never on the audio path; never throws. */
+    refreshStatus(): void {
+        try {
+            const status = this.status();
+            const key = JSON.stringify(status);
+            if (key === this.lastStatus) return;
+            this.lastStatus = key;
+            console.log(`[Archive] state meeting=${this.open?.id ?? this.pendingStart?.id ?? '-'} state=${status.state} detail=${status.detail}`);
+            this.deps.onStatus?.(status);
+        } catch (err) {
+            console.warn(`[Archive] WARNING status not sent: ${errMsg(err)}`);
+        }
+    }
+
+    private ensureTimers(): void {
+        if (!this.checkpointTimer) {
+            this.checkpointTimer = setInterval(() => { void this.checkpoint(); }, CHECKPOINT_MS);
+            this.checkpointTimer.unref?.();
+        }
+        if (!this.statusTimer) {
+            this.statusTimer = setInterval(() => this.refreshStatus(), STATUS_MS);
+            this.statusTimer.unref?.();
+        }
+    }
+
+    /** The meeting ended: its capture errors go, and a start that never worked is not retried. */
+    private meetingOver(meetingId: string): void {
+        if (this.open?.id === meetingId || this.pendingStart?.id === meetingId) this.captureErrors.clear();
+        if (this.pendingStart?.id !== meetingId) return;
+        this.pendingStart = null;
+        if (!this.open) this.stopTimerAndSink();
+        this.refreshStatus();
+    }
+
     // ---------------------------------------------------------------- recording
 
     started(meetingId: string, startMs: number): void {
@@ -187,6 +328,8 @@ export class InterviewArchive implements MeetingLifecycleListener {
 
     private startRecording(id: string, startMs: number, splitFromArg: string | null): void {
         if (!this.deps.recording) return;
+        const retry = this.pendingStart?.id === id ? this.pendingStart : null;
+        this.pendingStart = null;
         let splitFrom = splitFromArg;
         try {
             // startAutosave is idempotent, so this should not happen; if it does, the old meeting ends here as a split.
@@ -198,45 +341,55 @@ export class InterviewArchive implements MeetingLifecycleListener {
             }
             const dir = this.stagingDir(id);
             fs.mkdirSync(path.join(dir, 'audio'), { recursive: true });
-            let diagOffset = 0;
-            try { diagOffset = fs.statSync(this.deps.diagLogPath).size; } catch { /* no diag log yet: slice from 0 */ }
+            let diagOffset = retry?.diagOffset ?? 0;
+            if (!retry) try { diagOffset = fs.statSync(this.deps.diagLogPath).size; } catch { /* no diag log yet: slice from 0 */ }
             const meta: any = {
                 schema: 1, meetingId: id, startTimeMs: startMs, sessionHeader: this.sessionHeader, modeReason: this.deps.modeReason,
                 appCommit: this.deps.appInfo.commit, distBuiltAt: this.deps.appInfo.distBuiltAt, diagOffset,
                 splitFrom, splitTo: null, closed: false, durationMs: null, statsAsOf: null, statsAsOfMs: null,
-                lastAudioAtMs: null, tracks: null, promptLines: 0,
+                lastAudioAtMs: null, tracks: null, promptLines: 0, setup: this.readSetup(),
+                ...(retry ? { recordingStartedAtMs: this.deps.now(), startError: retry.reason } : {}),
             };
             fs.writeFileSync(path.join(dir, 'recording.json'), JSON.stringify(meta));
             const mk = (track: Track) => new AudioTrackWriter(path.join(dir, 'audio', `${track}.wav`), startMs, this.deps.openStream, { meetingId: id, track });
             const rec: Recording = {
                 id, dir, meta, tracks: { interviewer: mk('interviewer'), me: mk('me') }, promptStream: null, promptClosed: null,
-                promptLines: 0, promptSyncTotal: 0, promptSyncMax: 0, promptFailed: false, checkpointRunning: false,
+                promptLines: 0, promptSyncTotal: 0, promptSyncMax: 0, promptFailed: false, openedAtMs: this.deps.now(), checkpointRunning: false,
                 checkpointFailedLogged: false, metaChain: Promise.resolve(),
             };
             this.open = rec;
             this.failedStarts.delete(id);
             this.ownedThisProcess.add(id);
-            setPromptArchiveSink((line) => this.capturePromptLine(line));
-            if (!this.checkpointTimer) {
-                this.checkpointTimer = setInterval(() => { void this.checkpoint(); }, CHECKPOINT_MS);
-                this.checkpointTimer.unref?.();
-            }
+            setPromptArchiveSink((line) => this.capturePromptLine(line), (files, turn) => this.copyScreenshots(files, turn));
+            this.ensureTimers();
             console.log(`[Archive] recording meeting=${id} dir=${dir}`);
         } catch (err) {
             this.open = null;
-            this.stopTimerAndSink();
+            setPromptArchiveSink(null);
+            if (!retry) this.logFailed(id, 'start', errMsg(err)); // once, not at every retry
             this.failedStarts.add(id);
-            this.logFailed(id, 'start', errMsg(err));
+            let diagOffset = retry?.diagOffset ?? 0;
+            if (!retry) try { diagOffset = fs.statSync(this.deps.diagLogPath).size; } catch { /* as above */ }
+            this.pendingStart = { id, startMs, splitFrom, diagOffset, reason: retry?.reason ?? errMsg(err) };
+            this.ensureTimers(); // the 60 s tick retries
         }
+        this.refreshStatus();
+    }
+
+    private readSetup(): Record<string, unknown> | null {
+        try { return this.deps.setup?.() ?? null; } catch (err) { return { error: errMsg(err) }; }
     }
 
     private stopTimerAndSink(): void {
         if (this.checkpointTimer) clearInterval(this.checkpointTimer);
         this.checkpointTimer = null;
+        if (this.statusTimer) clearInterval(this.statusTimer);
+        this.statusTimer = null;
         setPromptArchiveSink(null);
     }
 
     writeAudio(track: Track, chunk: Buffer, sampleRate: number): void {
+        if (this.captureErrors.size) this.captureErrors.delete(track);
         const r = this.open;
         if (!r) return;
         try {
@@ -281,6 +434,20 @@ export class InterviewArchive implements MeetingLifecycleListener {
         if (dt > r.promptSyncMax) r.promptSyncMax = dt;
     }
 
+    /** R1 L6: the app deletes old screenshots, so the ones an answer used are copied into the recording. Async, off the answer path. */
+    copyScreenshots(files: string[], turn: number | null): void {
+        const r = this.open;
+        if (!r) return;
+        const dir = path.join(r.dir, 'screenshots');
+        for (const file of files) {
+            const name = path.basename(file);
+            void this.track(fs.promises.mkdir(dir, { recursive: true })
+                .then(() => fs.promises.copyFile(file, path.join(dir, name)))
+                .then(() => console.log(`[Archive] screenshot meeting=${r.id} turn=${turn ?? 'none'} file=${name}`),
+                    (err) => this.logFailed(r.id, 'screenshot', errMsg(err))));
+        }
+    }
+
     private snapshotStats(r: Recording): { tracks: Record<Track, TrackMeta>; lastAudioAtMs: number | null } {
         const tracks = {} as Record<Track, TrackMeta>;
         let last: number | null = null;
@@ -310,6 +477,8 @@ export class InterviewArchive implements MeetingLifecycleListener {
 
     async checkpoint(): Promise<void> {
         const r = this.open;
+        const p = this.pendingStart;
+        if (!r && p) this.startRecording(p.id, p.startMs, p.splitFrom);
         if (!r || r.checkpointRunning) return;
         r.checkpointRunning = true;
         try {
@@ -323,6 +492,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
             r.meta.tracks = tracks;
             r.meta.promptLines = r.promptLines;
             r.meta.promptSync = { syncMsTotal: r.promptSyncTotal, syncMsMax: r.promptSyncMax };
+            r.meta.setup = this.readSetup();
             await this.persistMeta(r);
         } catch (err) {
             if (!r.checkpointFailedLogged) {
@@ -338,6 +508,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
 
     /** Closes the recording r (tail padded to durationMs, headers fixed, final stats written). Off the audio path. */
     private closeRecording(r: Recording, durationMs: number, splitTo: string | null): Promise<void> {
+        r.meta.setup = this.readSetup(); // now, while the captures still exist
         const run = async () => {
             try {
                 if (r.promptStream) r.promptStream.end();
@@ -362,6 +533,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
         const r = this.open;
         this.open = null;
         this.stopTimerAndSink();
+        this.refreshStatus();
         return r;
     }
 
@@ -376,6 +548,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
         const r = this.open;
         if (!r && this.failedStarts.has(oldMeetingId)) {
             // The first half never started recording (transient mkdir failure): do not lose the second half too.
+            this.pendingStart = null;
             this.startRecording(newMeetingId, newStartMs, null);
             return;
         }
@@ -389,6 +562,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
     }
 
     stopped(meetingId: string, durationMs: number): void {
+        this.meetingOver(meetingId);
         const r = this.open;
         if (!r || r.id !== meetingId) return;
         try {
@@ -400,6 +574,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
     }
 
     discarded(meetingId: string): void {
+        this.meetingOver(meetingId);
         const r = this.open;
         if (!r || r.id !== meetingId) return;
         try {
@@ -417,6 +592,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
     }
 
     quitting(meetingId: string): void {
+        this.meetingOver(meetingId);
         const r = this.open;
         if (!r || r.id !== meetingId) return;
         try {
@@ -592,6 +768,10 @@ export class InterviewArchive implements MeetingLifecycleListener {
         }
         if (rowErr !== null && dbThrew === null) fail('db', `no DB row for meeting ${id}: ${rowErr}`);
         if (rec.promptFailure) fail('prompts', rec.promptFailure);
+        if (rec.recordingStartedAtMs) {
+            const lostSec = ((rec.recordingStartedAtMs - rec.startTimeMs) / 1000).toFixed(0);
+            fail('start', `started late: the first ${lostSec} s were not recorded (audio and prompts): ${rec.startError}`, { expected: true });
+        }
         const closed = rec.closed === true;
         let durationMs: number | null;
         if (closed) durationMs = rec.durationMs;
@@ -644,7 +824,13 @@ export class InterviewArchive implements MeetingLifecycleListener {
                 await m.io(fs.promises.rename(dst + '.tmp', dst));
                 copiedLogs.push(name);
             };
-            if (found === null) {
+            // Preserved at a startup (preserveCrashLogs) or by an earlier run of this job: this session's log is already here.
+            const kept: string[] = [];
+            for (const name of LOG_NAMES) if (await m.io(exists(path.join(logsDir, name)))) kept.push(name);
+            if (wanted !== null && kept.some((name) => firstLine(path.join(logsDir, name)) === wanted)) {
+                copiedLogs.push(...kept);
+                debugLog = 'copied';
+            } else if (found === null) {
                 debugLog = `natively_debug.log missing at ${src}`;
                 fail('logs', debugLog);
             } else if (wanted === null || found !== wanted) {
@@ -781,7 +967,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
                 file: `audio/${t}.wav`, bytes: 44 + w.dataBytes, wavSec: w.dataBytes / 32000,
                 realSec: s?.realSec ?? null, chunks: s?.chunks ?? null, paddedSec: s?.paddedSec ?? null, droppedZeroSec: s?.droppedZeroSec ?? null,
                 syncMsTotal: s?.syncMsTotal ?? null, syncMsMax: s?.syncMsMax ?? null, backlogMaxKB: s?.backlogMaxKB ?? null,
-                headerRepaired: w.repaired, error: s?.error ?? null,
+                headerRepaired: w.repaired, sampleRate: s?.sampleRate ?? null, error: s?.error ?? null,
             };
         }
         try {
@@ -793,7 +979,8 @@ export class InterviewArchive implements MeetingLifecycleListener {
                 isProcessed: rows.ok ? !!rows.meeting.is_processed : null,
                 archivedAt: new Date(this.deps.now()).toISOString(), archivedBy: by, modeReason: rec.modeReason,
                 appCommit: rec.appCommit, distBuiltAt: rec.distBuiltAt, sessionHeader: rec.sessionHeader ?? null,
-                splitFrom: rec.splitFrom ?? null, splitTo: rec.splitTo ?? null, folderBase,
+                splitFrom: rec.splitFrom ?? null, splitTo: rec.splitTo ?? null, folderBase, setup: rec.setup ?? null,
+                recordingStartedAtMs: rec.recordingStartedAtMs ?? null,
                 counts: { transcriptLines: dbThrew !== null ? null : lines, answers: dbThrew !== null ? null : answers, promptLines },
                 statsAsOf: rec.statsAsOf ?? null, recordingClosed: closed, tracks: tracksOut,
                 prompts: { rawBytes, gzBytes, syncMsTotal: rec.promptSync?.syncMsTotal ?? null, syncMsMax: rec.promptSync?.syncMsMax ?? null },

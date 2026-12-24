@@ -275,6 +275,15 @@ export class IntelligenceManager extends EventEmitter {
         this.session.addAssistantMessage(text, questionContext);
     }
 
+    markTurnShown(turnId: number, shown: boolean, past: boolean): void {
+        this.session.markTurnShown(turnId, shown, past);
+    }
+
+    /** A Live answer the router showed: a usage row like the pipeline's, so the interview export has it with its writer. */
+    logLiveAnswer(turn: number, question: string, answer: string, answeredBy: string): void {
+        this.session.pushUsage({ type: 'assist', timestamp: Date.now(), question, answer, answeredBy, turn, live: true, shown: true });
+    }
+
     abortCurrentAnswer(): void {
         this.engine.abortCurrentAnswer();
     }

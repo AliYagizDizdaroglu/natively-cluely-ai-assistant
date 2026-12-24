@@ -25,6 +25,9 @@ export interface ArbiterDeps {
   addHistory(text: string, question?: string): void;
   diag(line: string): void;                        // [Router] decision/dispatch lines
   capture(line: string): void;                     // [RouterAnswer] lines
+  hidden?(line: string): void;                     // [RouterHidden] lines: router text that was never on screen (R1 L4)
+  markShown?(turnId: number, shown: boolean, past: boolean): void;   // was the turn's pipeline answer on screen; past = rows already logged too
+  liveAnswer?(turnId: number, text: string, question?: string): void;   // a Live answer as it was on screen
   liveLabel?: string;                              // the answer source label of a Live answer; LIVE_LABEL when absent
   toolMode?: boolean;                              // gemini-4-live: a router turn that began before the question ended never decides
 }
@@ -45,6 +48,7 @@ interface RT {
   turn: Turn | null; role: 'pending' | 'decider' | 'dup' | 'unpaired';
   lineWritten: boolean; capped: boolean;
   frozen: boolean;                  // the Live display is over: later text no longer changes what the line reads
+  hiddenWritten?: boolean;
 }
 interface Decision { row: 1 | 2 | 3 | 4 | 5; shown: 'pipeline' | 'live'; reason: string }
 interface Turn {
@@ -150,6 +154,7 @@ export class RouterArbiter {
     const t = r.turn!;
     if (r.role === 'decider') {
       if (!t.decision) this.tryDecide(t); else this.pumpLive(t);
+      if (r.ended && t.decision?.shown === 'pipeline') this.writeHidden(r, 'pipeline');
     }
     this.maybeWriteLine(t);
   }
@@ -208,6 +213,7 @@ export class RouterArbiter {
 
   /** One line for a dup or unpaired router turn, written when it ends (item 4, 5). */
   private writeRtLine(r: RT, reason: 'dup' | 'unpaired'): void {
+    this.writeHidden(r, reason);
     if (r.lineWritten) return;
     r.lineWritten = true;
     const t = r.turn;
@@ -215,6 +221,13 @@ export class RouterArbiter {
     const ear = t ? t.earAtQ : this.earAt(r.firstTextAt);
     const up = t ? t.routerUpAtQ : this.routerUpAt(r.firstTextAt);
     this.deps.diag(`[Router] turn=${t ? t.id : '-'} route=${route} reason=${reason} live_first_ms=- live_words=${tokensOf(r.text).length} shown=- shadow=- ear=${ear} router=${up ? 'up' : 'down'} q_src=${t ? t.qSrc : '-'} q_at=${t ? t.q : '-'}`);
+  }
+
+  /** R1 L4: an ended router turn whose text never reached the screen keeps it here, once. */
+  private writeHidden(r: RT, reason: 'pipeline' | 'dup' | 'unpaired'): void {
+    if (r.hiddenWritten || !r.text) return;
+    r.hiddenWritten = true;
+    this.deps.hidden?.('[RouterHidden] ' + JSON.stringify({ turn: r.turn?.id ?? null, kind: 'hidden', reason, text: r.text }));
   }
 
   // ---------------------------------------------------------------- the decision (item 7)
@@ -242,7 +255,13 @@ export class RouterArbiter {
   private decide(t: Turn, row: Decision['row'], shown: Decision['shown'], reason: string): void {
     t.decision = { row, shown, reason };
     if (t.deadlineTimer !== undefined) { this.deps.clearTimer(t.deadlineTimer); t.deadlineTimer = undefined; }
-    if (shown === 'pipeline') this.release(t); else this.startLive(t);
+    if (shown === 'pipeline') {
+      if (t.decider?.ended) this.writeHidden(t.decider, 'pipeline');
+      this.release(t);
+    } else {
+      this.deps.markShown?.(t.id, false, true);
+      this.startLive(t);
+    }
     this.settle(t);
     this.maybeWriteLine(t);
   }
@@ -318,6 +337,7 @@ export class RouterArbiter {
     if (t.live.phase !== 'streaming') return;
     this.closeLive(t);
     t.appended = true; t.appendReason = reason; t.mode = 'appended';
+    this.deps.markShown?.(t.id, true, true);   // the pipeline answer goes on screen under the Live one
     this.deps.addHistory(t.live.shownText);
     this.writeLiveCapture(t);
     if (t.pipeSource !== null) this.emit(t, { ch: 'source', label: t.pipeSource, turnId: t.id });
@@ -412,6 +432,8 @@ export class RouterArbiter {
       this.deps.diag(`[Router] superseded turn=${t.id} phase=${t.live.phase === 'streaming' ? 'streaming' : 'done'} line_written=${t.lineWritten ? 'yes' : 'no'}`);
     }
     if (t.mode === 'pending') {
+      this.deps.markShown?.(t.id, false, true);   // the held answer is dropped unseen; the replacing one is not marked
+      this.deps.markShown?.(t.id, true, false);
       const last = t.held[t.held.length - 1];   // fix3 (review I-2): the replacing stream's announce directly precedes its replace token; an earlier source is the old stream's
       t.held = last && last.ch === 'source' ? [last] : [];
       return;
@@ -425,6 +447,7 @@ export class RouterArbiter {
       }
       const last = t.held[t.held.length - 1];   // fix2 (Task 8 I2) + fix3: forward the held source only if it is the last held item
       t.held = []; t.mode = 'pipeline';
+      this.deps.markShown?.(t.id, true, false);
       if (last && last.ch === 'source') this.sendPipeline(t, last);
     }
   }
@@ -451,6 +474,7 @@ export class RouterArbiter {
   private writeLiveCapture(t: Turn): void {
     if (t.liveCaptured) return;
     t.liveCaptured = true;
+    if (t.live.shownText) this.deps.liveAnswer?.(t.id, t.live.shownText, t.pQuestion ?? t.question ?? undefined);
     this.writeCapture(t, 'live', t.live.shownText, t.live.V! - t.q, this.deps.now() - t.q);
   }
 

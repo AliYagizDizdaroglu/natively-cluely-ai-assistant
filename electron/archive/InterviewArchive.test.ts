@@ -4,7 +4,7 @@ import os from 'os';
 import path from 'path';
 import zlib from 'zlib';
 import { EventEmitter } from 'events';
-import { InterviewArchive, ExportRows, InterviewArchiveDeps } from './InterviewArchive';
+import { InterviewArchive, ExportRows, InterviewArchiveDeps, preserveCrashLogs, ArchiveStatus } from './InterviewArchive';
 import { capturePrompt, setPromptArchiveSink } from '../llm/promptCapture';
 
 // Everything runs in temp dirs with injected paths; real fs streams; a fake clock drives the audio timeline.
@@ -1019,5 +1019,277 @@ describe('InterviewArchive: quit then sweep (16, second half)', () => {
         expect(man.durationMs).toBe(61_000);
         expect(logs.filter((l) => l.includes('header repaired'))).toEqual([]);
         expect(man.tracks.interviewer.headerRepaired).toBe(false);
+    });
+});
+
+describe('preserveCrashLogs: a crashed meeting keeps its log through later restarts (L8)', () => {
+    const header = (h: number) => `=== Natively session started 2026-11-10T1${h}:00:00.000Z ===`;
+    /** What main.ts does at every start: preserve, then the log becomes .1 and a fresh one is written. */
+    const restart = (env: Env, h: number) => {
+        preserveCrashLogs(env.root, env.debugLog);
+        fs.rmSync(env.debugLog + '.1', { force: true });
+        fs.renameSync(env.debugLog, env.debugLog + '.1');
+        fs.writeFileSync(env.debugLog, header(h) + '\n');
+    };
+    const crashed = async (env: Env) => {
+        const a = env.make();
+        a.started('A', START);
+        feed(a, env, 31);
+        await a.checkpoint();
+        a.quitting('A'); // releases the files and leaves the recording unclosed, as a crash does
+        await a.whenIdle();
+    };
+
+    it('two quick restarts before the sweep lose nothing', async () => {
+        const env = mkEnv();
+        await crashed(env);
+        restart(env, 1);
+        restart(env, 2);
+        const b = env.make();
+        await b.sweep();
+        const folder = finals(env.root)[0];
+        expect(fs.readFileSync(path.join(env.root, folder, 'logs', 'natively_debug.log'), 'utf8')).toBe(`${SESSION_HEADER}\nsome debug line\n`);
+        expect(manifestOf(env.root, folder).logs.debug).toBe('copied');
+        expect(manifestOf(env.root, folder).failures.filter((f: any) => f.step === 'logs')).toEqual([]);
+    });
+
+    it('a log that rotated at 10 MB during the crashed session: both parts are kept', async () => {
+        const env = mkEnv();
+        await crashed(env);
+        fs.renameSync(env.debugLog, env.debugLog + '.1');
+        fs.writeFileSync(env.debugLog, 'the later part\n');
+        restart(env, 1);
+        restart(env, 2);
+        await env.make().sweep();
+        const folder = finals(env.root)[0];
+        const logsDir = path.join(env.root, folder, 'logs');
+        expect(fs.readFileSync(path.join(logsDir, 'natively_debug.log.1'), 'utf8')).toBe(`${SESSION_HEADER}\nsome debug line\n`);
+        expect(fs.readFileSync(path.join(logsDir, 'natively_debug.log'), 'utf8')).toBe('the later part\n');
+        expect(manifestOf(env.root, folder).logs.debug).toBe('copied');
+    });
+
+    it('another session\'s log is never taken, and nothing here throws', async () => {
+        const env = mkEnv();
+        await crashed(env);
+        fs.writeFileSync(env.debugLog, header(3) + '\n');
+        expect(() => preserveCrashLogs(env.root, env.debugLog)).not.toThrow();
+        expect(fs.existsSync(path.join(env.root, '.staging', 'A', 'logs'))).toBe(false);
+        expect(preserveCrashLogs(path.join(env.work, 'nowhere'), env.debugLog)).toEqual([]);
+        fs.writeFileSync(path.join(env.root, '.staging', 'A', 'recording.json'), '{not json');
+        const lines = preserveCrashLogs(env.root, env.debugLog);
+        expect(lines).toHaveLength(1);
+        expect(lines[0]).toContain('[Archive] FAILED meeting=A step=preserve');
+    });
+});
+
+describe('the manifest records the setup (H4)', () => {
+    it('the latest setup and each track\'s capture rate reach the manifest; a throwing setup harms nothing', async () => {
+        const env = mkEnv();
+        let provider = 'starting';
+        const a = env.make({ setup: () => ({ stt: provider }) });
+        a.started('A', START);
+        feed(a, env, 2);
+        provider = 'deepgram';
+        a.stopped('A', 2000);
+        a.saved('A');
+        await a.whenIdle();
+        const m = manifestOf(env.root, finals(env.root)[0]);
+        expect(m.setup).toEqual({ stt: 'deepgram' });
+        expect(m.tracks.interviewer.sampleRate).toBe(48000);
+        expect(m.tracks.me.sampleRate).toBe(48000);
+
+        const env2 = mkEnv();
+        const b = env2.make({ setup: () => { throw new Error('boom'); } });
+        b.started('A', START);
+        feed(b, env2, 2);
+        b.stopped('A', 2000);
+        b.saved('A');
+        await b.whenIdle();
+        expect(manifestOf(env2.root, finals(env2.root)[0]).setup).toEqual({ error: 'boom' });
+    });
+});
+
+/** A disk that keeps up: nothing stays queued. */
+class DrainedStream extends EventEmitter {
+    writableLength = 0;
+    write(): boolean { return true; }
+    end(): void { setImmediate(() => this.emit('close')); }
+}
+
+describe('what the user is told about the recording (L2)', () => {
+    const setup = (over: Partial<InterviewArchiveDeps> = {}) => {
+        const env = mkEnv();
+        const seen: ArchiveStatus[] = [];
+        const a = env.make({ onStatus: (s) => seen.push(s), openStream: () => new DrainedStream() as any, ...over });
+        return { env, a, seen };
+    };
+    const now = (a: InterviewArchive) => { a.refreshStatus(); return a.status(); };
+    const green: ArchiveStatus = { state: 'recording', detail: 'recording both sides' };
+
+    it('amber until each side has been heard, then green: a quiet interviewer is never a warning', () => {
+        const { env, a, seen } = setup();
+        expect(a.status().state).toBe('off');
+        a.started('A', START);
+        expect(seen.at(-1)).toEqual({ state: 'silent', detail: 'no sound from the interviewer yet; no sound from you yet' });
+        feedKeepalive(a, env, 2);
+        expect(now(a).state).toBe('silent'); // bytes arrive, but no sound yet
+        feed(a, env, 1, { me: false });
+        expect(now(a)).toEqual({ state: 'silent', detail: 'no sound from you yet' });
+        feed(a, env, 1);
+        expect(now(a)).toEqual(green);
+        for (let k = 0; k < 1300; k++) { env.clock.t += 100; a.writeAudio('me', chunk48(0), 48000); } // 130 s: the interviewer's loopback sends nothing
+        expect(now(a)).toEqual(green);
+        a.stopped('A', env.clock.t - START);
+        expect(seen.at(-1)!.state).toBe('off');
+    });
+
+    it('the mic sending nothing at all for 15 s is a problem (30 s at the start of a meeting)', () => {
+        const { env, a } = setup();
+        a.started('A', START);
+        env.clock.t += 29_000;
+        expect(now(a).state).toBe('silent');
+        env.clock.t += 2000;
+        expect(now(a)).toEqual({ state: 'failed', detail: 'no audio arriving from your microphone' });
+        feed(a, env, 1);
+        expect(now(a)).toEqual(green);
+        env.clock.t += 14_000;
+        expect(now(a)).toEqual(green);
+        env.clock.t += 2000;
+        expect(now(a).state).toBe('failed');
+    });
+
+    it('a capture error is shown until that side delivers audio again, and does not outlive the meeting', () => {
+        const { env, a, seen } = setup();
+        a.captureError('interviewer', 'before any meeting');
+        a.started('A', START);
+        expect(now(a).state).toBe('silent');
+        feed(a, env, 1);
+        a.captureError('interviewer', 'device removed');
+        expect(seen.at(-1)).toEqual({ state: 'failed', detail: 'the interviewer audio capture failed' });
+        feed(a, env, 1, { interviewer: false });
+        expect(now(a).state).toBe('failed');
+        feed(a, env, 1);
+        expect(now(a)).toEqual(green);
+        a.captureError('me', 'unplugged');
+        expect(a.status().detail).toBe('your microphone capture failed');
+        a.stopped('A', env.clock.t - START);
+        a.started('B', env.clock.t);
+        expect(a.status().state).toBe('silent');
+        a.stopped('B', 1000);
+    });
+
+    it('the 2 s timer tells the listener without being asked', () => {
+        vi.useFakeTimers();
+        try {
+            const { env, a, seen } = setup();
+            a.started('A', START);
+            feed(a, env, 1);
+            expect(seen.at(-1)!.state).toBe('silent');
+            vi.advanceTimersByTime(2000);
+            expect(seen.at(-1)).toEqual(green);
+            a.stopped('A', 1000);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('a disk that falls behind by 1 MiB is a problem long before the track gives up', () => {
+        class Stuck extends DrainedStream { write(b?: Buffer): boolean { this.writableLength += b?.length ?? 0; return false; } }
+        const { env, a } = setup({ openStream: () => new Stuck() as any });
+        a.started('A', START);
+        feed(a, env, 30);
+        expect(now(a)).toEqual(green);
+        feed(a, env, 4);
+        expect(now(a)).toEqual({ state: 'failed', detail: 'the disk is not keeping up' });
+        a.quitting('A');
+    });
+
+    it('prompts that cannot be saved are a problem', () => {
+        const { env, a } = setup({ openStream: (f) => { if (f.endsWith('prompts.jsonl')) throw new Error('ENOSPC'); return new DrainedStream() as any; } });
+        a.started('A', START);
+        feed(a, env, 1);
+        prompt('p');
+        expect(now(a)).toEqual({ state: 'failed', detail: 'the prompts are not being saved' });
+        a.quitting('A');
+    });
+
+    it('a start that fails is retried at the 60 s tick, logged once; the late start is said, on the dot and in the manifest', async () => {
+        const env = mkEnv();
+        const seen: ArchiveStatus[] = [];
+        const a = env.make({ onStatus: (s) => seen.push(s) });
+        fs.writeFileSync(env.root, 'I am a file');
+        a.started('A', START);
+        expect(seen.at(-1)!.state).toBe('failed');
+        expect(a.hasCheckpointTimer).toBe(true);
+        fs.appendFileSync(env.diagLog, `[${iso(1000)}] written while not recording\n`);
+        env.clock.t += 60_000;
+        await a.checkpoint();
+        expect(errors.filter((e) => e.includes('step=start'))).toHaveLength(1);
+        fs.rmSync(env.root);
+        env.clock.t += 60_000;
+        await a.checkpoint();
+        expect(seen.at(-1)!.state).toBe('silent');
+        feed(a, env, 2);
+        await new Promise((r) => setTimeout(r, 200)); // the padding reaches the disk
+        expect(now(a)).toEqual({ state: 'recording', detail: 'recording both sides since 12:02 (nothing before that was recorded)' });
+        a.stopped('A', env.clock.t - START);
+        a.saved('A');
+        await a.whenIdle();
+        const folder = finals(env.root)[0];
+        const wav = fs.readFileSync(path.join(env.root, folder, 'audio', 'me.wav'));
+        expectWav(path.join(env.root, folder, 'audio', 'me.wav'), 122);
+        expect(wav.readInt16LE(44 + 2 * 16000 * 119)).toBe(0);
+        expect(wav.readInt16LE(44 + 2 * 16000 * 121)).toBe(500); // at its real time, not at the start of the file
+        const m = manifestOf(env.root, folder);
+        expect(m.recordingStartedAtMs).toBe(START + 120_000);
+        expect(m.failures.find((f: any) => f.step === 'start').reason).toMatch(/^started late: the first 120 s were not recorded \(audio and prompts\): /);
+        expect(fs.readFileSync(path.join(env.root, folder, 'logs', 'verbal-diag.meeting.log'), 'utf8')).toContain('written while not recording');
+    });
+
+    it('a stopped meeting whose start failed is not retried', async () => {
+        const { env, a, seen } = setup();
+        fs.writeFileSync(env.root, 'I am a file');
+        a.started('A', START);
+        a.stopped('A', 1000);
+        expect(seen.at(-1)!.state).toBe('off');
+        expect(a.hasCheckpointTimer).toBe(false);
+        fs.rmSync(env.root);
+        await a.checkpoint();
+        expect(fs.existsSync(env.root)).toBe(false);
+    });
+
+    it('a write error is a problem; a throwing listener harms nothing; recording off stays off', async () => {
+        const { env, a } = setup({ openStream: () => { throw new Error('ENOSPC'); } });
+        a.started('A', START);
+        feed(a, env, 1);
+        expect(now(a)).toEqual({ state: 'failed', detail: 'the interviewer audio is not being saved; your audio is not being saved' });
+        a.quitting('A');
+        await a.whenIdle();
+
+        const t = setup({ onStatus: () => { throw new Error('window gone'); } });
+        expect(() => { t.a.started('A', START); feed(t.a, t.env, 1); t.a.refreshStatus(); t.a.captureError('me', 'x'); t.a.stopped('A', 1000); }).not.toThrow();
+        await t.a.whenIdle();
+
+        const off = setup({ recording: false });
+        off.a.started('A', START);
+        off.a.captureError('me', 'x');
+        expect(off.a.status().state).toBe('off');
+        expect(off.seen).toEqual([]);
+    });
+});
+
+describe('a second restart does not copy a kept log again (L-e)', () => {
+    it('keeps one copy', async () => {
+        const env = mkEnv();
+        const a = env.make();
+        a.started('A', START);
+        feed(a, env, 2);
+        a.quitting('A');
+        await a.whenIdle();
+        preserveCrashLogs(env.root, env.debugLog);
+        fs.renameSync(env.debugLog, env.debugLog + '.1');
+        fs.writeFileSync(env.debugLog, '=== Natively session started 2026-11-10T11:00:00.000Z ===\n');
+        expect(preserveCrashLogs(env.root, env.debugLog)).toEqual([]);
+        expect(fs.readdirSync(path.join(env.root, '.staging', 'A', 'logs'))).toEqual(['natively_debug.log']);
     });
 });

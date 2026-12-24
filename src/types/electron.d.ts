@@ -1,3 +1,6 @@
+/** The interview recorder's state (electron/archive/InterviewArchive.ts). */
+export interface ArchiveStatus { state: 'off' | 'recording' | 'silent' | 'failed'; detail: string }
+
 export interface ElectronAPI {
   updateContentDimensions: (dimensions: {
     width: number
@@ -237,6 +240,8 @@ export interface ElectronAPI {
   getDetectionEnabled: () => Promise<{ enabled: boolean }>
   setSttEnabled: (enabled: boolean) => Promise<{ enabled: boolean }>
   getSttEnabled: () => Promise<{ enabled: boolean }>
+  getArchiveStatus: () => Promise<ArchiveStatus>
+  onArchiveStatus: (callback: (status: ArchiveStatus) => void) => () => void
   onIntelligenceRefinedAnswerToken: (callback: (data: { token: string; intent: string }) => void) => () => void
   onIntelligenceRefinedAnswer: (callback: (data: { answer: string; intent: string }) => void) => () => void
   onIntelligenceFollowUpQuestionsUpdate: (callback: (data: { questions: string }) => void) => () => void

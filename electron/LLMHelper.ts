@@ -16,7 +16,7 @@ import {
 } from "./llm/prompts"
 import { userContextBlock } from "./llm/userContext"
 import { keepVerbalPrompt, carriesSpokenBudget, withActiveModePrompt } from "./llm/knowledgePromptBudget"
-import { capturePrompt } from "./llm/promptCapture"
+import { capturePrompt, captureArchivePrompt, noteAnswerImages } from "./llm/promptCapture"
 import { geminiThinkingLevelFromEnv, firstTokenTimeoutMs, screenshotFirstTokenTimeoutMs, dropdownThinking, thinkingLevelForModel, type GeminiThinkingLevel } from "./llm/geminiThinking"
 import { verbalPrimaryModel } from "./llm/verbalPrimaryModel"
 import { verbalHedgeEnabled, verbalHedgeTriggerMs } from "./llm/verbalHedge"
@@ -1146,6 +1146,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
   }
 
   public async chatWithGemini(message: string, imagePaths?: string[], context?: string, skipSystemPrompt: boolean = false, alternateGroqMessage?: string): Promise<string> {
+    noteAnswerImages(imagePaths);
     try {
       console.log(`[LLMHelper] chatWithGemini called with message:`, message.substring(0, 50))
 
@@ -2053,6 +2054,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
   private async generateWithVisionFallback(systemPrompt: string, userPrompt: string, imagePaths: string[] = []): Promise<string> {
     type ProviderAttempt = { name: string; execute: () => Promise<string> };
     const isMultimodal = imagePaths.length > 0;
+    noteAnswerImages(imagePaths);
 
     // Helper: build a provider attempt for a given family + model ID
     const buildProviderForFamily = (family: ModelFamily, modelId: string): ProviderAttempt | null => {
@@ -2464,6 +2466,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     // down needs to know whether the immediate caller explicitly asked for a
     // specific prompt (e.g. CODE_HINT_PROMPT), as opposed to it being defaulted.
     const callerSystemPromptOverride = systemPromptOverride;
+    noteAnswerImages(imagePaths);
 
     // ============================================================
     // KNOWLEDGE MODE INTERCEPT (Streaming)
@@ -3391,6 +3394,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     // which it never removes, is never collected (measured 2026-09-23: 0 of 2000).
     stop?.throwIfAborted();
     stop?.addEventListener('abort', () => abort.abort(), { once: true });
+    captureArchivePrompt({ model, system: systemInstruction ?? '', user: fullMessage, leg: `gemini:${thinkingLevel ?? 'default'}` }, imagePaths);
     const streamResult = await activeClient.models.generateContentStream({
       model: model,
       contents: contents,
@@ -3736,6 +3740,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       const qwenModel = llamaCfg ? (llamaCfg.model.split(/[\\/]/).pop() ?? llamaCfg.model) : qwenFallbackModel();   // llama: the gguf's file name
       qwenNote(`start reason=${want} round=${round} model=${qwenModel} at ${since()}ms`);
       const llamaMsgs = llamaCfg ? cueRuleToUser(systemInstruction, userMessage) : null;   // q4-1214 B: the llama leg's system message stays cacheable
+      captureArchivePrompt({ model: qwenModel, system: llamaMsgs?.system ?? systemInstruction, user: llamaMsgs?.user ?? userMessage, leg: llamaCfg ? 'qwen-llama' : 'qwen-ollama' });
       const q = start(QWEN_LEG, (sig) => llamaCfg ? llamaChatStream({
         systemInstruction: llamaMsgs!.system, userMessage: llamaMsgs!.user, signal: sig, port: llamaCfg.port,
         onDone: (d) => qwenNote(`done promptTok=${d.promptTok} promptMs=${d.promptMs} evalTok=${d.evalTok} evalMs=${d.evalMs} doneReason=${d.doneReason} reasoningChars=${d.reasoningChars}`),

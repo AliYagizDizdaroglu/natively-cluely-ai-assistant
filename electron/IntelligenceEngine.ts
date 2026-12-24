@@ -2,6 +2,7 @@
 // LLM mode routing and orchestration.
 // Extracted from IntelligenceManager to decouple LLM logic from state management.
 
+import { answerContext } from './llm/promptCapture';
 import { EventEmitter } from 'events';
 import { LLMHelper } from './LLMHelper';
 import { SessionTracker, TranscriptSegment, SuggestionTrigger, ContextItem } from './SessionTracker';
@@ -295,12 +296,23 @@ export class IntelligenceEngine extends EventEmitter {
             turnId?: number | null;
         } = {}
     ): Promise<string | null> {
+        // The turn travels with the async chain, so a prompt captured deep in LLMHelper can name it.
+        return answerContext.run({ turn: options.turnId ?? null }, () => this.answerWhatShouldISay(question, confidence, imagePaths, options));
+    }
+
+    private async answerWhatShouldISay(
+        question: string | undefined,
+        confidence: number,
+        imagePaths: string[] | undefined,
+        options: NonNullable<Parameters<IntelligenceEngine['runWhatShouldISay']>[3]>,
+    ): Promise<string | null> {
         // Plan rev 2 I2: with a turnId, EVERY exit below ends in exactly one suggested_answer_end, from the outer finally.
         // Default 'failed' covers a throw anywhere (including before the stream); the other kinds are set at their exits.
         // (The body is wrapped, not re-indented, to keep the diff to the lines that changed.)
         let endKind: 'completed' | 'aborted' | 'failed' = 'failed';
         let endGeneration: number | null = null;
         let capTimer: ReturnType<typeof setTimeout> | null = null;   // R16: this call's first-token cap, cleared in the finally below
+        let unrecorded = '';   // R1 L3: emitted text that no history or usage row holds yet; logged on any exit that drops it
         try {
         const now = Date.now();
 
@@ -540,7 +552,8 @@ export class IntelligenceEngine extends EventEmitter {
                 if (token === ANSWER_RESTART) {
                     console.log(`[IntelligenceEngine] answer restarted turn=${options.turnId ?? 'none'}: ${fullAnswer.length} chars of the dead stream dropped`);
                     restartNext = fullAnswer !== '';
-                    fullAnswer = '';
+                    this.logPartial(options.turnId, 'restarted', fullAnswer);
+                    fullAnswer = ''; unrecorded = '';
                     answeredBy = null; pendingWriter = null;   // the dead stream's words are void; the re-ask's own label follows
                     pendingCues = null;
                     continue;
@@ -561,7 +574,7 @@ export class IntelligenceEngine extends EventEmitter {
                     pendingCues = null;
                     disarmCap();   // a visible token is out: the cap never cuts a streaming answer
                     emitToken(stripped, replace, cues);
-                    fullAnswer += stripped;
+                    fullAnswer += stripped; unrecorded = fullAnswer;
                     continue;
                 }
                 if (pendingWriter) { answeredBy = pendingWriter; pendingWriter = null; }
@@ -571,7 +584,7 @@ export class IntelligenceEngine extends EventEmitter {
                 pendingCues = null;
                 disarmCap();   // a visible token is out: the cap never cuts a streaming answer
                 emitToken(token, replace, cues);
-                fullAnswer += token;
+                fullAnswer += token; unrecorded = fullAnswer;
             }
             // R16b: a newer generation ended the stream with no further token (its signal stopped the request); nothing is left to say.
             if (!streamAborted && this.currentGenerationId !== generationId) streamAborted = true;
@@ -599,17 +612,21 @@ export class IntelligenceEngine extends EventEmitter {
             if (this.turnHistorySink && options.turnId != null) this.turnHistorySink(options.turnId, fullAnswer, settled ?? undefined);
             else this.session.addAssistantMessage(fullAnswer, settled ?? undefined);
 
+            // CQ-05 fix: only emit the "complete" event after a non-aborted stream.
+            // The renderer already has all tokens — this is for metadata only (e.g. copying, history).
+            this.emit('suggested_answer', fullAnswer, question || 'What to Answer', confidence, options.replaceAnswer === true, options.turnId ?? undefined);
+
+            // After the final: a replacing answer with no token tells the arbiter only there, and its row must get that mark.
             this.session.pushUsage({
                 type: 'assist',
                 timestamp: Date.now(),
                 question: question || 'What to Answer',
                 answer: fullAnswer,
                 answeredBy,
+                ...(options.turnId != null ? { turn: options.turnId } : {}),
+                shown: true,   // the router says otherwise through SessionTracker.markTurnShown
             });
-
-            // CQ-05 fix: only emit the "complete" event after a non-aborted stream.
-            // The renderer already has all tokens — this is for metadata only (e.g. copying, history).
-            this.emit('suggested_answer', fullAnswer, question || 'What to Answer', confidence, options.replaceAnswer === true, options.turnId ?? undefined);
+            unrecorded = '';
 
             endKind = placeholderFailure ? 'failed' : 'completed';
             this.setMode('idle');
@@ -627,12 +644,18 @@ export class IntelligenceEngine extends EventEmitter {
             return "Could you repeat that? I want to make sure I address your question properly.";
         }
         } finally {
+            this.logPartial(options.turnId, endKind === 'aborted' ? 'aborted' : 'failed', unrecorded);
             if (capTimer) { clearTimeout(capTimer); capTimer = null; }
             if (options.turnId != null) {
                 console.log(`[IntelligenceEngine] answer end turn=${options.turnId} kind=${endKind}`);
                 this.emit('suggested_answer_end', options.turnId, endKind, endGeneration);
             }
         }
+    }
+
+    /** R1 L3: what was on screen when an answer was replaced, stopped or cut. A new log line; nothing is added when there was no text. */
+    private logPartial(turn: number | null | undefined, kind: 'aborted' | 'failed' | 'restarted', text: string): void {
+        if (text.trim()) console.log(`[Answer] partial: ${JSON.stringify({ turn: turn ?? null, kind, text })}`);
     }
 
     /**
@@ -649,6 +672,7 @@ export class IntelligenceEngine extends EventEmitter {
 
         this.setMode('follow_up');
 
+        let unrecorded = '';
         try {
             if (!this.followUpLLM) {
                 console.error('[IntelligenceEngine] FollowUpLLM not initialized');
@@ -677,9 +701,10 @@ export class IntelligenceEngine extends EventEmitter {
                     break;
                 }
                 this.emit('refined_answer_token', token, intent);
-                fullRefined += token;
+                fullRefined += token; unrecorded = fullRefined;
             }
 
+            if (streamAborted) this.logPartial(null, 'aborted', unrecorded);
             if (!streamAborted && fullRefined) {
                 this.session.addAssistantMessage(fullRefined);
                 this.emit('refined_answer', fullRefined, intent);
@@ -708,6 +733,7 @@ export class IntelligenceEngine extends EventEmitter {
             return fullRefined;
 
         } catch (error) {
+            this.logPartial(null, 'failed', unrecorded);
             this.emit('error', error as Error, 'follow_up');
             this.setMode('idle');
             return null;
@@ -722,6 +748,7 @@ export class IntelligenceEngine extends EventEmitter {
         console.log('[IntelligenceEngine] runRecap called');
         this.setMode('recap');
 
+        let unrecorded = '';
         try {
             if (!this.recapLLM) {
                 console.error('[IntelligenceEngine] RecapLLM not initialized');
@@ -749,8 +776,9 @@ export class IntelligenceEngine extends EventEmitter {
                     break;
                 }
                 this.emit('recap_token', token);
-                fullSummary += token;
+                fullSummary += token; unrecorded = fullSummary;
             }
+            if (streamAborted) this.logPartial(null, 'aborted', unrecorded);
 
             // Only emit final if not aborted
             if (!streamAborted && fullSummary && this.currentGenerationId === generationId) {
@@ -769,6 +797,7 @@ export class IntelligenceEngine extends EventEmitter {
             return fullSummary;
 
         } catch (error) {
+            this.logPartial(null, 'failed', unrecorded);
             this.emit('error', error as Error, 'recap');
             this.setMode('idle');
             return null;
@@ -783,6 +812,7 @@ export class IntelligenceEngine extends EventEmitter {
         console.log('[IntelligenceEngine] runClarify called');
         this.setMode('clarify');
 
+        let unrecorded = '';
         try {
             if (!this.clarifyLLM) {
                 console.error('[IntelligenceEngine] ClarifyLLM not initialized');
@@ -807,10 +837,11 @@ export class IntelligenceEngine extends EventEmitter {
                     break;
                 }
                 this.emit('clarify_token', token);
-                fullClarification += token;
+                fullClarification += token; unrecorded = fullClarification;
             }
 
             if (streamAborted) {
+                this.logPartial(null, 'aborted', unrecorded);
                 this.setMode('idle');
                 return null;
             }
@@ -833,6 +864,7 @@ export class IntelligenceEngine extends EventEmitter {
             return fullClarification;
 
         } catch (error) {
+            this.logPartial(null, 'failed', unrecorded);
             this.emit('error', error as Error, 'clarify');
             this.setMode('idle');
             return null;
@@ -847,6 +879,7 @@ export class IntelligenceEngine extends EventEmitter {
         console.log('[IntelligenceEngine] runFollowUpQuestions called');
         this.setMode('follow_up_questions');
 
+        let unrecorded = '';
         try {
             if (!this.followUpQuestionsLLM) {
                 console.error('[IntelligenceEngine] FollowUpQuestionsLLM not initialized');
@@ -868,10 +901,11 @@ export class IntelligenceEngine extends EventEmitter {
             for await (const token of stream) {
                 if (this.currentGenerationId !== generationId) {
                     console.log('[IntelligenceEngine] _follow_up_questions stream aborted by new generation');
+                    this.logPartial(null, 'aborted', unrecorded);
                     break;
                 }
                 this.emit('follow_up_questions_token', token);
-                fullQuestions += token;
+                fullQuestions += token; unrecorded = fullQuestions;
             }
 
             if (fullQuestions && this.currentGenerationId === generationId) {
@@ -889,6 +923,7 @@ export class IntelligenceEngine extends EventEmitter {
             return fullQuestions;
 
         } catch (error) {
+            this.logPartial(null, 'failed', unrecorded);
             this.emit('error', error as Error, 'follow_up_questions');
             this.setMode('idle');
             return null;
@@ -950,6 +985,7 @@ export class IntelligenceEngine extends EventEmitter {
 
         this.setMode('code_hint');
 
+        let unrecorded = '';
         try {
             if (!this.codeHintLLM) {
                 this.setMode('idle');
@@ -986,10 +1022,11 @@ export class IntelligenceEngine extends EventEmitter {
             for await (const token of stream) {
                 if (this.currentGenerationId !== generationId) {
                     console.log('[IntelligenceEngine] code_hint stream aborted by new generation');
+                    this.logPartial(null, 'aborted', unrecorded);   // this path goes on to record what was streamed
                     break;
                 }
                 this.emit('suggested_answer_token', token, 'Code Hint', 1.0);
-                fullHint += token;
+                fullHint += token; unrecorded = fullHint;
             }
 
             if (!fullHint || fullHint.trim().length < 5) {
@@ -1009,6 +1046,7 @@ export class IntelligenceEngine extends EventEmitter {
             return fullHint;
 
         } catch (error) {
+            this.logPartial(null, 'failed', unrecorded);
             this.emit('error', error as Error, 'code_hint');
             this.setMode('idle');
             return null;
@@ -1027,6 +1065,7 @@ export class IntelligenceEngine extends EventEmitter {
 
         this.setMode('brainstorm');
 
+        let unrecorded = '';
         try {
             if (!this.brainstormLLM) {
                 this.setMode('idle');
@@ -1062,10 +1101,11 @@ export class IntelligenceEngine extends EventEmitter {
                     break;
                 }
                 this.emit('suggested_answer_token', token, 'Brainstorming Approaches', 1.0);
-                fullResult += token;
+                fullResult += token; unrecorded = fullResult;
             }
 
             if (streamAborted) {
+                this.logPartial(null, 'aborted', unrecorded);
                 this.setMode('idle');
                 return null;
             }
@@ -1087,6 +1127,7 @@ export class IntelligenceEngine extends EventEmitter {
             return fullResult;
 
         } catch (error) {
+            this.logPartial(null, 'failed', unrecorded);
             this.emit('error', error as Error, 'brainstorm');
             this.setMode('idle');
             return null;
