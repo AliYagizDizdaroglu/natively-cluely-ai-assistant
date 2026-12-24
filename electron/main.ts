@@ -2799,7 +2799,9 @@ export class AppState {
       enabled: this.routerEnabled, now: Date.now,
       setTimer: (fn, ms) => setTimeout(fn, ms), clearTimer: (h) => clearTimeout(h as NodeJS.Timeout),
       send, addHistory: (text, q) => this.intelligenceManager.addAssistantMessage(text, q),
-      diag: routerDiag, capture: (line) => console.log(line),
+      diag: routerDiag, capture: (line) => console.log(line), hidden: (line) => console.log(line),
+      markShown: (turnId, shown, past) => this.intelligenceManager.markTurnShown(turnId, shown, past),
+      liveAnswer: (_turnId, text, q) => this.intelligenceManager.logLiveAnswer(q ?? 'What to Answer', text, this.routerModel.model),
       liveLabel: this.routerModel.model,
       toolMode: this.routerModel.model === ROUTER4_MODEL,
     })

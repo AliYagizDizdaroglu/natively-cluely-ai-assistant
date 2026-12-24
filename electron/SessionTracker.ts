@@ -69,6 +69,8 @@ export class SessionTracker {
     // fullTranscript/fullUsage. Memory: a few thousand short strings per meeting.
     private archiveTranscript: TranscriptSegment[] = [];
     private archiveUsage: any[] = [];
+    // R1 H1: the router's word on whether a turn's pipeline answer was on screen, for rows logged after it said so.
+    private turnShown = new Map<number, boolean>();
     private sessionStartTime: number = Date.now();
 
     // Rolling summarization: epoch summaries preserve early context when arrays are compacted
@@ -495,7 +497,15 @@ export class SessionTracker {
         this.archiveUsage.push(entry);
     }
 
+    /** `past`: rows already logged for the turn change too; false when only the answers still to come are meant. */
+    markTurnShown(turn: number, shown: boolean, past: boolean): void {
+        this.turnShown.set(turn, shown);
+        if (past) for (const u of this.archiveUsage) if (u.turn === turn) u.shown = shown;
+    }
+
     pushUsage(entry: any): void {
+        const shown = entry.turn != null ? this.turnShown.get(entry.turn) : undefined;
+        if (shown !== undefined) entry.shown = shown;
         this.fullUsage.push(entry);
         this.archiveUsage.push(entry);
         this.capUsageArray();
@@ -527,6 +537,7 @@ export class SessionTracker {
         this.fullUsage = [];
         this.archiveTranscript = [];
         this.archiveUsage = [];
+        this.turnShown.clear();
         this.transcriptEpochSummaries = [];
         this.sessionStartTime = Date.now();
         this.lastAssistantMessage = null;

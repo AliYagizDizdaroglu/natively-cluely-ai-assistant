@@ -19,6 +19,11 @@ import { selectedModelLabel } from "./llm/modelLabels"
 import { guardChatStream, guardChatText } from "./llm/answerGuardChat"
 import { SCREENSHOT_CHAIN_MODEL } from "./LLMHelper"
 
+// R1 L3: a typed answer that was replaced or cut: its text so far is in no history or usage row.
+function logPartialChat(kind: 'aborted' | 'failed', text: string): void {
+  if (text.trim()) console.log(`[Answer] partial: ${JSON.stringify({ turn: null, kind, text })}`);
+}
+
 export function initializeIpcHandlers(appState: AppState): void {
   const safeHandle = (channel: string, listener: (event: any, ...args: any[]) => Promise<any> | any) => {
     ipcMain.removeHandler(channel);
@@ -628,6 +633,7 @@ export function initializeIpcHandlers(appState: AppState): void {
           // Bail if a newer stream has taken over
           if (_chatStreamId !== myStreamId) {
             console.log(`[IPC] gemini-chat-stream ${myStreamId} superseded by ${_chatStreamId}, stopping.`);
+            logPartialChat('aborted', fullResponse);
             return null;
           }
           // Intercept model source sentinel — emit attribution event, don't pass to UI
@@ -642,6 +648,7 @@ export function initializeIpcHandlers(appState: AppState): void {
         }
 
         // Final check: only send done if we are still the active stream
+        if (_chatStreamId !== myStreamId) logPartialChat('aborted', fullResponse);
         if (_chatStreamId === myStreamId) {
           event.sender.send("gemini-stream-done");
           try { PhoneMirrorService.getInstance().publishDone(String(myStreamId), fullResponse); } catch (_) { /* noop */ }
@@ -656,6 +663,7 @@ export function initializeIpcHandlers(appState: AppState): void {
 
       } catch (streamError: any) {
         console.error("[IPC] Streaming error:", streamError);
+        logPartialChat(_chatStreamId === myStreamId ? 'failed' : 'aborted', fullResponse);
         if (_chatStreamId === myStreamId) {
           event.sender.send("gemini-stream-error", streamError.message || "Unknown streaming error");
           try { PhoneMirrorService.getInstance().publishError(String(myStreamId), streamError?.message || "Unknown streaming error"); } catch (_) { /* noop */ }

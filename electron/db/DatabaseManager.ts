@@ -1,4 +1,5 @@
 
+import { answerMetadata } from '../archive/interviewFormat';
 import Database from 'better-sqlite3';
 import path from 'path';
 import { app } from 'electron';
@@ -33,6 +34,9 @@ export interface Meeting {
         items?: string[];
         /** assist rows: the model that wrote the answer; null = none did (placeholder). Stored in metadata_json as {"answeredBy":...}. */
         answeredBy?: string | null;
+        /** assist rows: whether the answer was on screen, and its turn (R1 H1). Same column. */
+        shown?: boolean;
+        turn?: number;
     }>;
     calendarEventId?: string;
     source?: 'manual' | 'calendar';
@@ -1072,9 +1076,9 @@ export class DatabaseManager {
                         if (Array.isArray(usage.answer)) {
                             metadata = JSON.stringify(usage.answer);
                         }
-                    } else if (usage.type === 'assist' && usage.answeredBy !== undefined) {
-                        // SPEC-qwen-fallback 4.2: the model that wrote the answer (null = none did). Observability only.
-                        metadata = JSON.stringify({ answeredBy: usage.answeredBy });
+                    } else {
+                        // SPEC-qwen-fallback 4.2: the model that wrote the answer (null = none did), and whether it was on screen. Observability only.
+                        metadata = answerMetadata(usage);
                     }
 
                     // Normalization
@@ -1224,6 +1228,8 @@ export class DatabaseManager {
             let items: string[] | undefined;
             let answer = row.ai_response;
             let answeredBy: string | null | undefined;
+            let shown: boolean | undefined;
+            let turn: number | undefined;
 
             if (row.metadata_json) {
                 try {
@@ -1231,6 +1237,8 @@ export class DatabaseManager {
                     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && 'answeredBy' in parsed && (parsed.answeredBy === null || typeof parsed.answeredBy === 'string')) {
                         answeredBy = parsed.answeredBy;   // kept, so a recovery re-save writes it back
                     }
+                    if (typeof parsed?.shown === 'boolean') shown = parsed.shown;
+                    if (typeof parsed?.turn === 'number') turn = parsed.turn;
                     if (Array.isArray(parsed)) {
                         items = parsed;
                         // Special case: for 'followup_questions', earlier we treated 'answer' as the array in memory
@@ -1246,6 +1254,8 @@ export class DatabaseManager {
                 answer: answer,
                 items: items,
                 ...(answeredBy !== undefined ? { answeredBy } : {}),
+                ...(shown !== undefined ? { shown } : {}),
+                ...(turn !== undefined ? { turn } : {}),
             };
         });
 

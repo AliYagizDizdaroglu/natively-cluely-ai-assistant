@@ -46,6 +46,21 @@ export function dropDuplicatedAssistantLines(transcripts: any[], interactions: a
     return { kept, dropped: transcripts.length - kept.length };
 }
 
+// The metadata_json of an answer's usage row; null when it has nothing to say.
+export function answerMetadata(u: { type?: string; answeredBy?: string | null; shown?: boolean; turn?: number }): string | null {
+    if (u.type !== 'assist' || (u.answeredBy === undefined && u.shown === undefined)) return null;
+    return JSON.stringify({ answeredBy: u.answeredBy, shown: u.shown, turn: u.turn });
+}
+
+// ` (shown)` / ` (hidden)`: whether the candidate saw this answer; nothing when the row does not say.
+function shownNote(metadataJson: unknown): string {
+    if (typeof metadataJson !== 'string') return '';
+    try {
+        const shown = JSON.parse(metadataJson)?.shown;
+        return typeof shown === 'boolean' ? (shown ? ' (shown)' : ' (hidden)') : '';
+    } catch { return ''; }
+}
+
 // ` by <model>` when the raw metadata_json is an object naming the model that wrote the answer; an array (items), null, a non-JSON value
 // or an object without it: nothing (these rows are read raw, so the JSON is parsed here).
 function answeredByNote(metadataJson: unknown): string {
@@ -71,7 +86,7 @@ export function buildTimeline(meeting: any, transcripts: any[], interactions: an
         const a = it.row;
         const q = a.user_query ? ` (question: ${a.user_query})` : '';
         const body = a.ai_response ?? a.metadata_json ?? '';
-        return `[${off}] ANSWER [${a.type}]${answeredByNote(a.metadata_json)}${q}\n${body}`;
+        return `[${off}] ANSWER [${a.type}]${answeredByNote(a.metadata_json)}${shownNote(a.metadata_json)}${q}\n${body}`;
     });
 }
 
