@@ -18,7 +18,8 @@ beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); });
 
 const flush = () => vi.advanceTimersByTimeAsync(0);
-const loud = () => Buffer.alloc(3200, 0).fill(Buffer.from([0x10, 0x27])); // 100 ms at amplitude 10000
+// 100 ms of "speech": 20 ms silent, 80 ms at amplitude 10000. Without the gaps the detector reads 5 s of it as steady noise.
+const loud = () => Buffer.alloc(3200).fill(Buffer.from([0x10, 0x27]), 640);
 const zero = () => Buffer.alloc(3200);
 const show = (id: string, more: Record<string, unknown> = {}) => ({ id, name: 'show_answer', args: { question: 'q', category: 'verbal_technical', text: 'An answer.', ...more } });
 const hand = (id: string, more: Record<string, unknown> = {}) => ({ id, name: 'hand_off', args: { question: 'q', category: 'behavioral', ...more } });
@@ -277,7 +278,7 @@ describe('session events', () => {
   });
 });
 
-describe('the refresh swap waits for the last utterance\'s call, or 3 s after its voice stop', () => {
+describe('the refresh swap: the last utterance has its call (or 3 s after its stop) and 5 s of quiet', () => {
   /** A refresh asked for and its standby ready while the interviewer is speaking. */
   async function speaking() {
     const h = await started();
@@ -295,9 +296,11 @@ describe('the refresh swap waits for the last utterance\'s call, or 3 s after it
     h.s.stop();
   });
 
-  it('with no call: swaps 3 s after the voice stop, not before', async () => {
+  it.each([['with its call', true], ['with no call', false]])('%s: swaps after 5 s of quiet, not before', async (_n, called) => {
     const h = await speaking();
-    await h.feed(2900, zero);
+    await h.feed(1100, zero);
+    if (called) h.call(0, no('a'));
+    await h.feed(3800, zero);
     expect(h.conns[0].closed).toBe(0);
     await h.feed(100, zero);
     expect(h.conns[0].closed).toBe(1);
@@ -305,24 +308,61 @@ describe('the refresh swap waits for the last utterance\'s call, or 3 s after it
     h.s.stop();
   });
 
-  it.each([['a question', hand('a')], ['a "no"', no('a')]])('swaps as soon as the utterance got its call (%s)', async (_n, c) => {
+  it('both halves of a question split by 4 s are heard by one session', async () => {
     const h = await speaking();
     await h.feed(1100, zero);
+    h.call(0, no('lead-in'));
+    await h.feed(2900, zero);
+    await h.feed(1000, loud);
+    h.call(0, hand('second-half'));
+    expect(h.spots.map((e) => [e.id, e.gen])).toEqual([['lead-in', 1], ['second-half', 1]]);
     expect(h.conns[0].closed).toBe(0);
-    h.call(0, c);
+    h.s.stop();
+  });
+
+  it('no 5 s quiet within 20 s of the new session being ready: 2 s is then enough', async () => {
+    const h = await speaking();
+    for (let i = 0; i < 4; i++) { await h.feed(1000, loud); h.call(0, hand(`q${i}`)); await h.feed(3000, zero); } // 16 s, gaps of 3 s
+    expect(h.conns[0].closed).toBe(0);
+    await h.feed(4000, loud); // 20 s
+    await h.feed(1100, zero);
+    h.call(0, hand('last'));
+    await h.feed(800, zero);
+    expect(h.conns[0].closed).toBe(0);
     await h.feed(100, zero);
     expect(h.conns[0].closed).toBe(1);
     h.s.stop();
   });
 
-  it('a call less than 0.8 s after the stop belongs to what came before: the swap still waits', async () => {
+  it('after those 20 s an utterance without its call still gets 3 s', async () => {
     const h = await speaking();
+    for (let i = 0; i < 21; i++) await h.feed(1000, loud);
+    await h.feed(2900, zero);
+    expect(h.conns[0].closed).toBe(0);
+    await h.feed(100, zero);
+    expect(h.conns[0].closed).toBe(1);
+    h.s.stop();
+  });
+
+  it('a call less than 0.8 s after the stop belongs to what came before', async () => {
+    const h = await speaking();
+    for (let i = 0; i < 20; i++) await h.feed(1000, loud);
     await h.feed(500, zero);
     h.call(0, hand('old'));
-    await h.feed(1000, zero);
+    await h.feed(1600, zero);
     expect(h.conns[0].closed).toBe(0);
-    await h.feed(1500, zero);
+    await h.feed(900, zero);
     expect(h.conns[0].closed).toBe(1);
+    h.s.stop();
+  });
+
+  it('speech without any break: skipped 40 s after the new session was ready, the live one stays', async () => {
+    const h = await speaking();
+    await h.feed(39_900, loud);
+    expect(h.conns[1].closed).toBe(0);
+    await h.feed(100, loud);
+    expect([h.conns[0].closed, h.conns[1].closed]).toEqual([0, 1]);
+    expect(h.logs).toContain('[Router] rotate skipped reason=busy');
     h.s.stop();
   });
 
@@ -341,6 +381,173 @@ describe('the refresh swap waits for the last utterance\'s call, or 3 s after it
     h.s.refresh('silent'); await flush();
     h.up(1);
     expect(h.conns[0].closed).toBe(1);
+    h.s.stop();
+  });
+
+  it('the detector also hears while no session is up', async () => {
+    const h = await started();
+    h.close(0);
+    await h.feed(200, loud);
+    await h.feed(200, loud); // past the 300 ms reconnect
+    h.up(1);
+    h.s.refresh('silent'); await flush();
+    h.up(2);
+    expect(h.conns[1].closed).toBe(0);
+    h.s.stop();
+  });
+
+  it.each([['1 to 2', false], ['2 to 1', true]])('a version change (%s) swaps by the Version 2 rule', async (_n, from) => {
+    let v2 = from;
+    const h = await started({ enabled: () => v2 });
+    await h.feed(1000, loud);
+    v2 = !from; h.s.refresh('version'); await flush();
+    h.up(1);
+    await h.feed(4900, zero);
+    expect(h.conns[0].closed).toBe(0);
+    await h.feed(100, zero);
+    expect(h.conns[0].closed).toBe(1);
+    h.s.stop();
+  });
+
+  it('the option present but not enabled: Version 1\'s rule, 2 s', async () => {
+    const h = await started({ enabled: () => false });
+    await h.feed(1000, loud);
+    h.s.refresh('silent'); await flush();
+    h.up(1);
+    await h.feed(2000, zero);
+    expect(h.conns[0].closed).toBe(1);
+    h.s.stop();
+  });
+});
+
+describe('a refresh asked by reason that cannot happen now is retried by one timer', () => {
+  const quota = 'You exceeded your current quota';
+
+  it.each(['silent', 'version'] as const)('%s: a failed new session is retried after 5 s, without any call', async (reason) => {
+    const h = await started();
+    h.s.refresh(reason); await flush();
+    h.close(1);
+    await h.feed(4900);
+    expect(h.conns.length).toBe(2);
+    await h.feed(100);
+    expect(h.conns.length).toBe(3);
+    h.up(2);
+    expect(h.sessions.at(-1)).toMatchObject({ why: 'swap' });
+    await h.feed(120_000);
+    expect(h.conns.length).toBe(3);
+    h.s.stop();
+  });
+
+  it('a quota refusal waits for the back-off, which doubles', async () => {
+    const h = await started();
+    h.s.refresh('silent'); await flush();
+    h.close(1, quota);
+    await h.feed(5000);
+    expect(h.conns.length).toBe(3);
+    h.close(2, quota);
+    await h.feed(9900);
+    expect(h.conns.length).toBe(3);
+    await h.feed(100);
+    expect(h.conns.length).toBe(4);
+    h.s.stop();
+  });
+
+  it('skipped as busy, and asked again inside the 60 s back-off: one new session when it ends', async () => {
+    const h = await started();
+    h.s.refresh('silent'); await flush();
+    h.up(1); // nothing heard yet: swaps, so the busy case starts from here
+    await h.feed(1000, loud);
+    h.s.refresh('silent'); await flush();
+    h.up(2);
+    await h.feed(40_000, loud);
+    expect(h.conns[2].closed).toBe(1);
+    await h.feed(12_000, zero); // not a multiple of the 5 s retry: the timer must aim at the end of the back-off
+    h.s.refresh('version'); h.s.refresh('silent'); await flush();
+    expect([h.conns.length, vi.getTimerCount()]).toEqual([3, 2]); // the pad timer and one retry
+    await h.feed(47_900, zero);
+    expect(h.conns.length).toBe(3);
+    await h.feed(100, zero);
+    expect(h.conns.length).toBe(4);
+    h.s.stop();
+  });
+
+  it('a skip with nothing asked again is retried too', async () => {
+    const h = await started();
+    await h.feed(1000, loud);
+    h.s.refresh('silent'); await flush();
+    h.up(1);
+    await h.feed(40_000, loud);
+    await h.feed(59_900, zero);
+    expect(h.conns.length).toBe(2);
+    await h.feed(100, zero);
+    expect(h.conns.length).toBe(3);
+    h.s.stop();
+  });
+
+  it('a spoken turn does not make it forget the reason', async () => {
+    const h = await started();
+    h.s.refresh('version'); await flush();
+    h.close(1);
+    h.msg(0, { serverContent: { outputTranscription: { text: 'Well' } } }); await flush();
+    h.msg(0, { serverContent: { turnComplete: true } });
+    h.close(2);
+    await h.feed(5000);
+    expect(h.conns.length).toBe(4);
+    h.s.stop();
+  });
+
+  it('cleared by a swap that happened meanwhile', async () => {
+    const h = await started();
+    h.s.refresh('silent'); await flush();
+    h.close(1);
+    h.call(0, hand('a')); await flush(); // the next call opens it at once
+    h.up(2);
+    expect(vi.getTimerCount()).toBe(1); // the pad timer
+    await h.feed(60_000);
+    expect(h.conns.length).toBe(3);
+    h.s.stop();
+  });
+
+  it('cleared by stop', async () => {
+    const h = await started();
+    h.s.refresh('silent'); await flush();
+    h.close(1);
+    h.s.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('a listener that throws', () => {
+  it('spot: the answer event still comes, and both calls are spotted', async () => {
+    const h = await started();
+    let seen = 0;
+    h.s.on('spot', () => { seen++; throw new Error('boom'); });
+    h.call(0, hand('a'), no('b'));
+    expect(seen).toBe(2);
+    expect(h.turns.map((t) => t.text)).toEqual(['hard']);
+    expect(h.advice.length).toBe(2);
+    expect(h.logs).toContain('[Router] spot listener failed: boom');
+    h.s.stop();
+  });
+
+  it('spotVoid: the cancelled question in the same message still gives "hard"', async () => {
+    const h = await started();
+    h.s.on('spotVoid', () => { throw new Error('boom'); });
+    h.call(0, no('n')); h.call(0, hand('q'));
+    h.cancel(0, 'n', 'q');
+    expect(h.turns.map((t) => t.text)).toEqual(['hard', 'hard']);
+    h.s.stop();
+  });
+});
+
+describe('a cancellation after a swap', () => {
+  it('does not void a "no" of the session before', async () => {
+    const h = await started();
+    h.call(0, no('n'));
+    h.s.refresh('silent'); await flush();
+    h.up(1);
+    h.cancel(1, 'n');
+    expect(h.voids).toEqual([]);
     h.s.stop();
   });
 });
