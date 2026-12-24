@@ -13,7 +13,8 @@ import { SessionTracker } from './SessionTracker';
 import { IntelligenceEngine } from './IntelligenceEngine';
 import { MeetingPersistence } from './MeetingPersistence';
 import { QuestionDetector, DetectedQuestionChip } from './services/QuestionDetector';
-import { GroqDetectionClient } from './services/GroqDetectionClient';
+import { GroqDetectionClient, IDetectionClient } from './services/GroqDetectionClient';
+import type { DetectionResponse } from './llm/prompts/questionDetection';
 import { CredentialsManager } from './services/CredentialsManager';
 import { DETECTOR_CALIBRATION_CASES, judgeDetection } from './services/detectorCalibration';
 import { RECONCILE_MAX_WINDOW_MS } from './services/questionReconcile';
@@ -21,6 +22,9 @@ import { RECONCILE_MAX_WINDOW_MS } from './services/questionReconcile';
 // Re-export types for backward compatibility
 export type { TranscriptSegment, SuggestionTrigger, ContextItem } from './SessionTracker';
 export type { IntelligenceMode, IntelligenceModeEvents } from './IntelligenceEngine';
+
+/** Version 2: the detector's own client, so it falls to the text rule without a request. */
+const NO_GROQ: IDetectionClient = { detect: async () => null };
 
 export const GEMINI_FLASH_MODEL = "gemini-3.1-flash-lite";
 
@@ -37,6 +41,8 @@ export class IntelligenceManager extends EventEmitter {
     private engine: IntelligenceEngine;
     private persistence: MeetingPersistence;
     private questionDetector: QuestionDetector;
+    private detectionClient!: IDetectionClient;
+    private spotGroq?: GroqDetectionClient;
     private recentInterviewerSpeech: import('./services/questionReconcile').RecentSpeech[] = [];
 
     constructor(llmHelper: LLMHelper) {
@@ -56,6 +62,7 @@ export class IntelligenceManager extends EventEmitter {
         const detectionClient = new GroqDetectionClient({
             getApiKey: () => CredentialsManager.getInstance().getGroqSttApiKey(),
         });
+        this.detectionClient = detectionClient;
         this.questionDetector = new QuestionDetector({
             client: detectionClient,
             snapshotProvider: {
@@ -204,6 +211,21 @@ export class IntelligenceManager extends EventEmitter {
 
     getDetectionEnabled(): boolean {
         return this.questionDetector.isEnabled();
+    }
+
+    /** Version 2 turns the detector's own Groq calls off; on = today's client object again. */
+    setDetectorGroq(on: boolean): void {
+        this.questionDetector.setClient(on ? this.detectionClient : NO_GROQ);
+    }
+
+    /** Version 2's direct Groq request (SpotterDeps.askGroq). Never rejects; muted detection sends nothing. */
+    async askGroqOnce(text: string): Promise<DetectionResponse | null> {
+        if (!this.getDetectionEnabled()) return null;
+        this.spotGroq ??= new GroqDetectionClient({
+            getApiKey: () => CredentialsManager.getInstance().getGroqSttApiKey(),
+            timeoutMs: 3000,
+        });
+        return this.spotGroq.detect({ recentInterviewerTranscript: text, fullConversationContext: this.getFormattedContext(60) });
     }
 
     /** The interviewer turn's classification at the gate (main.ts turn: classify). */

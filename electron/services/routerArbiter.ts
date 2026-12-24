@@ -63,6 +63,7 @@ interface Turn {
   appended: boolean; appendReason: string | null; superseded: boolean; lineWritten: boolean;
   replacedAt: number | null; staleEnds: number; replaceSeen: boolean;
   liveCaptured: boolean; shadowCaptured: boolean; appendedCaptured: boolean;
+  noEasy?: true;                    // Version 2: noEasyAnswer()
   appendLabelPending: boolean;      // the first pipeline token sent after an append carries the "(full answer)" label
   sent: number;
   visible: boolean;                 // fix4: this turn has already sent visible text (a token or a final)
@@ -132,6 +133,17 @@ export class RouterArbiter {
   }
 
   dispatchCount(): number { return this.dispatched.size; }
+
+  /**
+   * Version 2: the text rule called this turn a question and 4 Live "no", so no easy answer is coming: with no decider the
+   * pipeline is decided at once instead of at Q + DECIDE_MS. May come before or after the dispatch. An unknown turn: no-op.
+   */
+  noEasyAnswer(turnId: number): void {
+    const t = this.turns.find((x) => x.id === turnId);
+    if (!t) return;
+    t.noEasy = true;
+    this.tryDecide(t);
+  }
 
   // ---------------------------------------------------------------- router turns
 
@@ -236,6 +248,7 @@ export class RouterArbiter {
     if (t.decision || t.dispatchedAt === null) return;
     const now = this.deps.now();
     if (!t.routerUpAtQ) return this.decide(t, 1, 'pipeline', 'router-down');
+    if (t.noEasy && !t.decider) return this.decide(t, 3, 'pipeline', 'spot-no');
     const d = t.decider; const deadline = t.q + DECIDE_MS;
     const spoke = !!d && d.firstWordAt !== null && d.firstWordAt <= deadline;
     const fw = spoke ? completeFirstWord(d!.text, d!.ended)! : null;

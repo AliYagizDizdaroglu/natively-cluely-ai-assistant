@@ -132,6 +132,11 @@ export class QuestionDetector {
         return this.enabled;
     }
 
+    /** Version 2 swaps the client for one that is "unavailable" (the text rule then runs), and back. */
+    setClient(client: IDetectionClient): void {
+        this.opts.client = client;
+    }
+
     onTranscriptFinal(segment: TranscriptSegmentLite): void {
         if (!this.enabled) return;
         if (segment.speaker !== 'interviewer' || !segment.final) return;
