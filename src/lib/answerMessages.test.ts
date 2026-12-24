@@ -675,7 +675,7 @@ describe('applyLiveQuestion: joinsTurn (Version 2 joined display)', () => {
     it('joined: the last row is the finished answer of that turn', () => {
         const prev = [q('one'), answered(1)];
         const out = applyLiveQuestion(prev, 'two', false, () => 'new', 1);
-        expect(out[2]).toStrictEqual({ id: 'new', role: 'user', text: '🎙 two', joined: true });
+        expect(out[2]).toStrictEqual({ id: 'new', role: 'user', text: '🎙 two', joined: true, joinsTurn: 1 });
     });
 
     it.each([
@@ -687,9 +687,10 @@ describe('applyLiveQuestion: joinsTurn (Version 2 joined display)', () => {
         ['it is another turn\'s answer', [answered(2)], 1],
         ['another kind of answer', [answered(1, { intent: 'shorten' })], 1],
         ['nothing on screen', [], 1],
-    ] as Array<[string, AnswerMessage[], number | undefined]>)('not joined, today\'s row: %s', (_name, prev, joinsTurn) => {
+    ] as Array<[string, AnswerMessage[], number | undefined]>)('not joined: %s', (_name, prev, joinsTurn) => {
         const out = applyLiveQuestion(prev, 'two', false, () => 'new', joinsTurn);
-        expect(out[out.length - 1]).toStrictEqual({ id: 'new', role: 'user', text: '🎙 two' });
+        // the number is kept on the row, joined or not (where a late "(full answer)" goes); without it, today's row
+        expect(out[out.length - 1]).toStrictEqual({ id: 'new', role: 'user', text: '🎙 two', ...(joinsTurn !== undefined ? { joinsTurn } : {}) });
     });
 
     it('a finished "(full answer)" of the previous turn is joined to', () => {
@@ -714,7 +715,7 @@ describe('applyLiveQuestion: joinsTurn (Version 2 joined display)', () => {
             expect(out).toHaveLength(4);
             expect(out[0]).toBe(first);
             expect(out[1]).toBe(ans);
-            expect(out[2]).toStrictEqual({ id: 'new', role: 'user', text: '🎙 two, corrected', joined: true });
+            expect(out[2]).toStrictEqual({ id: 'new', role: 'user', text: '🎙 two, corrected', joined: true, joinsTurn: 1 });
             expect(out[3]).toBe(streaming[3]);
         }
     });
@@ -736,9 +737,46 @@ describe('applyLiveQuestion: joinsTurn (Version 2 joined display)', () => {
         expect(applyLiveQuestion([answered(1)], 'two', true, () => 'new', 1)[1].joined).toBe(true);
     });
 
-    it('known case: a late "(full answer)" of turn 1 lands under question 2 (no new code)', () => {
-        let msgs: AnswerMessage[] = applyLiveQuestion([q('one'), answered(1, { origin: 'live' })], 'two', false, id, 1);
-        msgs = applyAnswerToken(msgs, 'full one', false, id, undefined, { turnId: 1, origin: 'pipeline', append: true, label: '(full answer)' });
-        expect(msgs.map((m) => m.role === 'user' ? m.text : `${m.turnId}${m.append ? ' full' : ''}`)).toEqual(['🎙 one', '1', '🎙 two', '1 full']);
+    it.each([
+        'Could you repeat that? I want to make sure I address your question properly.',   // IntelligenceEngine's placeholder
+        '[No answer — the model did not respond (timeout).]',                             // NO_ANSWER_SENTINEL, WhatToAnswerLLM.ts
+    ])('a failure placeholder is never joined to: %s', (text) => {
+        expect(applyLiveQuestion([answered(1, { text })], 'two', false, () => 'new', 1)[1].joined).toBeUndefined();
+    });
+
+    describe('a late "(full answer)" goes under its own turn', () => {
+        const meta = { turnId: 1, origin: 'pipeline' as const, append: true, label: '(full answer)' };
+        const shape = (msgs: AnswerMessage[]) => msgs.map((m) => m.role === 'user' ? m.text : `${m.turnId}${m.append ? ' full' : ''}`);
+        const finalize = (m: AnswerMessage | null): AnswerMessage => ({ ...(m ?? { id: id(), role: 'system', intent: 'what_to_answer' }), text: 'full one', isStreaming: false });
+        const ORDER = ['🎙 one', '1', '1 full', '🎙 two', '2'];
+        /** Question 2 arrives while turn 1's Live answer is streaming (not joined) or after it (joined); then answer 2 starts. */
+        const screen = (streaming: boolean, joinsTurn?: number) => [
+            ...applyLiveQuestion([q('one'), answered(1, { origin: 'live', isStreaming: streaming })], 'two', false, id, joinsTurn),
+            answered(2, { isStreaming: true }),
+        ];
+
+        it.each([false, true])('by its first token (answer 1 still streaming: %s)', (streaming) => {
+            let msgs = applyAnswerToken(screen(streaming, 1), 'full ', false, id, undefined, meta);
+            msgs = applyAnswerToken(msgs, 'one', false, id, undefined, meta);
+            expect(shape(msgs)).toEqual(ORDER);
+            expect(msgs[2].text).toBe('full one');
+            expect(msgs[4].text).toBe('answer 2');
+        });
+        it.each([false, true])('by a final with no token (answer 1 still streaming: %s)', (streaming) => {
+            expect(shape(applyFinalAnswer(screen(streaming, 1), false, finalize, meta))).toEqual(ORDER);
+        });
+        it('with no answer 2 yet: still above question 2', () => {
+            const msgs = applyLiveQuestion([q('one'), answered(1, { origin: 'live' })], 'two', false, id, 1);
+            expect(shape(applyAnswerToken(msgs, 'f', false, id, undefined, meta))).toEqual(['🎙 one', '1', '1 full', '🎙 two']);
+        });
+        it('without joinsTurn (Version 1) it lands at the end, as before', () => {
+            const atEnd = ['🎙 one', '1', '🎙 two', '2', '1 full'];
+            expect(shape(applyAnswerToken(screen(false), 'f', false, id, undefined, meta))).toEqual(atEnd);
+            expect(shape(applyFinalAnswer(screen(false), false, finalize, meta))).toEqual(atEnd);
+        });
+        it('a turn no question row names, and a non-append row, still go to the end', () => {
+            expect(shape(applyAnswerToken(screen(false, 1), 'f', false, id, undefined, { ...meta, turnId: 2 })).at(-1)).toBe('2 full');
+            expect(shape(applyAnswerToken(screen(false, 1), 'f', false, id, undefined, { turnId: 1, origin: 'live' })).at(-1)).toBe('1');
+        });
     });
 });

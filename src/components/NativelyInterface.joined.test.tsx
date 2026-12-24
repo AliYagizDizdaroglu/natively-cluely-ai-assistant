@@ -104,4 +104,20 @@ describe('NativelyInterface: joined questions', () => {
         expect(text()).toContain('first question');
         expect(text()).toContain('First answer.');
     });
+
+    it('a "(full answer)" of turn 1 that arrives after question 2 is drawn under answer 1', () => {
+        render(<NativelyInterface />);
+        ask('first question'); liveAnswer(1, 'First answer.');
+        ask('second question', { joinsTurn: 1 }); src(2); tok(2, 'Second ');
+        const meta = { question: 'q', confidence: 1, replace: false, turnId: 1, origin: 'pipeline', append: true, label: '(full answer)' };
+        fire('onIntelligenceSuggestedAnswerToken', { ...meta, token: 'Full first.' });
+        fire('onIntelligenceSuggestedAnswer', { ...meta, answer: 'Full first.' });
+        tok(2, 'answer.');
+        fin(2, 'Second answer.');
+        const t = text();
+        const at = ['First answer.', 'Full first.', 'second question', 'Second answer.'].map((x) => t.indexOf(x));
+        expect(at.every((i) => i >= 0)).toBe(true);
+        expect([...at].sort((a, b) => a - b)).toEqual(at);
+        expect(t.split('Second answer.')).toHaveLength(2);
+    });
 });
