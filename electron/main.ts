@@ -2903,8 +2903,7 @@ export class AppState {
     })
     this.routerWiring = createRouterWiring({ arbiter: this.routerArbiter, now: Date.now, speechEnd: () => this.turn.speechEnd(), currentTurnId: () => this.turn.snapshot().id, diag: routerDiag })
     console.log(`[Router] flag NATIVELY_LIVE_ROUTER=${this.routerEnabled ? 'on' : 'off'}`)
-    // Logged only when the variable is set: unset, the log is what it was before the switch.
-    if (this.routerModel.source === 'env') console.log(`[Main] live router model: ${this.routerModel.model} (env)`)
+    console.log(`[Main] live router model: ${this.routerModel.model} (${this.routerModel.source})`)   // always: the judge labels Live answers from it
     // Flag on: the engine hands each turn's history text to the arbiter, which adds it to the session only when its turn shows the pipeline answer.
     if (this.routerEnabled) this.intelligenceManager.setTurnHistorySink((turnId, text, q) => this.routerArbiter.forward({ ch: 'history', turnId, text, question: q }))
 
