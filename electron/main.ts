@@ -289,6 +289,7 @@ import { InterviewArchive, preserveCrashLogs, ArchiveStatus } from './archive/In
 import { resolveArchiveMode, describeArchiveAtStartup } from './archive/archiveMode'
 import { readBuildInfo } from './archive/appInfo'
 import { readSwitches } from './archive/setupInfo'
+import { resolvePipelineVersion, describePipeline, type PipelineChoice, type PipelineStatus, type PipelineVersion } from './services/pipelineVersion'
 import { AudioDevices } from './audio/AudioDevices'
 import { waitAtMost } from './archive/waitAtMost'
 import { OutputFollow } from './audio/outputFollow'
@@ -296,6 +297,15 @@ import { OutputFollow } from './audio/outputFollow'
 // Where interviews are archived: local only, never under OneDrive-synced Desktop/Documents. Null off Windows.
 const archiveRoot = (): string | null =>
   process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'natively', 'interviews') : null
+
+/** Version 1 or 2, from NATIVELY_PIPELINE and the saved setting. Throws only on a bad or impossible environment value. Needs app ready. */
+function readPipelineChoice(routerModel: string): PipelineChoice {
+  return resolvePipelineVersion(process.env.NATIVELY_PIPELINE, SettingsManager.getInstance().get('pipelineVersion'), {
+    routerOn: process.env.NATIVELY_LIVE_ROUTER !== '0',   // the same test as AppState.routerEnabled (that line is pinned by main.bundle1Wiring.test.ts)
+    toolModeRouter: routerModel === ROUTER4_MODEL,
+    reviveOn: turnReviveEnabled(),
+  });
+}
 
 export class AppState {
   private static instance: AppState | null = null
@@ -389,7 +399,10 @@ export class AppState {
     DEBUG_ERROR: "debug-error"
   } as const
 
+  private pipeline: PipelineChoice;   // chosen here and by setPipelineVersion; nothing acts on it yet
+
   constructor() {
+    this.pipeline = readPipelineChoice(this.routerModel.model);
     // 1. Load boot-critical settings first (used by WindowHelpers)
     const settingsManager = SettingsManager.getInstance();
     this.isUndetectable = process.platform === 'win32' ? true : (settingsManager.get('isUndetectable') ?? false);
@@ -2304,6 +2317,19 @@ export class AppState {
     }
   }
 
+  public getPipelineStatus(): PipelineStatus {
+    return { ...this.pipeline };
+  }
+
+  /** Saves the choice, resolves it again and tells every window; a NATIVELY_PIPELINE value wins over it. */
+  public setPipelineVersion(v: PipelineVersion): PipelineStatus {
+    SettingsManager.getInstance().set('pipelineVersion', v);
+    this.pipeline = readPipelineChoice(this.routerModel.model);
+    console.log(describePipeline(this.pipeline));
+    this.broadcast('pipeline-status', this.getPipelineStatus());
+    return this.getPipelineStatus();
+  }
+
   public getLiveMode(): 'off' | 'suggest' | 'auto' {
     return this.liveMode;
   }
@@ -2697,6 +2723,7 @@ export class AppState {
       },
       stt: { provider: resolveSttProvider(cm.getSttProvider(), process.env.NATIVELY_STT_PROVIDER, app.isPackaged).provider, language: cm.getSttLanguage() },
       liveMode: this.liveMode,
+      pipelineVersion: this.pipeline.version,
       devices: {
         requestedInput: this._lastRequestedInputDeviceId ?? 'default',
         requestedOutput: this._lastRequestedOutputDeviceId ?? 'default',
@@ -3970,7 +3997,8 @@ async function initializeApp() {
     console.log(describeAnswerStartStallAtStartup())
     console.log(describeEarSilenceAtStartup())
     console.log(describeArchiveAtStartup(process.env, app.isPackaged, archiveRoot()))
-    readRouterModel(process.env.NATIVELY_LIVE_ROUTER_MODEL);   // refuses a bad value here; unset logs nothing
+    const router = readRouterModel(process.env.NATIVELY_LIVE_ROUTER_MODEL);   // refuses a bad value here; unset logs nothing
+    console.log(describePipeline(readPipelineChoice(router.model)))   // after the router and revive checks above, so a bad value there is named as itself
   } catch (e) {
     console.error(`[Main] ${(e as Error).message} — refusing to start`)
     app.exit(1)

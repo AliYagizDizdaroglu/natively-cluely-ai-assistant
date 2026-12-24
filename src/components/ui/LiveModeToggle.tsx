@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Radio } from 'lucide-react';
 import type { OverlayAppearance } from '../../lib/overlayAppearance';
 import { useLiveMode } from '../../hooks/useLiveMode';
@@ -19,6 +19,11 @@ interface LiveModeToggleProps {
  */
 export const LiveModeToggle: React.FC<LiveModeToggleProps> = ({ appearance }) => {
     const { mode, status, cycle } = useLiveMode();
+    const [pipeline, setPipeline] = useState<Awaited<ReturnType<typeof window.electronAPI.getPipelineStatus>> | null>(null);
+    useEffect(() => {
+        window.electronAPI?.getPipelineStatus?.().then((s) => setPipeline(s)).catch(() => {});
+        return window.electronAPI?.onPipelineStatus?.(setPipeline);
+    }, []);
 
     const on = mode !== 'off';
     const failed = on && status.state === 'failed';
@@ -42,9 +47,14 @@ export const LiveModeToggle: React.FC<LiveModeToggleProps> = ({ appearance }) =>
         : mode === 'auto'
             ? 'Auto: detected questions are answered hands-free.'
             : 'Off: the Live listener is not running.';
-    const title = failed
+    const baseTitle = failed
         ? `Live Mode failed: ${status.reason ?? 'unknown error'} — auto-retrying every 15s; answers still work via the standard pipeline.`
         : `${modeExplain} Click to cycle Off → Suggest → Auto.`;
+    const title = [
+        baseTitle,
+        pipeline?.fallback && `Running Version 1 instead of the saved choice (${pipeline.fallback}).`,
+        pipeline?.spotterDown && 'Version 2 is running without its question spotter; the standard checks still work.',
+    ].filter(Boolean).join(' ');
 
     return (
         <button

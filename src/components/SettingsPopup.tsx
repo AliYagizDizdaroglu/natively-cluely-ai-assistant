@@ -1,7 +1,16 @@
 import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
-import { MessageSquare, Link, Camera, Zap, Heart, User } from 'lucide-react';
+import { MessageSquare, Link, Camera, Zap, Heart, User, Workflow } from 'lucide-react';
 import { useShortcuts } from '../hooks/useShortcuts';
 import { useResolvedTheme } from '../hooks/useResolvedTheme';
+
+type PipelineStatus = Awaited<ReturnType<typeof window.electronAPI.getPipelineStatus>>;
+
+const PIPELINE_FALLBACK_LINES: Record<NonNullable<PipelineStatus['fallback']>, string> = {
+    'saved-invalid': 'The saved version was not valid. Using Version 1.',
+    'router-off': 'Version 2 cannot run: the Live router is off. Using Version 1.',
+    'router-model': 'Version 2 cannot run on this router model. Using Version 1.',
+    'revive-off': 'Version 2 cannot run: turn revive is off. Using Version 1.',
+};
 
 const SettingsPopup = () => {
     const { shortcuts } = useShortcuts();
@@ -13,6 +22,7 @@ const SettingsPopup = () => {
     const [profileMode, setProfileMode] = useState(false);
     const [hasProfile, setHasProfile] = useState(false);
     const [isPremium, setIsPremium] = useState(false);
+    const [pipeline, setPipeline] = useState<PipelineStatus | null>(null);
 
     const isFirstRender = React.useRef(true);
 
@@ -61,6 +71,20 @@ const SettingsPopup = () => {
         loadProfile();
 
         return () => window.removeEventListener('focus', handleFocus);
+    }, []);
+
+    // Pipeline version: main is the source of truth (read on mount, on focus, and on its broadcast)
+    useEffect(() => {
+        const read = async () => {
+            try {
+                const status = await window.electronAPI?.getPipelineStatus?.();
+                if (status) setPipeline(status);
+            } catch (e) { console.warn('[SettingsPopup] Failed to read the pipeline version:', e); }
+        };
+        read();
+        window.addEventListener('focus', read);
+        const unsubscribe = window.electronAPI?.onPipelineStatus?.(setPipeline);
+        return () => { window.removeEventListener('focus', read); unsubscribe?.(); };
     }, []);
 
     // Fetch initial undetectable state from main process (source of truth)
@@ -325,6 +349,38 @@ const SettingsPopup = () => {
                         >
                             <div className={`w-[15px] h-[15px] rounded-full transition-transform duration-300 ease-spring ${toggleKnobClass} ${profileMode && isPremium ? 'translate-x-[12px]' : 'translate-x-0'}`} />
                         </button>
+                    </div>
+                )}
+
+                {/* Pipeline version */}
+                {pipeline && (
+                    <div className="px-3 py-2">
+                        <div className="flex items-center gap-2">
+                            <Workflow className={`w-3.5 h-3.5 shrink-0 ${iconInactiveClass}`} />
+                            {([1, 2] as const).map((v) => (
+                                <button
+                                    key={v}
+                                    type="button"
+                                    aria-pressed={pipeline.version === v}
+                                    disabled={pipeline.source === 'env'}
+                                    onClick={async () => {
+                                        try {
+                                            setPipeline(await window.electronAPI.setPipelineVersion(v));
+                                        } catch (e) { console.error(e); }
+                                    }}
+                                    className={`flex-1 whitespace-nowrap rounded-md border py-0.5 text-[10px] font-medium disabled:opacity-50 disabled:cursor-not-allowed ${pipeline.version === v
+                                        ? 'border-accent-primary text-accent-primary'
+                                        : shortcutKeyClass}`}
+                                >
+                                    Version {v}
+                                </button>
+                            ))}
+                        </div>
+                        {(pipeline.source === 'env' || pipeline.fallback) && (
+                            <div data-testid="pipeline-note" className={`mt-1 text-[10px] leading-snug ${isLightTheme ? 'text-slate-600' : 'text-slate-400'}`}>
+                                {pipeline.fallback ? PIPELINE_FALLBACK_LINES[pipeline.fallback] : 'Fixed by NATIVELY_PIPELINE for this run.'}
+                            </div>
+                        )}
                     </div>
                 )}
 

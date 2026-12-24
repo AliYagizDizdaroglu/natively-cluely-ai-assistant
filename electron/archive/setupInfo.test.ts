@@ -19,3 +19,10 @@ describe('readSwitches', () => {
         }
     });
 });
+
+describe('the pipeline switch in the setup info', () => {
+    it('NATIVELY_PIPELINE is listed, and a secret-like name is still refused', () => {
+        expect(readSwitches({ NATIVELY_PIPELINE: '2', GEMINI_API_KEY: 'k' })).toEqual({ NATIVELY_PIPELINE: '2' });
+        expect(readSwitches({ NATIVELY_PIPELINE_KEY: 'k' }, ['NATIVELY_PIPELINE_KEY'])).toEqual({});
+    });
+});

@@ -2509,6 +2509,14 @@ export function initializeIpcHandlers(appState: AppState): void {
     return { mode: appState.getLiveMode(), state: appState.getLiveRouterState() };
   });
 
+  // ── Pipeline version (1 = today, 2 = 4 Live also spots questions) ─────────
+  safeHandle("pipeline:get", async () => appState.getPipelineStatus());
+
+  safeHandle("pipeline:set", async (_event, version: unknown) => {
+    if (version !== 1 && version !== 2) throw new Error(`pipeline:set: version must be 1 or 2, got ${JSON.stringify(version)}`);
+    return appState.setPipelineVersion(version);
+  });
+
   // ── Whisper→chip question detection (the STT detection pipeline) ───────────
   // Independent on/off so the user can run Live-only, chips-only, or both.
   safeHandle("detection:set-enabled", async (_event, enabled: boolean) => {
