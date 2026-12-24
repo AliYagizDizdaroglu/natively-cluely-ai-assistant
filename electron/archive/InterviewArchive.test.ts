@@ -1081,3 +1081,30 @@ describe('preserveCrashLogs: a crashed meeting keeps its log through later resta
         expect(lines[0]).toContain('[Archive] FAILED meeting=A step=preserve');
     });
 });
+
+describe('the manifest records the setup (H4)', () => {
+    it('the latest setup and each track\'s capture rate reach the manifest; a throwing setup harms nothing', async () => {
+        const env = mkEnv();
+        let provider = 'starting';
+        const a = env.make({ setup: () => ({ stt: provider }) });
+        a.started('A', START);
+        feed(a, env, 2);
+        provider = 'deepgram';
+        a.stopped('A', 2000);
+        a.saved('A');
+        await a.whenIdle();
+        const m = manifestOf(env.root, finals(env.root)[0]);
+        expect(m.setup).toEqual({ stt: 'deepgram' });
+        expect(m.tracks.interviewer.sampleRate).toBe(48000);
+        expect(m.tracks.me.sampleRate).toBe(48000);
+
+        const env2 = mkEnv();
+        const b = env2.make({ setup: () => { throw new Error('boom'); } });
+        b.started('A', START);
+        feed(b, env2, 2);
+        b.stopped('A', 2000);
+        b.saved('A');
+        await b.whenIdle();
+        expect(manifestOf(env2.root, finals(env2.root)[0]).setup).toEqual({ error: 'boom' });
+    });
+});

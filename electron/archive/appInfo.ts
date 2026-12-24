@@ -8,19 +8,36 @@ const read = (file: string): string | null => {
     try { return fs.readFileSync(file, 'utf8').trim(); } catch { return null; }
 };
 
-export function readAppCommit(appPath: string): string {
+// The checkout's gitdir and common dir (they differ in a worktree), or why they cannot be found.
+function gitDirs(appPath: string): { gitdir: string; commondir: string } | { error: string } {
     const dotGit = path.join(appPath, '.git');
     let gitdir = dotGit;
     let commondir = dotGit;
     let st: fs.Stats;
-    try { st = fs.statSync(dotGit); } catch { return `unknown (${dotGit} missing)`; }
+    try { st = fs.statSync(dotGit); } catch { return { error: `unknown (${dotGit} missing)` }; }
     if (st.isFile()) {
         const m = /^gitdir:\s*(.+)$/m.exec(read(dotGit) ?? '');
-        if (!m) return `unknown (${dotGit} has no gitdir line)`;
+        if (!m) return { error: `unknown (${dotGit} has no gitdir line)` };
         gitdir = path.resolve(appPath, m[1].trim());
         const cd = read(path.join(gitdir, 'commondir'));
         commondir = cd ? path.resolve(gitdir, cd) : gitdir;
     }
+    return { gitdir, commondir };
+}
+
+/** When HEAD last moved (commit, checkout, merge): the time of the last reflog entry, or null. */
+export function readHeadMovedAt(appPath: string): string | null {
+    const dirs = gitDirs(appPath);
+    if ('error' in dirs) return null;
+    const last = read(path.join((dirs as { gitdir: string }).gitdir, 'logs', 'HEAD'))?.split('\n').pop();
+    const m = last ? /> (\d+) [+-]\d{4}(\t|$)/.exec(last) : null;
+    return m ? new Date(Number(m[1]) * 1000).toISOString() : null;
+}
+
+export function readAppCommit(appPath: string): string {
+    const dirs = gitDirs(appPath);
+    if ('error' in dirs) return (dirs as { error: string }).error;
+    const { gitdir, commondir } = dirs as { gitdir: string; commondir: string };
     const headFile = path.join(gitdir, 'HEAD');
     const head = read(headFile);
     if (head === null) return `unknown (${headFile} missing)`;

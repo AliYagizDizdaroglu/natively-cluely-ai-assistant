@@ -42,6 +42,8 @@ export interface InterviewArchiveDeps {
     integrity(): string;
     appInfo: { commit: string; distBuiltAt: string | null };
     now(): number;
+    /** The run's setup (switches, models, devices) for the manifest; read at the start, each checkpoint and the close. */
+    setup?(): Record<string, unknown>;
     openStream(file: string): TrackStream;
     /** Test hook: called after each archive-job step; a throw aborts the job (simulates a kill). */
     onStep?(meetingId: string, step: string): void;
@@ -56,7 +58,7 @@ class JobAborted extends Error {
 
 interface TrackMeta {
     chunks: number; wavSec: number; realSec: number; paddedSec: number; droppedZeroSec: number;
-    syncMsTotal: number; syncMsMax: number; backlogMaxKB: number; error: string | null;
+    syncMsTotal: number; syncMsMax: number; backlogMaxKB: number; sampleRate: number | null; error: string | null;
 }
 
 interface Recording {
@@ -100,7 +102,7 @@ function trackMeta(s: TrackStats): TrackMeta {
     return {
         chunks: s.chunks, wavSec: s.writtenSamples / 16000, realSec: s.realSamples / 16000, paddedSec: s.paddedSamples / 16000,
         droppedZeroSec: s.droppedZeroSamples / 16000, syncMsTotal: s.syncMsTotal, syncMsMax: s.syncMsMax,
-        backlogMaxKB: Math.round(s.backlogMaxBytes / 1024), error: s.error,
+        backlogMaxKB: Math.round(s.backlogMaxBytes / 1024), sampleRate: s.sampleRate, error: s.error,
     };
 }
 
@@ -248,7 +250,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
                 schema: 1, meetingId: id, startTimeMs: startMs, sessionHeader: this.sessionHeader, modeReason: this.deps.modeReason,
                 appCommit: this.deps.appInfo.commit, distBuiltAt: this.deps.appInfo.distBuiltAt, diagOffset,
                 splitFrom, splitTo: null, closed: false, durationMs: null, statsAsOf: null, statsAsOfMs: null,
-                lastAudioAtMs: null, tracks: null, promptLines: 0,
+                lastAudioAtMs: null, tracks: null, promptLines: 0, setup: this.readSetup(),
             };
             fs.writeFileSync(path.join(dir, 'recording.json'), JSON.stringify(meta));
             const mk = (track: Track) => new AudioTrackWriter(path.join(dir, 'audio', `${track}.wav`), startMs, this.deps.openStream, { meetingId: id, track });
@@ -272,6 +274,10 @@ export class InterviewArchive implements MeetingLifecycleListener {
             this.failedStarts.add(id);
             this.logFailed(id, 'start', errMsg(err));
         }
+    }
+
+    private readSetup(): Record<string, unknown> | null {
+        try { return this.deps.setup?.() ?? null; } catch (err) { return { error: errMsg(err) }; }
     }
 
     private stopTimerAndSink(): void {
@@ -367,6 +373,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
             r.meta.tracks = tracks;
             r.meta.promptLines = r.promptLines;
             r.meta.promptSync = { syncMsTotal: r.promptSyncTotal, syncMsMax: r.promptSyncMax };
+            r.meta.setup = this.readSetup();
             await this.persistMeta(r);
         } catch (err) {
             if (!r.checkpointFailedLogged) {
@@ -382,6 +389,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
 
     /** Closes the recording r (tail padded to durationMs, headers fixed, final stats written). Off the audio path. */
     private closeRecording(r: Recording, durationMs: number, splitTo: string | null): Promise<void> {
+        r.meta.setup = this.readSetup(); // now, while the captures still exist
         const run = async () => {
             try {
                 if (r.promptStream) r.promptStream.end();
@@ -831,7 +839,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
                 file: `audio/${t}.wav`, bytes: 44 + w.dataBytes, wavSec: w.dataBytes / 32000,
                 realSec: s?.realSec ?? null, chunks: s?.chunks ?? null, paddedSec: s?.paddedSec ?? null, droppedZeroSec: s?.droppedZeroSec ?? null,
                 syncMsTotal: s?.syncMsTotal ?? null, syncMsMax: s?.syncMsMax ?? null, backlogMaxKB: s?.backlogMaxKB ?? null,
-                headerRepaired: w.repaired, error: s?.error ?? null,
+                headerRepaired: w.repaired, sampleRate: s?.sampleRate ?? null, error: s?.error ?? null,
             };
         }
         try {
@@ -843,7 +851,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
                 isProcessed: rows.ok ? !!rows.meeting.is_processed : null,
                 archivedAt: new Date(this.deps.now()).toISOString(), archivedBy: by, modeReason: rec.modeReason,
                 appCommit: rec.appCommit, distBuiltAt: rec.distBuiltAt, sessionHeader: rec.sessionHeader ?? null,
-                splitFrom: rec.splitFrom ?? null, splitTo: rec.splitTo ?? null, folderBase,
+                splitFrom: rec.splitFrom ?? null, splitTo: rec.splitTo ?? null, folderBase, setup: rec.setup ?? null,
                 counts: { transcriptLines: dbThrew !== null ? null : lines, answers: dbThrew !== null ? null : answers, promptLines },
                 statsAsOf: rec.statsAsOf ?? null, recordingClosed: closed, tracks: tracksOut,
                 prompts: { rawBytes, gzBytes, syncMsTotal: rec.promptSync?.syncMsTotal ?? null, syncMsMax: rec.promptSync?.syncMsMax ?? null },

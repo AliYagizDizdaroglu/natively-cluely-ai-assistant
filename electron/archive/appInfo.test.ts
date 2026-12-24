@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { readAppCommit, readDistBuiltAt } from './appInfo';
+import { readAppCommit, readDistBuiltAt, readHeadMovedAt } from './appInfo';
 
 const SHA1 = 'a'.repeat(40);
 const SHA2 = 'b'.repeat(40);
@@ -71,5 +71,18 @@ describe('readDistBuiltAt', () => {
         const t = new Date('2026-11-10T10:00:00.000Z');
         fs.utimesSync(f, t, t);
         expect(readDistBuiltAt(app)).toBe('2026-11-10T10:00:00.000Z');
+    });
+});
+
+describe('readHeadMovedAt', () => {
+    it('the time of the last HEAD reflog entry, through a worktree .git file; null without one', () => {
+        const gitdir = mk('reflog-main', '.git', 'worktrees', 'r');
+        const app = mk('reflog-app');
+        fs.writeFileSync(path.join(app, '.git'), `gitdir: ${gitdir}\n`);
+        expect(readHeadMovedAt(app)).toBeNull();
+        fs.mkdirSync(path.join(gitdir, 'logs'));
+        fs.writeFileSync(path.join(gitdir, 'logs', 'HEAD'),
+            `${SHA1} ${SHA2} A B <a@b.c> 1700000000 +0300\tcommit: one\n${SHA2} ${SHA3} A B <a@b.c> 1800000000 +0300\tcommit: two 1 +0000\n`);
+        expect(readHeadMovedAt(app)).toBe(new Date(1800000000_000).toISOString());
     });
 });

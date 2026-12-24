@@ -287,7 +287,9 @@ import { describeFollowUpParentAtStartup } from './llm/followUpParent'
 import { describeEarlierQuestionAtStartup } from './llm/earlierQuestion'
 import { InterviewArchive, preserveCrashLogs } from './archive/InterviewArchive'
 import { resolveArchiveMode, describeArchiveAtStartup } from './archive/archiveMode'
-import { readAppCommit, readDistBuiltAt } from './archive/appInfo'
+import { readAppCommit, readDistBuiltAt, readHeadMovedAt } from './archive/appInfo'
+import { readSwitches } from './archive/setupInfo'
+import { AudioDevices } from './audio/AudioDevices'
 import { waitAtMost } from './archive/waitAtMost'
 
 // Where interviews are archived: local only, never under OneDrive-synced Desktop/Documents. Null off Windows.
@@ -570,6 +572,7 @@ export class AppState {
         appInfo: { commit: readAppCommit(app.getAppPath()), distBuiltAt: readDistBuiltAt(app.getAppPath()) },
         now: Date.now,
         openStream: f => fs.createWriteStream(f, { flags: 'a' }),
+        setup: () => this.archiveSetup(),
       })
       if (mode.on) this.intelligenceManager.setMeetingLifecycleListener(this.interviewArchive)
     }
@@ -1619,6 +1622,7 @@ export class AppState {
     // Remember the input id so the mic-recovery handler can recreate with the
     // same selection if the cpal stream errors out mid-meeting.
     this._lastRequestedInputDeviceId = inputDeviceId || undefined;
+    this._lastRequestedOutputDeviceId = outputDeviceId || undefined;
     // Reset mic recovery counter for the new device choice.
     this._micRecoveryAttempts = 0;
 
@@ -1918,6 +1922,7 @@ export class AppState {
   private _micRecoveryTimer: NodeJS.Timeout | null = null;
   /** Last input device id passed to reconfigureAudio; used by mic recovery. */
   private _lastRequestedInputDeviceId: string | undefined = undefined;
+  private _lastRequestedOutputDeviceId: string | undefined = undefined;
 
   private setupMicRecoveryHandler(): void {
     if (!this.microphoneCapture) return;
@@ -2610,6 +2615,38 @@ export class AppState {
       chunk,
       (track === 'interviewer' ? this.systemAudioCapture : this.microphoneCapture)?.getSampleRate() ?? 48000,
     )
+  }
+
+  private archiveDeviceNames: { inputs: string[]; outputs: string[] } | null = null   // listed once per run: a native call
+
+  /** The run's setup for the archive manifest. No secret: switches by allow-list, models, provider and device names. */
+  private archiveSetup(): Record<string, unknown> {
+    const { CredentialsManager } = require('./services/CredentialsManager')
+    const cm = CredentialsManager.getInstance()
+    this.archiveDeviceNames ??= {
+      inputs: AudioDevices.getInputDevices().map(d => d.name),
+      outputs: AudioDevices.getOutputDevices().map(d => d.name),
+    }
+    const builtAt = readDistBuiltAt(app.getAppPath())
+    const headMovedAt = readHeadMovedAt(app.getAppPath())
+    return {
+      switches: readSwitches(process.env),
+      models: {
+        answer: this.processingHelper.getLLMHelper().getCurrentModelId(),
+        default: cm.getDefaultModel(),
+        router: this.routerModel.model,
+        detector: process.env.NATIVELY_QUESTION_DETECTION_MODEL ?? 'openai/gpt-oss-20b',
+      },
+      stt: { provider: resolveSttProvider(cm.getSttProvider(), process.env.NATIVELY_STT_PROVIDER, app.isPackaged).provider, language: cm.getSttLanguage() },
+      liveMode: this.liveMode,
+      devices: {
+        requestedInput: this._lastRequestedInputDeviceId ?? 'default',
+        requestedOutput: this._lastRequestedOutputDeviceId ?? 'default',
+        ...this.archiveDeviceNames,
+      },
+      headMovedAt,
+      buildOlderThanHead: builtAt && headMovedAt ? builtAt < headMovedAt : null,   // ISO strings sort by time
+    }
   }
 
   /** Startup: archive the interviews a crash, kill or quit left in staging. Runs after recovery has titled their rows. */
