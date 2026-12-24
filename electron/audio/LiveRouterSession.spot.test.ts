@@ -279,11 +279,13 @@ describe('session events', () => {
 });
 
 describe('the refresh swap: the last utterance has its call (or 3 s after its stop) and 5 s of quiet', () => {
-  /** A refresh asked for and its standby ready while the interviewer is speaking. */
+  /** The ordinary refresh: five calls on the session. */
+  const ordinary = async (h: ReturnType<typeof harness>) => { for (const id of ['1', '2', '3', '4', '5']) h.call(0, no(id)); await flush(); };
+  /** Its standby ready while the interviewer is speaking. */
   async function speaking() {
     const h = await started();
     await h.feed(1000, loud);
-    h.s.refresh('silent'); await flush();
+    await ordinary(h);
     h.up(1);
     return h;
   }
@@ -304,7 +306,7 @@ describe('the refresh swap: the last utterance has its call (or 3 s after its st
     expect(h.conns[0].closed).toBe(0);
     await h.feed(100, zero);
     expect(h.conns[0].closed).toBe(1);
-    expect(h.logs).toContain('[Router] rotate reason=silent setup_ms=0');
+    expect(h.logs).toContain('[Router] rotate reason=count setup_ms=0');
     h.s.stop();
   });
 
@@ -315,7 +317,7 @@ describe('the refresh swap: the last utterance has its call (or 3 s after its st
     await h.feed(2900, zero);
     await h.feed(1000, loud);
     h.call(0, hand('second-half'));
-    expect(h.spots.map((e) => [e.id, e.gen])).toEqual([['lead-in', 1], ['second-half', 1]]);
+    expect(h.spots.filter((e) => e.id.length > 1).map((e) => [e.id, e.gen])).toEqual([['lead-in', 1], ['second-half', 1]]);
     expect(h.conns[0].closed).toBe(0);
     h.s.stop();
   });
@@ -412,7 +414,7 @@ describe('the refresh swap: the last utterance has its call (or 3 s after its st
   it('the option present but not enabled: Version 1\'s rule, 2 s', async () => {
     const h = await started({ enabled: () => false });
     await h.feed(1000, loud);
-    h.s.refresh('silent'); await flush();
+    await ordinary(h);
     h.up(1);
     await h.feed(2000, zero);
     expect(h.conns[0].closed).toBe(1);
@@ -454,15 +456,15 @@ describe('a refresh asked by reason that cannot happen now is retried by one tim
 
   it('skipped as busy, and asked again inside the 60 s back-off: one new session when it ends', async () => {
     const h = await started();
-    h.s.refresh('silent'); await flush();
+    h.s.refresh('version'); await flush();
     h.up(1); // nothing heard yet: swaps, so the busy case starts from here
     await h.feed(1000, loud);
-    h.s.refresh('silent'); await flush();
+    h.s.refresh('version'); await flush();
     h.up(2);
     await h.feed(40_000, loud);
     expect(h.conns[2].closed).toBe(1);
     await h.feed(12_000, zero); // not a multiple of the 5 s retry: the timer must aim at the end of the back-off
-    h.s.refresh('version'); h.s.refresh('silent'); await flush();
+    h.s.refresh('version'); h.s.refresh('version'); await flush();
     expect([h.conns.length, vi.getTimerCount()]).toEqual([3, 2]); // the pad timer and one retry
     await h.feed(47_900, zero);
     expect(h.conns.length).toBe(3);
@@ -474,7 +476,7 @@ describe('a refresh asked by reason that cannot happen now is retried by one tim
   it('a skip with nothing asked again is retried too', async () => {
     const h = await started();
     await h.feed(1000, loud);
-    h.s.refresh('silent'); await flush();
+    h.s.refresh('version'); await flush();
     h.up(1);
     await h.feed(40_000, loud);
     await h.feed(59_900, zero);
@@ -490,9 +492,42 @@ describe('a refresh asked by reason that cannot happen now is retried by one tim
     h.close(1);
     h.msg(0, { serverContent: { outputTranscription: { text: 'Well' } } }); await flush();
     h.msg(0, { serverContent: { turnComplete: true } });
-    h.close(2);
-    await h.feed(5000);
+    h.close(2); // the second failure: 10 s
+    await h.feed(10_000);
     expect(h.conns.length).toBe(4);
+    h.s.stop();
+  });
+
+  it('a failing new session is tried less and less often: 5, 10, 20, 40, then every 60 s; a session up resets it', async () => {
+    const h = await started();
+    h.s.refresh('silent'); await flush();
+    for (const [i, wait] of [5000, 10_000, 20_000, 40_000, 60_000, 60_000].entries()) {
+      h.close(i + 1);
+      await h.feed(wait - 100);
+      expect([wait, h.conns.length]).toEqual([wait, i + 2]);
+      await h.feed(100);
+      expect([wait, h.conns.length]).toEqual([wait, i + 3]);
+    }
+    h.up(7);
+    h.s.refresh('silent'); await flush();
+    h.close(8);
+    await h.feed(5000);
+    expect(h.conns.length).toBe(10);
+    h.s.stop();
+  });
+
+  it('a reconnected session resets it too', async () => {
+    const h = await started();
+    h.s.refresh('silent'); await flush();
+    h.close(1);
+    await h.feed(5000);
+    h.close(2);
+    h.close(0); await h.feed(300);
+    h.up(3);
+    h.s.refresh('silent'); await flush();
+    h.close(4);
+    await h.feed(5000);
+    expect(h.conns.length).toBe(6);
     h.s.stop();
   });
 
@@ -517,6 +552,57 @@ describe('a refresh asked by reason that cannot happen now is retried by one tim
   });
 });
 
+describe('a session replaced because it speaks or is deaf: 2 s of quiet, and never skipped', () => {
+  const spoke = (h: ReturnType<typeof harness>) => { h.msg(0, { serverContent: { outputTranscription: { text: 'Well' } } }); h.msg(0, { serverContent: { turnComplete: true } }); };
+  const calls = (h: ReturnType<typeof harness>) => { for (const id of ['1', '2', '3', '4', '5']) h.call(0, no(id)); };
+  const cases: [string, (h: ReturnType<typeof harness>) => unknown][] = [
+    ['deaf', (h) => h.s.refresh('silent')],
+    ['it speaks', spoke],
+    ['it speaks while an ordinary refresh waits', async (h) => { calls(h); await flush(); spoke(h); }],
+    ['it speaks while a version refresh waits', async (h) => { h.s.refresh('version'); await flush(); spoke(h); }],
+    ['found deaf while an ordinary refresh waits', async (h) => { calls(h); await flush(); h.s.refresh('silent'); }],
+  ];
+  async function waiting(why: (h: ReturnType<typeof harness>) => unknown) {
+    const h = await started();
+    await h.feed(1000, loud);
+    await why(h); await flush();
+    h.up(1);
+    return h;
+  }
+
+  it.each(cases)('%s: swaps after 2 s of quiet, not before', async (_n, why) => {
+    const h = await waiting(why);
+    await h.feed(1900, zero);
+    expect(h.conns[0].closed).toBe(0);
+    await h.feed(100, zero);
+    expect(h.conns[0].closed).toBe(1);
+    h.s.stop();
+  });
+
+  it.each(cases)('%s: not skipped at 40 s of speech, and swaps at the first 2 s of quiet', async (_n, why) => {
+    const h = await waiting(why);
+    await h.feed(60_000, loud);
+    expect([h.conns[0].closed, h.conns[1].closed]).toEqual([0, 0]);
+    await h.feed(2000, zero);
+    expect(h.conns[0].closed).toBe(1);
+    h.s.stop();
+  });
+
+  it('the next session is an ordinary one again: 5 s', async () => {
+    const h = await waiting(spoke);
+    await h.feed(2000, zero);
+    await h.feed(1000, loud);
+    for (const id of ['a', 'b', 'c', 'd', 'e']) h.call(1, no(id));
+    await flush();
+    h.up(2);
+    await h.feed(4900, zero);
+    expect(h.conns[1].closed).toBe(0);
+    await h.feed(100, zero);
+    expect(h.conns[1].closed).toBe(1);
+    h.s.stop();
+  });
+});
+
 describe('a listener that throws', () => {
   it('spot: the answer event still comes, and both calls are spotted', async () => {
     const h = await started();
@@ -536,6 +622,18 @@ describe('a listener that throws', () => {
     h.call(0, no('n')); h.call(0, hand('q'));
     h.cancel(0, 'n', 'q');
     expect(h.turns.map((t) => t.text)).toEqual(['hard', 'hard']);
+    h.s.stop();
+  });
+  it.each([
+    ['a close', (h: any) => h.close(0)],
+    ['goAway', (h: any) => h.msg(0, { goAway: {} })],
+  ])('session: on "closed" (%s) the reconnect still happens', async (_n, die) => {
+    const h = await started();
+    h.s.on('session', () => { throw new Error('boom'); });
+    die(h);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(h.conns.length).toBe(2);
+    expect(h.logs).toContain('[Router] session listener failed: boom');
     h.s.stop();
   });
 });

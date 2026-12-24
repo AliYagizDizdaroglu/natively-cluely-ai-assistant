@@ -82,7 +82,7 @@ const STANDBY_SETUP_MS = 10_000;   // no setupComplete by then: the new session 
 const UTTERANCE_WAIT_MS = 3000;    // the swap waits this long after a voice stop for that utterance's call
 const CALL_AFTER_STOP_MS = 800;    // an earlier call belongs to what was said before
 const SPLIT_QUIET_MS = 5000;       // both halves of a split question to one session: their gaps were 1.2-4.0 s (split-1224). After SWAP_GIVE_UP_MS without such a quiet, SWAP_QUIET_MS is enough
-const REFRESH_RETRY_MS = 5000;     // a refresh asked by reason that failed: tried again after this, or when the back-off ends
+const REFRESH_RETRY_MS = 5000;     // a refresh asked by reason that failed: tried again after this, doubling with each failure up to 60 s, or when the back-off ends
 
 type RotateReason = 'count' | 'spoke' | 'silent' | 'version';
 /** The session being opened beside the live one. Ready = `session` and `setupMs` both set. */
@@ -149,6 +149,8 @@ export class LiveRouterSession extends EventEmitter {
   private noCalls = new Set<string>();           // ids of this session's "no" calls, for a cancellation
   private unnamedCalls = 0;
   private refreshTimer: NodeJS.Timeout | null = null; // the one retry of a refresh asked by reason
+  private refreshFails = 0;                      // failed new sessions of such a refresh since a session last came up
+  private hurried = false;                       // the live session speaks or is deaf: it hears nothing worth waiting for
 
   constructor(private readonly opts: RouterSessionOpts) {
     super();
@@ -214,6 +216,7 @@ export class LiveRouterSession extends EventEmitter {
     if (!this.opts.spot || this.stopping || !this.up) return; // not up: the session to come is new anyway
     if (reason === 'version' && this.standby && this.standby.v2 !== this.wantV2()) this.discardStandby();
     this.clearRefreshTimer();
+    if (reason === 'silent') this.hurried = true;
     this.rotateDue = reason;
     this.rotate();
     if (!this.standby) this.retryRefresh();
@@ -224,7 +227,8 @@ export class LiveRouterSession extends EventEmitter {
     this.clearRefreshTimer();
     if (this.rotateDue !== 'silent' && this.rotateDue !== 'version') return;
     const backoff = this.standbyNotBefore - this.now();
-    this.refreshTimer = setTimeout(() => { this.refreshTimer = null; this.rotate(); if (!this.standby) this.retryRefresh(); }, backoff > 0 ? backoff : REFRESH_RETRY_MS);
+    const delay = Math.min(QUOTA_BACKOFF_MAX_MS, REFRESH_RETRY_MS * 2 ** Math.max(0, this.refreshFails - 1));
+    this.refreshTimer = setTimeout(() => { this.refreshTimer = null; this.rotate(); if (!this.standby) this.retryRefresh(); }, backoff > 0 ? backoff : delay);
     this.refreshTimer.unref?.();
   }
 
@@ -295,7 +299,7 @@ export class LiveRouterSession extends EventEmitter {
   private setUp(up: boolean): void {
     if (this.up === up) return;
     this.up = up;
-    if (up) this.startPadTimer(); else this.stopPadTimer();
+    if (up) { this.refreshFails = 0; this.startPadTimer(); } else this.stopPadTimer();
     this.emit('state', { up, at: this.now() });
     this.emitSession(up ? 'up' : 'closed');
   }
@@ -303,7 +307,7 @@ export class LiveRouterSession extends EventEmitter {
   private emitSession(why: RouterSessionEvent['why']): void {
     if (!this.opts.spot) return;
     if (why !== 'closed') this.upGen = this.generation;
-    this.emit('session', { gen: this.upGen, at: this.now(), why } as RouterSessionEvent);
+    this.emitGuarded('session', { gen: this.upGen, at: this.now(), why }); // a throw on `closed` would skip the reconnect
   }
 
   private async connect(): Promise<void> {
@@ -402,6 +406,7 @@ export class LiveRouterSession extends EventEmitter {
       this.spokenTimer = setTimeout(() => { this.spokenTimer = null; this.dropSession('spoken-stuck'); }, SPOKEN_LIMIT_MS);
       this.spokenTimer.unref?.();
       this.emitToolTurn('hard');
+      this.hurried = true;
       if (this.rotateDue !== 'silent' && this.rotateDue !== 'version') this.rotateDue = 'spoke'; // a reason asked for keeps its retry
       this.rotate();
     }
@@ -410,7 +415,7 @@ export class LiveRouterSession extends EventEmitter {
       this.log('[Router] tool call cancelled');
       let withdrawn = false;
       for (const id of msg.toolCallCancellation.ids ?? []) {
-        if (this.noCalls.delete(id)) this.emitSpot('spotVoid', { gen: this.generation, id, at: this.now() } as SpotVoidEvent); // no answer event
+        if (this.noCalls.delete(id)) this.emitGuarded('spotVoid', { gen: this.generation, id, at: this.now() } as SpotVoidEvent); // no answer event
         else withdrawn = this.emittedCalls.delete(id) || withdrawn;
       }
       if (withdrawn) this.emitToolTurn('hard');
@@ -446,15 +451,15 @@ export class LiveRouterSession extends EventEmitter {
       const type = kind === 'question' ? oneOf(SPOT_TYPES, c?.args?.category) : undefined;
       const easy = c?.name === 'show_answer' ? typeof c.args?.text === 'string' && !!c.args.text.trim() : c?.name === 'hand_off' ? false : undefined;
       if (kind === 'no') this.noCalls.add(id);
-      this.emitSpot('spot', { gen, id, kind, ...(type ? { type } : {}), ...(easy === undefined ? {} : { easy }), at } as SpotEvent);
+      this.emitGuarded('spot', { gen, id, kind, ...(type ? { type } : {}), ...(easy === undefined ? {} : { easy }), at } as SpotEvent);
       try { this.opts.spot!.logAdvice({ gen, id, status: oneOf(STATUSES, c?.args?.status) ?? '-', relation: oneOf(RELATIONS, c?.args?.relation) ?? '-', at }); }
       catch (err: any) { this.log(`[Router] advice log failed: ${err?.message ?? err}`); }
       return kind === 'question';
     });
   }
 
-  /** A listener's throw must not cost the answer event of the same message. */
-  private emitSpot(name: 'spot' | 'spotVoid', e: SpotEvent | SpotVoidEvent): void {
+  /** A listener's throw must cost neither the answer event of the same message nor the reconnect after a close. */
+  private emitGuarded(name: 'spot' | 'spotVoid' | 'session', e: SpotEvent | SpotVoidEvent | RouterSessionEvent): void {
     try { this.emit(name, e); }
     catch (err: any) { this.log(`[Router] ${name} listener failed: ${err?.message ?? err}`); }
   }
@@ -502,7 +507,7 @@ export class LiveRouterSession extends EventEmitter {
       if (!sb.pollTimer) {
         sb.pollTimer = setInterval(() => this.maybeSwap(), SWAP_POLL_MS); sb.pollTimer.unref?.();
         const giveUp = this.liveV2 || sb.v2 ? 2 * SWAP_GIVE_UP_MS : SWAP_GIVE_UP_MS; // Version 2: as long again with Version 1's quiet
-        sb.forceTimer = setTimeout(() => { this.log('[Router] rotate skipped reason=busy'); this.standbyNotBefore = this.now() + SKIP_BACKOFF_MS; this.discardStandby(); this.retryRefresh(); }, giveUp); sb.forceTimer.unref?.();
+        sb.forceTimer = setTimeout(() => { if (this.hurried && (this.liveV2 || sb.v2)) return; this.log('[Router] rotate skipped reason=busy'); this.standbyNotBefore = this.now() + SKIP_BACKOFF_MS; this.discardStandby(); this.retryRefresh(); }, giveUp); sb.forceTimer.unref?.();
       }
       return;
     }
@@ -518,6 +523,7 @@ export class LiveRouterSession extends EventEmitter {
     if (!this.liveV2 && !sb.v2) return this.now() - this.lastLoudAt < SWAP_QUIET_MS;
     if (this.vad!.speaking()) return true;
     const now = this.now(), quiet = now - this.lastStopAt;
+    if (this.hurried) return quiet < SWAP_QUIET_MS; // no call of it to wait for, no split question it could hear whole
     if (quiet < (now - sb.readyAt! >= SWAP_GIVE_UP_MS ? SWAP_QUIET_MS : SPLIT_QUIET_MS)) return true;
     return quiet < UTTERANCE_WAIT_MS && this.lastCallAt - this.lastStopAt < CALL_AFTER_STOP_MS;
   }
@@ -537,7 +543,7 @@ export class LiveRouterSession extends EventEmitter {
     this.standby = null;
     this.session = sb.session; this.generation = sb.gen; // the old session's callbacks are stale from here
     this.liveV2 = sb.v2;
-    this.standbyQuotaFails = 0; this.standbyNotBefore = 0;
+    this.standbyQuotaFails = 0; this.standbyNotBefore = 0; this.refreshFails = 0;
     this.resetToolState();
     try { old?.close(); } catch { /* noop */ }
     // The pad timer is bound to a generation: restart it, keeping the audio-time bookkeeping.
@@ -556,6 +562,7 @@ export class LiveRouterSession extends EventEmitter {
     // The reconnect path's quota backoff: without it every later turn opens another socket on the key the ear also uses.
     if (quota) this.standbyNotBefore = this.now() + Math.min(QUOTA_BACKOFF_MAX_MS, QUOTA_BACKOFF_BASE_MS * 2 ** this.standbyQuotaFails++);
     this.discardStandby();
+    if (this.rotateDue === 'silent' || this.rotateDue === 'version') this.refreshFails++;
     this.retryRefresh();
   }
 
@@ -576,7 +583,7 @@ export class LiveRouterSession extends EventEmitter {
   private stopSpokenTimer(): void { if (this.spokenTimer) { clearTimeout(this.spokenTimer); this.spokenTimer = null; } }
 
   private resetToolState(): void {
-    this.stopSpokenTimer(); this.clearRefreshTimer(); this.spoken = null; this.turnsOnSession = 0; this.rotateDue = null; this.emittedCalls.clear(); this.noCalls.clear(); this.untranscribed = 'no';
+    this.stopSpokenTimer(); this.clearRefreshTimer(); this.spoken = null; this.turnsOnSession = 0; this.rotateDue = null; this.emittedCalls.clear(); this.noCalls.clear(); this.untranscribed = 'no'; this.hurried = false;
   }
 
   private onText(t: string): void {
