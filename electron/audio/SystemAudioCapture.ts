@@ -12,7 +12,7 @@ const { SystemAudioCapture: RustAudioCapture } = NativeModule || {};
  * collection) and are stopped after Stop, one per RELEASE_GAP_MS. Module-wide: any capture that starts puts it off.
  */
 const retired: any[] = [];
-const RELEASE_GAP_MS = 2000;
+const RELEASE_GAP_MS = 10_000;   // longer than the rest of endMeeting: at 2 s one was released inside Stop (5.2 s instead of 2.5 s, live 2026-12-24)
 let releaseTimer: NodeJS.Timeout | null = null;
 
 function releaseRetired(): void {
@@ -191,8 +191,7 @@ export class SystemAudioCapture extends EventEmitter {
      * Stop capturing
      */
     public stop(): void {
-        releaseRetired();   // the meeting is over (or a start() follows at once and puts it off)
-        if (!this.isRecording) return;
+        if (!this.isRecording) { releaseRetired(); return; }
 
         // Cancel pending sample-rate polls before nulling the monitor to prevent
         // stale timers from reading a null or re-created monitor on the next start().
@@ -209,6 +208,7 @@ export class SystemAudioCapture extends EventEmitter {
         // this.monitor = null;  // ← REMOVED — was causing Windows WASAPI device contention
 
         this.isRecording = false;
+        releaseRetired();   // the meeting is over (or a start() follows at once and puts it off); armed after the blocking stop above
         this.emit('stop');
     }
 

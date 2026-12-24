@@ -111,6 +111,20 @@ describe('SystemAudioCapture.restart', () => {
         expect(ended).toBe(1);
     });
 
+    it('does not release an old object inside Stop, however long the current one blocks', () => {
+        const s = setup();
+        s.capture.start();
+        s.capture.restart();
+        const [old, current] = native.instances;
+        current.stop = () => { vi.advanceTimersByTime(11_000); };   // a blocking native stop: every timer already armed is due after it
+        s.capture.stop();
+        expect(old.stops).toBe(0);
+        vi.advanceTimersByTime(9_000);   // the rest of endMeeting (mic stop, final transcript, save)
+        expect(old.stops).toBe(0);
+        vi.advanceTimersByTime(1_000);
+        expect(old.stops).toBe(1);
+    });
+
     it('stops the old objects only after Stop, one at a time with a gap, so their blocks do not add up', () => {
         const s = setup();
         s.capture.start();
@@ -121,9 +135,9 @@ describe('SystemAudioCapture.restart', () => {
         expect([a.stops, b.stops]).toEqual([0, 0]);
         s.capture.stop();
         expect([a.stops, b.stops, current.stops]).toEqual([0, 0, 1]);
-        vi.advanceTimersByTime(2000);
+        vi.advanceTimersByTime(10_000);
         expect([a.stops, b.stops]).toEqual([1, 0]);
-        vi.advanceTimersByTime(2000);
+        vi.advanceTimersByTime(10_000);
         expect([a.stops, b.stops]).toEqual([1, 1]);
     });
 
@@ -138,7 +152,7 @@ describe('SystemAudioCapture.restart', () => {
         vi.advanceTimersByTime(60_000);
         expect(old.stops).toBe(0);
         next.stop();
-        vi.advanceTimersByTime(2000);
+        vi.advanceTimersByTime(10_000);
         expect(old.stops).toBe(1);
     });
 });
