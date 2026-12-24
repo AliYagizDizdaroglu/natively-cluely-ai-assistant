@@ -292,6 +292,7 @@ import { readSwitches } from './archive/setupInfo'
 import { AudioDevices } from './audio/AudioDevices'
 import { waitAtMost } from './archive/waitAtMost'
 import { OutputFollow } from './audio/outputFollow'
+import { MicRecovery } from './audio/micRecovery'
 
 // Where interviews are archived: local only, never under OneDrive-synced Desktop/Documents. Null off Windows.
 const archiveRoot = (): string | null =>
@@ -1625,8 +1626,6 @@ export class AppState {
     // same selection if the cpal stream errors out mid-meeting.
     this._lastRequestedInputDeviceId = inputDeviceId || undefined;
     this._lastRequestedOutputDeviceId = outputDeviceId || undefined;
-    // Reset mic recovery counter for the new device choice.
-    this._micRecoveryAttempts = 0;
 
     // 1. System Audio (Output Capture)
     if (this.systemAudioCapture) {
@@ -1956,9 +1955,15 @@ export class AppState {
   // (USB unplug, device-format change, exclusive-mode steal) only logged to
   // stderr — JS never learned the mic stream had stopped producing samples
   // and the user's voice silently disappeared from the transcript.
-  private _micRecoveryInProgress = false;
-  private _micRecoveryAttempts = 0;
-  private _micRecoveryTimer: NodeJS.Timeout | null = null;
+  private micRecovery = new MicRecovery({
+    // Not outside a meeting, and not beside an audio test's own capture. reconfigureAudio runs only before arm().
+    blocked: () => !this.isMeetingActive || this._audioTestStarting || this.audioTestCapture !== null,
+    reopen: () => {
+      try { this.reopenMicrophone(); }
+      catch (err) { this.interviewArchive?.captureError('me', (err as Error)?.message ?? 'no microphone capture'); throw err; }
+    },
+    log: (line, err) => err === undefined ? console.warn(line) : console.warn(line, err),
+  });
   /** Last input device id passed to reconfigureAudio; used by mic recovery. */
   private _lastRequestedInputDeviceId: string | undefined = undefined;
   private _lastRequestedOutputDeviceId: string | undefined = undefined;
@@ -1966,62 +1971,43 @@ export class AppState {
   private setupMicRecoveryHandler(): void {
     if (!this.microphoneCapture) return;
 
-    this.microphoneCapture.on('error', async (err: Error) => {
+    this.microphoneCapture.on('data', () => this.micRecovery.chunk());
+    this.microphoneCapture.on('error', (err: Error) => {
       if (!this.isMeetingActive) return;
       this.interviewArchive?.captureError('me', err.message);
-
-      if (this._micRecoveryInProgress || this._micRecoveryAttempts >= 3) {
-        console.warn(
-          `[MicRecovery] Skipping recovery — already in progress or max attempts (${this._micRecoveryAttempts}/3) reached.`,
-        );
-        return;
-      }
-
-      this._micRecoveryInProgress = true;
-      this._micRecoveryAttempts++;
-      console.warn(
-        `[MicRecovery] MicrophoneCapture error — attempting recovery #${this._micRecoveryAttempts}: ${err.message}`,
-      );
-
-      try {
-        await new Promise<void>(resolve => {
-          this._micRecoveryTimer = setTimeout(resolve, 1500);
-        });
-        this._micRecoveryTimer = null;
-
-        // Tear down + recreate the mic only (don't touch the system-audio
-        // capture; cpal needs a fresh device handle after error).
-        if (this.microphoneCapture) {
-          this.microphoneCapture.destroy();
-          this.microphoneCapture = null;
-        }
-        this._micSttRateApplied = false;
-
-        try {
-          this.microphoneCapture = new MicrophoneCapture(this._lastRequestedInputDeviceId);
-        } catch (createErr) {
-          console.warn('[MicRecovery] Saved device unavailable on recovery, falling back to default.', createErr);
-          this.microphoneCapture = new MicrophoneCapture();
-        }
-
-        // Re-wire the listeners that reconfigureAudio normally sets up.
-        this.microphoneCapture.on('data', (chunk: Buffer) => {
-          // Mic audio not routed to STT — interviewer channel only
-          this.archiveAudio('me', chunk);
-        });
-        this.microphoneCapture.on('sample_rate_changed', () => { });
-        this.microphoneCapture.on('speech_ended', () => { });
-        this.setupMicRecoveryHandler(); // re-attach on the new instance
-        this.microphoneCapture.start();
-
-        this._micRecoveryAttempts = 0;
-        console.log('[MicRecovery] MicrophoneCapture restarted successfully.');
-      } catch (recoveryErr: any) {
-        console.error(`[MicRecovery] Recovery attempt #${this._micRecoveryAttempts} failed:`, recoveryErr);
-      } finally {
-        this._micRecoveryInProgress = false;
-      }
+      this.micRecovery.failed(err.message);
     });
+  }
+
+  /** A new mic capture in place of the dead one (saved device, else default); the system-audio capture is not touched. */
+  private reopenMicrophone(): void {
+    // Asked without a prompt: a retry every half minute must not raise one (macOS).
+    if (process.platform === 'darwin' && systemPreferences.getMediaAccessStatus('microphone') !== 'granted') {
+      throw new Error('microphone permission is not granted');
+    }
+    if (this.microphoneCapture) {
+      this.microphoneCapture.destroy();
+      this.microphoneCapture = null;
+    }
+    this._micSttRateApplied = false;
+
+    try {
+      this.microphoneCapture = new MicrophoneCapture(this._lastRequestedInputDeviceId);
+    } catch {
+      console.warn('[MicRecovery] Saved device unavailable on recovery, falling back to default.');
+      this.microphoneCapture = new MicrophoneCapture();
+    }
+
+    // Re-wire the listeners that reconfigureAudio normally sets up.
+    this.microphoneCapture.on('data', (chunk: Buffer) => {
+      // Mic audio not routed to STT — interviewer channel only
+      this.archiveAudio('me', chunk);
+    });
+    this.microphoneCapture.on('sample_rate_changed', () => { });
+    this.microphoneCapture.on('speech_ended', () => { });
+    this.interviewArchive?.markGap('me');   // pad the hole at the next chunk, also when it is under 2 s
+    this.setupMicRecoveryHandler(); // re-attach on the new instance
+    this.microphoneCapture.start();
   }
 
 
@@ -2119,6 +2105,7 @@ export class AppState {
   public async startMeeting(metadata?: any): Promise<void> {
     console.log('[Main] Starting Meeting...', metadata);
     this.outputFollow.disarm();   // armed again once this meeting's capture has started
+    this.micRecovery.disarm();
 
     // PR #173: Reset audio recovery state for fresh session
     this._systemAudioRecoveryInProgress = false;
@@ -2249,6 +2236,7 @@ export class AppState {
         }
 
         // Start Microphone
+        this.micRecovery.arm();   // before start(), which reports a failure by emitting 'error'
         this.microphoneCapture?.start();
         this.googleSTT_User?.start();
 
@@ -2757,6 +2745,7 @@ export class AppState {
     // late-arriving final transcripts get filtered out by isActive guards downstream
     // and the user sees their last words vanish.
     this.outputFollow.disarm();   // before the stop: a device report during the grace window must not restart it
+    this.micRecovery.disarm();
     this.systemAudioCapture?.stop();
     this.microphoneCapture?.stop();
     this.stopLiveRouter();
