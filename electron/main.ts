@@ -285,7 +285,7 @@ import { describeLocalLlamaAtStartup, llamaStartupCleanup, killLlamaSync, meetin
 import { describeQwenFallbackAtStartup, qwenMeetingStart, qwenMeetingEnd, qwenQuitRelease, qwenFallbackEnabled, qwenBreakerN } from './llm/qwenFallback'
 import { describeFollowUpParentAtStartup } from './llm/followUpParent'
 import { describeEarlierQuestionAtStartup } from './llm/earlierQuestion'
-import { InterviewArchive, preserveCrashLogs } from './archive/InterviewArchive'
+import { InterviewArchive, preserveCrashLogs, ArchiveStatus } from './archive/InterviewArchive'
 import { resolveArchiveMode, describeArchiveAtStartup } from './archive/archiveMode'
 import { readAppCommit, readDistBuiltAt, readHeadMovedAt } from './archive/appInfo'
 import { readSwitches } from './archive/setupInfo'
@@ -573,6 +573,7 @@ export class AppState {
         now: Date.now,
         openStream: f => fs.createWriteStream(f, { flags: 'a' }),
         setup: () => this.archiveSetup(),
+        onStatus: status => this.broadcast('archive-status', status),
       })
       if (mode.on) this.intelligenceManager.setMeetingLifecycleListener(this.interviewArchive)
     }
@@ -2615,6 +2616,10 @@ export class AppState {
       chunk,
       (track === 'interviewer' ? this.systemAudioCapture : this.microphoneCapture)?.getSampleRate() ?? 48000,
     )
+  }
+
+  public getArchiveStatus(): ArchiveStatus {
+    return this.interviewArchive?.status() ?? { state: 'off', detail: 'recording is not available here' }
   }
 
   private archiveDeviceNames: { inputs: string[]; outputs: string[] } | null = null   // listed once per run: a native call

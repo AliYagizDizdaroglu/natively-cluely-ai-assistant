@@ -853,6 +853,15 @@ contextBridge.exposeInMainWorld("electronAPI", {
   getDetectionEnabled: () => ipcRenderer.invoke("detection:get-enabled"),
   setSttEnabled: (enabled: boolean) => ipcRenderer.invoke("stt:set-enabled", enabled),
   getSttEnabled: () => ipcRenderer.invoke("stt:get-enabled"),
+  // ── Interview recorder state (the TopPill dot) ──
+  getArchiveStatus: () => ipcRenderer.invoke("archive:get-status"),
+  onArchiveStatus: (callback: (status: { state: 'off' | 'recording' | 'silent' | 'failed'; detail: string }) => void) => {
+    const subscription = (_: any, status: any) => callback(status)
+    ipcRenderer.on("archive-status", subscription)
+    return () => {
+      ipcRenderer.removeListener("archive-status", subscription)
+    }
+  },
   onLiveModeStatus: (callback: (data: { state: string; reason?: string }) => void) => {
     const subscription = (_: any, data: any) => callback(data)
     ipcRenderer.on("live-mode-status", subscription)

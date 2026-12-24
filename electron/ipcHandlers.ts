@@ -2517,6 +2517,10 @@ export function initializeIpcHandlers(appState: AppState): void {
     return { enabled: appState.getSttEnabled() };
   });
 
+  safeHandle("archive:get-status", async () => {
+    return appState.getArchiveStatus();
+  });
+
   safeHandle("generate-clarify", async () => {
     const releaseQueue = appState.holdAnswerQueueForTyped();   // review m4: a manual mode aborts the hands-free answer, so it holds the queue like a typed question
     try {

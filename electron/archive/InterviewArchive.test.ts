@@ -4,7 +4,7 @@ import os from 'os';
 import path from 'path';
 import zlib from 'zlib';
 import { EventEmitter } from 'events';
-import { InterviewArchive, ExportRows, InterviewArchiveDeps, preserveCrashLogs } from './InterviewArchive';
+import { InterviewArchive, ExportRows, InterviewArchiveDeps, preserveCrashLogs, ArchiveStatus } from './InterviewArchive';
 import { capturePrompt, setPromptArchiveSink } from '../llm/promptCapture';
 
 // Everything runs in temp dirs with injected paths; real fs streams; a fake clock drives the audio timeline.
@@ -1106,5 +1106,90 @@ describe('the manifest records the setup (H4)', () => {
         b.saved('A');
         await b.whenIdle();
         expect(manifestOf(env2.root, finals(env2.root)[0]).setup).toEqual({ error: 'boom' });
+    });
+});
+
+describe('what the user is told about the recording (L2)', () => {
+    const setup = (over: Partial<InterviewArchiveDeps> = {}) => {
+        const env = mkEnv();
+        const seen: ArchiveStatus[] = [];
+        const a = env.make({ onStatus: (s) => seen.push(s), ...over });
+        return { env, a, seen };
+    };
+    const now = (a: InterviewArchive) => { a.refreshStatus(); return a.status(); };
+
+    it('recording only when real sound arrives on both tracks; a quiet or stalled track is said, not failed', async () => {
+        const { env, a, seen } = setup();
+        expect(a.status().state).toBe('off');
+        a.started('A', START);
+        expect(seen.at(-1)).toEqual({ state: 'silent', detail: 'no sound from the interviewer yet; no sound from you yet' });
+        feedKeepalive(a, env, 2);
+        expect(now(a).state).toBe('silent'); // bytes arrive, but no sound yet
+        feed(a, env, 1, { me: false });
+        expect(now(a)).toEqual({ state: 'silent', detail: 'no sound from you yet' });
+        feed(a, env, 1);
+        expect(now(a)).toEqual({ state: 'recording', detail: 'recording both sides' });
+        feedKeepalive(a, env, 130);
+        expect(now(a)).toEqual({ state: 'silent', detail: 'no sound from the interviewer for over 2 min; no sound from you for over 2 min' });
+        feed(a, env, 1);
+        env.clock.t += 20_000;
+        feed(a, env, 1, { interviewer: false });
+        expect(now(a)).toEqual({ state: 'silent', detail: 'no audio arriving from the interviewer' });
+        a.stopped('A', env.clock.t - START);
+        expect(seen.at(-1)!.state).toBe('off');
+        a.saved('A');
+        await a.whenIdle();
+    });
+
+    it('a start that fails is retried at the 60 s tick, logged once, and then records from the meeting\'s start', async () => {
+        const { env, a, seen } = setup();
+        fs.writeFileSync(env.root, 'I am a file');
+        a.started('A', START);
+        expect(seen.at(-1)!.state).toBe('failed');
+        expect(a.hasCheckpointTimer).toBe(true);
+        env.clock.t += 60_000;
+        await a.checkpoint();
+        expect(errors.filter((e) => e.includes('step=start'))).toHaveLength(1);
+        fs.rmSync(env.root);
+        env.clock.t += 60_000;
+        await a.checkpoint();
+        expect(seen.at(-1)!.state).toBe('silent');
+        feed(a, env, 2);
+        expect(now(a).state).toBe('recording');
+        a.stopped('A', env.clock.t - START);
+        a.saved('A');
+        await a.whenIdle();
+        expectWav(path.join(env.root, finals(env.root)[0], 'audio', 'me.wav'), 122);
+    });
+
+    it('a stopped meeting whose start failed is not retried', async () => {
+        const { env, a, seen } = setup();
+        fs.writeFileSync(env.root, 'I am a file');
+        a.started('A', START);
+        a.stopped('A', 1000);
+        expect(seen.at(-1)!.state).toBe('off');
+        expect(a.hasCheckpointTimer).toBe(false);
+        fs.rmSync(env.root);
+        await a.checkpoint();
+        expect(fs.existsSync(env.root)).toBe(false);
+    });
+
+    it('a write error is failed; a throwing listener harms nothing; recording off stays off', async () => {
+        vi.spyOn(console, 'error').mockImplementation((...x) => { errors.push(x.map(String).join(' ')); });
+        const { env, a } = setup({ openStream: () => { throw new Error('ENOSPC'); } });
+        a.started('A', START);
+        feed(a, env, 1);
+        expect(now(a)).toEqual({ state: 'failed', detail: 'the interviewer track stopped recording; your track stopped recording' });
+        a.quitting('A');
+        await a.whenIdle();
+
+        const t = setup({ onStatus: () => { throw new Error('window gone'); } });
+        expect(() => { t.a.started('A', START); feed(t.a, t.env, 1); t.a.refreshStatus(); t.a.stopped('A', 1000); }).not.toThrow();
+        await t.a.whenIdle();
+
+        const off = setup({ recording: false });
+        off.a.started('A', START);
+        expect(off.a.status().state).toBe('off');
+        expect(off.seen).toEqual([]);
     });
 });

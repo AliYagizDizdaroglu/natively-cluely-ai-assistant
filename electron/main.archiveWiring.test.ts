@@ -20,3 +20,17 @@ describe('main.ts: interview recorder wiring', () => {
         expect(src).toContain('this._lastRequestedOutputDeviceId = outputDeviceId || undefined;');
     });
 });
+
+describe('the recording state reaches the overlay', () => {
+    const read = (f: string) => fs.readFileSync(path.join(__dirname, f), 'utf8');
+    it('main broadcasts changes and answers a renderer that (re)loads', () => {
+        expect(src).toContain("onStatus: status => this.broadcast('archive-status', status)");
+        expect(read('ipcHandlers.ts')).toContain('safeHandle("archive:get-status"');
+        const preload = read('preload.ts');
+        expect(preload).toContain('ipcRenderer.invoke("archive:get-status")');
+        expect(preload).toContain('ipcRenderer.on("archive-status"');
+    });
+    it('the dot is in the TopPill', () => {
+        expect(read('../src/components/ui/TopPill.tsx')).toContain('<ArchiveDot />');
+    });
+});

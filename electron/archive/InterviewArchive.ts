@@ -17,6 +17,10 @@ import {
 // every entry point is guarded, nothing is awaited on the audio or prompt path.
 
 const CHECKPOINT_MS = 60_000;
+const STATUS_MS = 2000;
+const STALL_MS = 15_000;       // keepalives come every 100 ms: nothing for this long is no audio at all
+const QUIET_MS = 120_000;      // one side can easily talk for a minute; two minutes without a sound is worth saying
+const WHO: Record<Track, string> = { interviewer: 'the interviewer', me: 'you' };
 const MIN_REAL_SEC_TO_KEEP = 30; // D10: a meeting with no lines and no answers is kept only with this much real audio
 const RENAME_RETRY_MS = [200, 400, 800];
 // Same cap as an audio track: 8 MiB queued means the disk has stopped (prompts are ~32 MB/h, so this is minutes of backlog).
@@ -32,6 +36,9 @@ export type ExportRows =
     | { ok: true; meeting: any; transcripts: any[]; interactions: any[] }
     | { ok: false; reason: string };
 
+/** What the overlay's dot shows. "recording" means sound is really arriving on both tracks, not merely "started". */
+export interface ArchiveStatus { state: 'off' | 'recording' | 'silent' | 'failed'; detail: string }
+
 export interface InterviewArchiveDeps {
     root: string;
     recording: boolean;
@@ -45,6 +52,8 @@ export interface InterviewArchiveDeps {
     /** The run's setup (switches, models, devices) for the manifest; read at the start, each checkpoint and the close. */
     setup?(): Record<string, unknown>;
     openStream(file: string): TrackStream;
+    /** Called when status() changes. */
+    onStatus?(status: ArchiveStatus): void;
     /** Test hook: called after each archive-job step; a throw aborts the job (simulates a kill). */
     onStep?(meetingId: string, step: string): void;
 }
@@ -194,6 +203,9 @@ export class InterviewArchive implements MeetingLifecycleListener {
     private readonly sessionHeader: string | null;
     readonly ownedThisProcess = new Set<string>();
     private readonly failedStarts = new Set<string>();
+    private pendingStart: { id: string; startMs: number; splitFrom: string | null; diagOffset: number } | null = null;
+    private statusTimer: ReturnType<typeof setInterval> | null = null;
+    private lastStatus = JSON.stringify({ state: 'off', detail: 'no meeting is being recorded' });
 
     constructor(private readonly deps: InterviewArchiveDeps) {
         this.sessionHeader = deps.debugLogPath ? firstLine(deps.debugLogPath) : null;
@@ -225,6 +237,64 @@ export class InterviewArchive implements MeetingLifecycleListener {
         return p;
     }
 
+    // ---------------------------------------------------------------- status
+
+    status(): ArchiveStatus {
+        if (!this.deps.recording) return { state: 'off', detail: `recording is off (${this.deps.modeReason})` };
+        const r = this.open;
+        if (!r) {
+            return this.pendingStart
+                ? { state: 'failed', detail: 'not recording: it could not start, trying again every minute' }
+                : { state: 'off', detail: 'no meeting is being recorded' };
+        }
+        const broken = TRACKS.filter((t) => r.tracks[t].stats().error !== null)
+            .map((t) => `${t === 'me' ? 'your' : "the interviewer"} track stopped recording`);
+        if (r.promptFailed) broken.push('the prompts are not being saved');
+        if (broken.length) return { state: 'failed', detail: broken.join('; ') };
+        const now = this.deps.now();
+        const quiet: string[] = [];
+        for (const t of TRACKS) {
+            const { lastAtMs, lastRealAtMs } = r.tracks[t];
+            if (lastRealAtMs === null) quiet.push(`no sound from ${WHO[t]} yet`);
+            else if (now - lastAtMs > STALL_MS) quiet.push(`no audio arriving from ${WHO[t]}`);
+            else if (now - lastRealAtMs > QUIET_MS) quiet.push(`no sound from ${WHO[t]} for over 2 min`);
+        }
+        return quiet.length ? { state: 'silent', detail: quiet.join('; ') } : { state: 'recording', detail: 'recording both sides' };
+    }
+
+    /** Tells the listener when the status changed. Never on the audio path; never throws. */
+    refreshStatus(): void {
+        try {
+            const status = this.status();
+            const key = JSON.stringify(status);
+            if (key === this.lastStatus) return;
+            this.lastStatus = key;
+            console.log(`[Archive] state meeting=${this.open?.id ?? this.pendingStart?.id ?? '-'} state=${status.state} detail=${status.detail}`);
+            this.deps.onStatus?.(status);
+        } catch (err) {
+            console.warn(`[Archive] WARNING status not sent: ${errMsg(err)}`);
+        }
+    }
+
+    private ensureTimers(): void {
+        if (!this.checkpointTimer) {
+            this.checkpointTimer = setInterval(() => { void this.checkpoint(); }, CHECKPOINT_MS);
+            this.checkpointTimer.unref?.();
+        }
+        if (!this.statusTimer) {
+            this.statusTimer = setInterval(() => this.refreshStatus(), STATUS_MS);
+            this.statusTimer.unref?.();
+        }
+    }
+
+    /** The meeting ended: a start that never worked is not retried. */
+    private dropPendingStart(meetingId: string): void {
+        if (this.pendingStart?.id !== meetingId) return;
+        this.pendingStart = null;
+        if (!this.open) this.stopTimerAndSink();
+        this.refreshStatus();
+    }
+
     // ---------------------------------------------------------------- recording
 
     started(meetingId: string, startMs: number): void {
@@ -233,6 +303,8 @@ export class InterviewArchive implements MeetingLifecycleListener {
 
     private startRecording(id: string, startMs: number, splitFromArg: string | null): void {
         if (!this.deps.recording) return;
+        const retry = this.pendingStart?.id === id ? this.pendingStart : null;
+        this.pendingStart = null;
         let splitFrom = splitFromArg;
         try {
             // startAutosave is idempotent, so this should not happen; if it does, the old meeting ends here as a split.
@@ -244,8 +316,8 @@ export class InterviewArchive implements MeetingLifecycleListener {
             }
             const dir = this.stagingDir(id);
             fs.mkdirSync(path.join(dir, 'audio'), { recursive: true });
-            let diagOffset = 0;
-            try { diagOffset = fs.statSync(this.deps.diagLogPath).size; } catch { /* no diag log yet: slice from 0 */ }
+            let diagOffset = retry?.diagOffset ?? 0;
+            if (!retry) try { diagOffset = fs.statSync(this.deps.diagLogPath).size; } catch { /* no diag log yet: slice from 0 */ }
             const meta: any = {
                 schema: 1, meetingId: id, startTimeMs: startMs, sessionHeader: this.sessionHeader, modeReason: this.deps.modeReason,
                 appCommit: this.deps.appInfo.commit, distBuiltAt: this.deps.appInfo.distBuiltAt, diagOffset,
@@ -263,17 +335,19 @@ export class InterviewArchive implements MeetingLifecycleListener {
             this.failedStarts.delete(id);
             this.ownedThisProcess.add(id);
             setPromptArchiveSink((line) => this.capturePromptLine(line));
-            if (!this.checkpointTimer) {
-                this.checkpointTimer = setInterval(() => { void this.checkpoint(); }, CHECKPOINT_MS);
-                this.checkpointTimer.unref?.();
-            }
+            this.ensureTimers();
             console.log(`[Archive] recording meeting=${id} dir=${dir}`);
         } catch (err) {
             this.open = null;
-            this.stopTimerAndSink();
+            setPromptArchiveSink(null);
+            if (!retry) this.logFailed(id, 'start', errMsg(err)); // once, not at every retry
             this.failedStarts.add(id);
-            this.logFailed(id, 'start', errMsg(err));
+            let diagOffset = retry?.diagOffset ?? 0;
+            if (!retry) try { diagOffset = fs.statSync(this.deps.diagLogPath).size; } catch { /* as above */ }
+            this.pendingStart = { id, startMs, splitFrom, diagOffset };
+            this.ensureTimers(); // the 60 s tick retries
         }
+        this.refreshStatus();
     }
 
     private readSetup(): Record<string, unknown> | null {
@@ -283,6 +357,8 @@ export class InterviewArchive implements MeetingLifecycleListener {
     private stopTimerAndSink(): void {
         if (this.checkpointTimer) clearInterval(this.checkpointTimer);
         this.checkpointTimer = null;
+        if (this.statusTimer) clearInterval(this.statusTimer);
+        this.statusTimer = null;
         setPromptArchiveSink(null);
     }
 
@@ -360,6 +436,8 @@ export class InterviewArchive implements MeetingLifecycleListener {
 
     async checkpoint(): Promise<void> {
         const r = this.open;
+        const p = this.pendingStart;
+        if (!r && p) this.startRecording(p.id, p.startMs, p.splitFrom);
         if (!r || r.checkpointRunning) return;
         r.checkpointRunning = true;
         try {
@@ -414,6 +492,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
         const r = this.open;
         this.open = null;
         this.stopTimerAndSink();
+        this.refreshStatus();
         return r;
     }
 
@@ -428,6 +507,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
         const r = this.open;
         if (!r && this.failedStarts.has(oldMeetingId)) {
             // The first half never started recording (transient mkdir failure): do not lose the second half too.
+            this.pendingStart = null;
             this.startRecording(newMeetingId, newStartMs, null);
             return;
         }
@@ -441,6 +521,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
     }
 
     stopped(meetingId: string, durationMs: number): void {
+        this.dropPendingStart(meetingId);
         const r = this.open;
         if (!r || r.id !== meetingId) return;
         try {
@@ -452,6 +533,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
     }
 
     discarded(meetingId: string): void {
+        this.dropPendingStart(meetingId);
         const r = this.open;
         if (!r || r.id !== meetingId) return;
         try {
@@ -469,6 +551,7 @@ export class InterviewArchive implements MeetingLifecycleListener {
     }
 
     quitting(meetingId: string): void {
+        this.dropPendingStart(meetingId);
         const r = this.open;
         if (!r || r.id !== meetingId) return;
         try {

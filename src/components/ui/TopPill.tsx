@@ -6,6 +6,7 @@ import { FadeToggle } from "./FadeToggle";
 import { LiveModeToggle } from "./LiveModeToggle";
 import { DetectionToggle } from "./DetectionToggle";
 import { SttToggle } from "./SttToggle";
+import { ArchiveDot } from "./ArchiveDot";
 
 interface TopPillProps {
     expanded: boolean;
@@ -36,7 +37,8 @@ export default function TopPill({
         "
                 style={appearance.pillStyle}
             >
-                {/* LOGO BUTTON */}
+                {/* LOGO BUTTON, with the interview recorder's dot on its corner */}
+                <div className="relative flex">
                 <button
                     onClick={onLogoClick}
                     className={`
@@ -58,6 +60,8 @@ export default function TopPill({
                         onDragStart={(e) => e.preventDefault()}
                     />
                 </button>
+                <ArchiveDot />
+                </div>
 
                 {/* CONTEXT TOGGLE — gates Resume + JD injection */}
                 <ContextToggle appearance={appearance} />
