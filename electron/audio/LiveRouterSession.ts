@@ -36,7 +36,7 @@ const ROUTER4_V2_TOOLS = [{ functionDeclarations: [
   { name: 'not_a_question', description: 'Use it when what you heard is not a question or a task for the candidate.', parameters: { type: 'OBJECT', properties: NOTE_PARAMS } },
 ] }];
 
-/** One per tool call of a Version 2 session. `gen` = the session that heard it (see RouterSessionEvent). */
+/** One per tool call of a Version 2 session, and one (`spoken-<seq>`, a question) when it speaks instead. `gen` = the session that heard it (see RouterSessionEvent). */
 export interface SpotEvent { gen: number; id: string; kind: 'question' | 'no'; type?: (typeof SPOT_TYPES)[number]; easy?: boolean; at: number }
 /** The model withdrew a "no": it must not count. */
 export interface SpotVoidEvent { gen: number; id: string; at: number }
@@ -84,7 +84,7 @@ const CALL_AFTER_STOP_MS = 800;    // an earlier call belongs to what was said b
 const SPLIT_QUIET_MS = 5000;       // both halves of a split question to one session: their gaps were 1.2-4.0 s (split-1224). After SWAP_GIVE_UP_MS without such a quiet, SWAP_QUIET_MS is enough
 const REFRESH_RETRY_MS = 5000;     // a refresh asked by reason that failed: tried again after this, doubling with each failure up to 60 s, or when the back-off ends
 
-type RotateReason = 'count' | 'spoke' | 'silent' | 'version';
+type RotateReason = 'count' | 'spoke' | 'silent' | 'version' | 'spoken'; // 'spoke' = Version 1, 'spoken' = Version 2
 /** The session being opened beside the live one. Ready = `session` and `setupMs` both set. */
 interface Standby { gen: number; v2: boolean; session: LiveSessionLike | null; setupMs: number | null; readyAt: number | null; startedAt: number; reason: RotateReason; setupTimer: NodeJS.Timeout | null; pollTimer: NodeJS.Timeout | null; forceTimer: NodeJS.Timeout | null }
 
@@ -148,6 +148,7 @@ export class LiveRouterSession extends EventEmitter {
   private lastCallAt = -Infinity;
   private noCalls = new Set<string>();           // ids of this session's "no" calls, for a cancellation
   private unnamedCalls = 0;
+  private lastQuestionAt = -Infinity;            // the last call spotted as a question
   private refreshTimer: NodeJS.Timeout | null = null; // the one retry of a refresh asked by reason
   private refreshFails = 0;                      // failed new sessions of such a refresh since a session last came up
   private hurried = false;                       // the live session speaks or is deaf: it hears nothing worth waiting for
@@ -211,21 +212,26 @@ export class LiveRouterSession extends EventEmitter {
     this.context = null; // cached once per meeting (spec 4.1a); the next meeting rebuilds it
   }
 
-  /** Version 2: opens a new session beside the live one (`silent` = it stopped calling; `version` = the switch changed). */
-  refresh(reason: 'silent' | 'version'): void {
+  /** Version 2: opens a new session beside the live one (`silent` = it stopped calling; `version` = the switch changed; `spoken` = it speaks, asked by this class). */
+  refresh(reason: 'silent' | 'version' | 'spoken'): void {
     if (!this.opts.spot || this.stopping || !this.up) return; // not up: the session to come is new anyway
     if (reason === 'version' && this.standby && this.standby.v2 !== this.wantV2()) this.discardStandby();
     this.clearRefreshTimer();
     if (reason === 'silent') this.hurried = true;
     this.rotateDue = reason;
+    if (reason === 'spoken' && this.standby) this.standby.reason = reason; // one is on its way: it is this refresh now
     this.rotate();
     if (!this.standby) this.retryRefresh();
+    else if (reason === 'spoken') this.maybeSwap();
   }
 
-  /** A session that stopped calling has nothing else that would try again. Only for the two reasons refresh() sets. */
+  /** A refresh that was asked for, not the count: it is retried. */
+  private byReason(): boolean { return this.rotateDue === 'silent' || this.rotateDue === 'version' || this.rotateDue === 'spoken'; }
+
+  /** A session that stopped calling has nothing else that would try again. Only for the reasons refresh() sets. */
   private retryRefresh(): void {
     this.clearRefreshTimer();
-    if (this.rotateDue !== 'silent' && this.rotateDue !== 'version') return;
+    if (!this.byReason()) return;
     const backoff = this.standbyNotBefore - this.now();
     const delay = Math.min(QUOTA_BACKOFF_MAX_MS, REFRESH_RETRY_MS * 2 ** Math.max(0, this.refreshFails - 1));
     this.refreshTimer = setTimeout(() => { this.refreshTimer = null; this.rotate(); if (!this.standby) this.retryRefresh(); }, backoff > 0 ? backoff : delay);
@@ -238,7 +244,7 @@ export class LiveRouterSession extends EventEmitter {
 
   private resetHearing(): void {
     this.vad = this.opts.spot ? createEnergyVad({ sampleRate: SAMPLES_PER_MS * 1000 }) : null;
-    this.lastStopAt = -Infinity; this.lastCallAt = -Infinity;
+    this.lastStopAt = -Infinity; this.lastCallAt = -Infinity; this.lastQuestionAt = -Infinity;
   }
 
   /** The detector runs whether or not a session is up, so its noise floor and last stop stay current. */
@@ -400,15 +406,16 @@ export class LiveRouterSession extends EventEmitter {
   private handleToolMessage(msg: any): void {
     const sc = msg?.serverContent;
     // Speech is never shown: its first piece is one "hard" turn, and the session is replaced.
+    let spokeOn: number | null = null; // Version 2: the generation that started to speak in this message
     if (sc?.outputTranscription?.text && this.spoken === null) {
       const seq = this.spoken = this.seq + 1;
       this.log(`[Router] spoke in tool mode seq=${seq}`);
       this.spokenTimer = setTimeout(() => { this.spokenTimer = null; this.dropSession('spoken-stuck'); }, SPOKEN_LIMIT_MS);
       this.spokenTimer.unref?.();
+      if (this.liveV2) { this.spotSpoken(seq); spokeOn = this.generation; }
       this.emitToolTurn('hard');
       this.hurried = true;
-      if (this.rotateDue !== 'silent' && this.rotateDue !== 'version') this.rotateDue = 'spoke'; // a reason asked for keeps its retry
-      this.rotate();
+      if (!this.liveV2) { if (!this.byReason()) this.rotateDue = 'spoke'; this.rotate(); } // a reason asked for keeps its retry
     }
     // A cancelled call's turn is out already: a "hard" one after it wins if the dispatch has not happened.
     if (msg?.toolCallCancellation) {
@@ -440,6 +447,16 @@ export class LiveRouterSession extends EventEmitter {
     }
     // generationComplete is not the end: transcription can still follow it.
     if ((sc?.turnComplete || sc?.interrupted) && this.spoken !== null) { this.spoken = null; this.stopSpokenTimer(); this.maybeSwap(); }
+    // Last, so that nothing else in this message is read as the new session's.
+    if (spokeOn === this.generation) this.refresh('spoken');
+  }
+
+  /** It spoke instead of calling: that is a question for the spotter, unless a call already said so since the last voice stop. */
+  private spotSpoken(seq: number): void {
+    if (this.lastQuestionAt > -Infinity && this.lastQuestionAt >= this.lastStopAt) return;
+    const gen = this.generation, at = this.now(), id = `spoken-${seq}`;
+    this.log(`[Router] spot spoken gen=${gen} id=${id} at=${at}`);
+    this.emitGuarded('spot', { gen, id, kind: 'question', easy: false, at });
   }
 
   /** One `spot` event per call, its notes to the log writer; returns the calls that are questions. A malformed call is one. */
@@ -450,7 +467,7 @@ export class LiveRouterSession extends EventEmitter {
       const kind = c?.name === 'not_a_question' ? 'no' : 'question';
       const type = kind === 'question' ? oneOf(SPOT_TYPES, c?.args?.category) : undefined;
       const easy = c?.name === 'show_answer' ? typeof c.args?.text === 'string' && !!c.args.text.trim() : c?.name === 'hand_off' ? false : undefined;
-      if (kind === 'no') this.noCalls.add(id);
+      if (kind === 'no') this.noCalls.add(id); else this.lastQuestionAt = at;
       this.emitGuarded('spot', { gen, id, kind, ...(type ? { type } : {}), ...(easy === undefined ? {} : { easy }), at } as SpotEvent);
       try { this.opts.spot!.logAdvice({ gen, id, status: oneOf(STATUSES, c?.args?.status) ?? '-', relation: oneOf(RELATIONS, c?.args?.relation) ?? '-', at }); }
       catch (err: any) { this.log(`[Router] advice log failed: ${err?.message ?? err}`); }
@@ -503,7 +520,10 @@ export class LiveRouterSession extends EventEmitter {
     const sb = this.standby;
     if (!sb?.session || sb.setupMs === null) return;
     sb.readyAt ??= this.now();
-    if (this.spoken !== null || this.inputBusy(sb)) {
+    // Version 2: a speaking session ignores its input, so nothing is cut by leaving it. The first standby asked for that
+    // reason is taken at once even if the turn has ended; a retry comes later, when the old session hears again.
+    const atOnce = this.liveV2 && (this.spoken !== null || (sb.reason === 'spoken' && this.refreshFails === 0));
+    if (!atOnce && (this.spoken !== null || this.inputBusy(sb))) {
       if (!sb.pollTimer) {
         sb.pollTimer = setInterval(() => this.maybeSwap(), SWAP_POLL_MS); sb.pollTimer.unref?.();
         const giveUp = this.liveV2 || sb.v2 ? 2 * SWAP_GIVE_UP_MS : SWAP_GIVE_UP_MS; // Version 2: as long again with Version 1's quiet
@@ -562,7 +582,7 @@ export class LiveRouterSession extends EventEmitter {
     // The reconnect path's quota backoff: without it every later turn opens another socket on the key the ear also uses.
     if (quota) this.standbyNotBefore = this.now() + Math.min(QUOTA_BACKOFF_MAX_MS, QUOTA_BACKOFF_BASE_MS * 2 ** this.standbyQuotaFails++);
     this.discardStandby();
-    if (this.rotateDue === 'silent' || this.rotateDue === 'version') this.refreshFails++;
+    if (this.byReason()) this.refreshFails++;
     this.retryRefresh();
   }
 

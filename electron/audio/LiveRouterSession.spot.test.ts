@@ -155,11 +155,11 @@ describe('spot events', () => {
     h.s.stop();
   });
 
-  it('nothing is spotted inside a spoken turn', async () => {
+  it('no call is spotted inside a spoken turn', async () => {
     const h = await started();
     h.msg(0, { serverContent: { outputTranscription: { text: 'Well' } } });
     h.call(0, hand('a'));
-    expect(h.spots).toEqual([]);
+    expect(h.spots.map((e) => e.id)).toEqual(['spoken-1']);
     h.s.stop();
   });
 
@@ -557,16 +557,14 @@ describe('a session replaced because it speaks or is deaf: 2 s of quiet, and nev
   const calls = (h: ReturnType<typeof harness>) => { for (const id of ['1', '2', '3', '4', '5']) h.call(0, no(id)); };
   const cases: [string, (h: ReturnType<typeof harness>) => unknown][] = [
     ['deaf', (h) => h.s.refresh('silent')],
-    ['it speaks', spoke],
-    ['it speaks while an ordinary refresh waits', async (h) => { calls(h); await flush(); spoke(h); }],
-    ['it speaks while a version refresh waits', async (h) => { h.s.refresh('version'); await flush(); spoke(h); }],
     ['found deaf while an ordinary refresh waits', async (h) => { calls(h); await flush(); h.s.refresh('silent'); }],
+    ['it spoke and the first new session failed', async (h) => { spoke(h); await flush(); h.close(1); await h.feed(5000, loud); }],
   ];
   async function waiting(why: (h: ReturnType<typeof harness>) => unknown) {
     const h = await started();
     await h.feed(1000, loud);
     await why(h); await flush();
-    h.up(1);
+    h.up(h.conns.length - 1);
     return h;
   }
 
@@ -582,14 +580,14 @@ describe('a session replaced because it speaks or is deaf: 2 s of quiet, and nev
   it.each(cases)('%s: not skipped at 40 s of speech, and swaps at the first 2 s of quiet', async (_n, why) => {
     const h = await waiting(why);
     await h.feed(60_000, loud);
-    expect([h.conns[0].closed, h.conns[1].closed]).toEqual([0, 0]);
+    expect([h.conns[0].closed, h.conns.at(-1).closed]).toEqual([0, 0]);
     await h.feed(2000, zero);
     expect(h.conns[0].closed).toBe(1);
     h.s.stop();
   });
 
   it('the next session is an ordinary one again: 5 s', async () => {
-    const h = await waiting(spoke);
+    const h = await waiting((x) => x.s.refresh('silent'));
     await h.feed(2000, zero);
     await h.feed(1000, loud);
     for (const id of ['a', 'b', 'c', 'd', 'e']) h.call(1, no(id));
@@ -599,6 +597,151 @@ describe('a session replaced because it speaks or is deaf: 2 s of quiet, and nev
     expect(h.conns[1].closed).toBe(0);
     await h.feed(100, zero);
     expect(h.conns[1].closed).toBe(1);
+    h.s.stop();
+  });
+});
+
+describe('a session that speaks: the speech is spotted as a question', () => {
+  const speak = (h: ReturnType<typeof harness>, i = 0, text = 'secret words') => h.msg(i, { serverContent: { outputTranscription: { text } } });
+
+  it('one spot per spoken turn, before its "hard" answer event, with a log line of ids and times', async () => {
+    const h = await started();
+    const order: string[] = [];
+    h.s.on('spot', () => order.push('spot'));
+    h.s.on('turn', () => order.push('turn'));
+    h.clock.t = 3000;
+    speak(h); speak(h);
+    expect(h.spots).toStrictEqual([{ gen: 1, id: 'spoken-1', kind: 'question', easy: false, at: 3000 }]);
+    expect(order).toEqual(['spot', 'turn']);
+    expect(h.logs).toContain('[Router] spot spoken gen=1 id=spoken-1 at=3000');
+    expect(h.logs.join()).not.toContain('secret');
+    expect(h.advice).toEqual([]);
+    h.s.stop();
+  });
+
+  it.each([
+    ['a question call since the last voice stop', hand('a'), ['a']],
+    ['a "no" since the last voice stop', no('a'), ['a', 'spoken-1']],
+  ])('after %s', async (_n, c, ids) => {
+    const h = await started();
+    await h.feed(1000, loud); await h.feed(1100, zero);
+    h.call(0, c);
+    speak(h);
+    expect(h.spots.map((e) => e.id)).toEqual(ids);
+    h.s.stop();
+  });
+
+  it('a question call from before the last voice stop does not count', async () => {
+    const h = await started();
+    h.call(0, hand('a'));
+    await h.feed(1000, loud); await h.feed(1000, zero);
+    speak(h);
+    expect(h.spots.map((e) => e.id)).toEqual(['a', 'spoken-2']);
+    h.s.stop();
+  });
+
+  it('a second spoken turn gets its own', async () => {
+    const h = await started();
+    speak(h); h.msg(0, { serverContent: { turnComplete: true } }); speak(h);
+    expect(h.spots.map((e) => e.id)).toEqual(['spoken-1', 'spoken-2']);
+    h.s.stop();
+  });
+
+  it.each([['spot absent', { spot: false }], ['not enabled', { enabled: () => false }]])('%s: no spot, and the swap still waits for the turn to end', async (_n, o) => {
+    const h = await started(o);
+    speak(h); await flush();
+    h.up(1);
+    expect([h.spots.length, h.conns[0].closed]).toEqual([0, 0]);
+    h.msg(0, { serverContent: { turnComplete: true } });
+    expect(h.conns[0].closed).toBe(1);
+    h.s.stop();
+  });
+});
+
+describe('a session that speaks: replaced at once', () => {
+  const speak = (h: ReturnType<typeof harness>, i = 0) => h.msg(i, { serverContent: { outputTranscription: { text: 'Well' } } });
+  const turnEnd = (h: ReturnType<typeof harness>) => h.msg(0, { serverContent: { turnComplete: true } });
+  const fiveCalls = (h: ReturnType<typeof harness>) => { for (const id of ['1', '2', '3', '4', '5']) h.call(0, no(id)); };
+
+  it('opens a new session and swaps as soon as it is ready, during speech and before the turn ends', async () => {
+    const h = await started();
+    await h.feed(1000, loud);
+    speak(h); await flush();
+    expect(h.conns.length).toBe(2);
+    h.up(1);
+    expect(h.conns[0].closed).toBe(1);
+    expect(h.sessions.at(-1)).toMatchObject({ gen: 2, why: 'swap' });
+    expect(h.logs).toContain('[Router] rotate reason=spoken setup_ms=0');
+    h.call(1, hand('b'));
+    expect(h.spots.at(-1)).toMatchObject({ id: 'b', gen: 2 });
+    h.s.stop();
+  });
+
+  it('also when the spoken turn ended before the new session was ready', async () => {
+    const h = await started();
+    await h.feed(1000, loud);
+    speak(h); turnEnd(h); await flush();
+    h.up(1);
+    expect(h.conns[0].closed).toBe(1);
+    h.s.stop();
+  });
+
+  it('a new session already waiting for quiet takes over at that moment; the rest of the old message is ignored', async () => {
+    const h = await started();
+    await h.feed(1000, loud);
+    fiveCalls(h); await flush();
+    h.up(1);
+    expect(h.conns[0].closed).toBe(0);
+    h.msg(0, { serverContent: { outputTranscription: { text: 'Well' } }, toolCall: { functionCalls: [hand('same')] } });
+    expect(h.conns[0].closed).toBe(1);
+    expect(h.spots.map((e) => e.id)).not.toContain('same');
+    expect(h.turns.map((t) => t.text)).toEqual(['hard']);
+    h.s.stop();
+  });
+
+  it('a new session still opening is taken as soon as it is ready', async () => {
+    const h = await started();
+    await h.feed(1000, loud);
+    fiveCalls(h); await flush();
+    speak(h); turnEnd(h);
+    h.up(1);
+    expect(h.conns[0].closed).toBe(1);
+    h.s.stop();
+  });
+
+  it('with no new session ready the 8 s drop stays', async () => {
+    const h = await started();
+    speak(h); await flush();
+    await h.feed(7900);
+    expect(h.conns[0].closed).toBe(0);
+    await h.feed(100);
+    expect(h.conns[0].closed).toBe(1);
+    expect(h.logs.some((l) => l.includes('reason=spoken-stuck'))).toBe(true);
+    h.s.stop();
+  });
+
+  it('a failed new session is retried; while still speaking the retry is taken at once', async () => {
+    const h = await started();
+    speak(h); await flush();
+    await h.feed(1000, loud);
+    h.close(1);
+    await h.feed(5000, loud);
+    expect(h.conns.length).toBe(3);
+    h.up(2);
+    expect(h.conns[0].closed).toBe(1);
+    h.s.stop();
+  });
+
+  it('a retry after the turn ended waits for 2 s of quiet: the old session hears again', async () => {
+    const h = await started();
+    speak(h); turnEnd(h); await flush();
+    await h.feed(1000, loud);
+    h.close(1);
+    await h.feed(5000, loud);
+    h.up(2);
+    expect(h.conns[0].closed).toBe(0);
+    await h.feed(2000, zero);
+    expect(h.conns[0].closed).toBe(1);
     h.s.stop();
   });
 });
