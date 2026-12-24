@@ -1559,20 +1559,27 @@ export class AppState {
       }
 
       if (!this.microphoneCapture) {
-        this.microphoneCapture = new MicrophoneCapture();
-        this.microphoneCapture.on('data', (chunk: Buffer) => {
-          // Mic audio not routed to STT — interviewer channel only
-          this.archiveAudio('me', chunk);
-        });
-        this.microphoneCapture.on('sample_rate_changed', (rate: number) => {
-          console.log(`[Main] MicrophoneCapture rate updated dynamically to ${rate}Hz`);
-        });
-        this.microphoneCapture.on('speech_ended', () => {
-          // no-op: mic STT disabled
-        });
-        // Recovery handler also subscribes to 'error'; gives us auto-restart
-        // when the cpal err_fn fires (USB unplug, format change, etc.).
-        this.setupMicRecoveryHandler();
+        // Its own catch: the mic only feeds the recording. With no openable mic the STT below must still be created
+        // (no transcript and no answers otherwise). The recovery, armed at meeting start, keeps trying to open one.
+        try {
+          this.microphoneCapture = new MicrophoneCapture();
+          this.microphoneCapture.on('data', (chunk: Buffer) => {
+            // Mic audio not routed to STT — interviewer channel only
+            this.archiveAudio('me', chunk);
+          });
+          this.microphoneCapture.on('sample_rate_changed', (rate: number) => {
+            console.log(`[Main] MicrophoneCapture rate updated dynamically to ${rate}Hz`);
+          });
+          this.microphoneCapture.on('speech_ended', () => {
+            // no-op: mic STT disabled
+          });
+          // Recovery handler also subscribes to 'error'; gives us auto-restart
+          // when the cpal err_fn fires (USB unplug, format change, etc.).
+          this.setupMicRecoveryHandler();
+        } catch (err) {
+          console.error('[Main] Failed to initialize MicrophoneCapture:', err);
+          this.interviewArchive?.captureError('me', (err as Error)?.message ?? 'no microphone capture');
+        }
       }
 
       // 2. Initialize STT Services if missing

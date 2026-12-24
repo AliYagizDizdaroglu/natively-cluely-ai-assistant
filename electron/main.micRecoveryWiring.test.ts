@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
 import { EventEmitter } from 'node:events';
+import { MicRecovery } from './audio/micRecovery';
 
 /** main.ts has no unit harness, so the mic recovery's wiring is pinned on the source text (like main.outputFollowWiring.test.ts). */
 const src = fs.readFileSync(path.join(__dirname, 'main.ts'), 'utf8').replace(/\r\n/g, '\n');
@@ -79,5 +80,59 @@ describe('main.ts: a silent microphone is reopened', () => {
         expect(reopen).toMatch(/new MicrophoneCapture\(this\._lastRequestedInputDeviceId\)[\s\S]*new MicrophoneCapture\(\)/);
         expect(reopen).toMatch(/markGap\('me'\)[\s\S]*this\.setupMicRecoveryHandler\(\);[^\n]*\s+this\.microphoneCapture\.start\(\);/);
         expect(reopen).not.toContain('createErr');   // the native message lists device names
+    });
+});
+
+describe('main.ts: a meeting with no openable microphone still hears the interviewer, run', () => {
+    class NoMic { constructor() { throw new Error('No input device found'); } }
+    class FakeSystem extends EventEmitter { start = vi.fn(); stop = vi.fn(); }
+    const scope = {
+        SystemAudioCapture: FakeSystem, MicrophoneCapture: NoMic, app: { isPackaged: false }, process: { env: {} }, console: quiet,
+        resolveSttProvider: () => ({ provider: 'fake' }),
+        require: () => ({ CredentialsManager: { getInstance: () => ({ getSttProvider: () => 'fake' }) } }),
+    };
+    const stt = () => ({ start: vi.fn(), stop: vi.fn(), removeAllListeners: vi.fn() });
+    const host = (): any => ({
+        isMeetingActive: true, systemAudioCapture: null, microphoneCapture: null, googleSTT: null, googleSTT_User: null,
+        createSTTProvider: vi.fn(stt), setupAudioRecoveryHandler: vi.fn(), setupMicRecoveryHandler: vi.fn(),
+        interviewArchive: { captureError: vi.fn(), markGap: vi.fn() }, broadcast: vi.fn(),
+        setupSystemAudioPipeline: method('private setupSystemAudioPipeline(', scope),
+    });
+
+    it('at meeting start: the interviewer STT is created, the failure is recorded, and no capture is left behind for the recovery to trip on', () => {
+        const h = host();
+        h.setupSystemAudioPipeline();
+        expect(h.createSTTProvider).toHaveBeenCalledWith('interviewer');
+        expect(h.googleSTT).not.toBeNull();
+        expect(h.interviewArchive.captureError).toHaveBeenCalledWith('me', 'No input device found');
+        expect(h.microphoneCapture).toBeNull();
+    });
+
+    it('at an STT provider change: the new STT and the system audio are started', async () => {
+        const h = host();
+        await method('public async reconfigureSttProvider(', scope).call(h);
+        expect(h.googleSTT.start).toHaveBeenCalled();
+        expect(h.systemAudioCapture.start).toHaveBeenCalled();
+    });
+
+    it('the recovery then opens a mic once one exists', () => {
+        vi.useFakeTimers();
+        try {
+            const h = host();
+            h.setupSystemAudioPipeline();
+            let present = false;
+            class Mic extends FakeMic { constructor() { super(); if (!present) throw new Error('No input device found'); } }
+            const reopen = method('private reopenMicrophone(', { ...scope, MicrophoneCapture: Mic, process: { platform: 'win32' }, systemPreferences: {} });
+            const recovery = new MicRecovery({ blocked: () => false, reopen: () => reopen.call(h), log: () => {} });
+            recovery.arm();
+            vi.advanceTimersByTime(70_000);
+            expect(h.microphoneCapture).toBeNull();
+            present = true;
+            vi.advanceTimersByTime(60_000);
+            expect(h.microphoneCapture?.start).toHaveBeenCalled();
+            recovery.disarm();
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });
