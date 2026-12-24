@@ -8,7 +8,7 @@ import * as cp from 'child_process';
 import { VERBAL_WHAT_TO_ANSWER_PROMPT } from './prompts';
 import {
     localLlamaEnabled, llamaConfig, llamaArgs, describeLocalLlamaAtStartup, LLAMA_LOAD_MODE_NONE, LLAMA_LOAD_TIMEOUT_MS, LLAMA_SAMPLING,
-    startLlama, stopLlama, killLlamaSync, llamaStartupCleanup, llamaState, llamaWhy, resetLlamaForTest, setLlamaCrashHandler, LLAMA_COMMIT_MB, LLAMA_COMMIT_CEILING, LLAMA_VRAM_MB, parseCommit, parseVram, probeResources, meetingResourcesLine, WATCHDOG_SRC, watchdogImageCheck, watchdogDecision, type LlamaDeps,
+    startLlama, stopLlama, killLlamaSync, llamaStartupCleanup, llamaState, llamaWhy, resetLlamaForTest, setLlamaCrashHandler, LLAMA_COMMIT_MB, LLAMA_COMMIT_CEILING, LLAMA_VRAM_MB, parseCommit, parseVram, probeResources, meetingResourcesLine, checkLlamaFrozen, FREEZE_HEALTH_TIMEOUT_MS, FREEZE_HEALTH_TRIES, FREEZE_HEALTH_GAP_MS, WATCHDOG_SRC, watchdogImageCheck, watchdogDecision, type LlamaDeps,
 } from './llamaServer';
 
 const HOME = 'C:\\Users\\tester';
@@ -997,5 +997,232 @@ describe('lifecycle: the crash handler (a READY server that exits by itself)', (
         expect(exes(w)).toHaveLength(2);
         expect(w.syncs.filter((s) => s.file === 'taskkill').map((s) => s.args[1])).toContain(String(exes(w)[1].child.pid));
         expect(llamaState()).toBe('off');
+    });
+});
+
+describe('freeze check: a READY server that is alive but never answers', () => {
+    const exes = (w: World) => w.spawns.filter((s) => s.file === CFG.exe);
+    const kills = (w: World) => w.runs.filter((r) => r.file === 'taskkill').map((r) => Number(r.args[1]));
+    type Answer = number | 'fail' | 'hang';
+    /** A meeting on a ready server; from then on /health answers as `answers` says (the last repeats). */
+    async function ready(answers: Answer[] = ['fail'], opts: Parameters<typeof world>[0] = {}) {
+        const w = world(opts);
+        const crashes: Array<{ state: string; why: string }> = [];
+        setLlamaCrashHandler(() => { crashes.push({ state: llamaState(), why: llamaWhy() }); });
+        await startLlama(ON1, w.deps);
+        const probes: Array<{ url: string; signal: AbortSignal; at: number }> = [];
+        const start = w.fetches.length;
+        let n = 0;
+        const inner = w.deps.fetch;
+        w.deps.fetch = (async (url: string, init: RequestInit) => {
+            if (!String(url).endsWith('/health')) return (inner as any)(url, init);
+            const signal = init.signal as AbortSignal;
+            probes.push({ url: String(url), signal, at: w.t() });
+            const a = answers[Math.min(n++, answers.length - 1)];
+            if (a === 'fail') throw new Error('ECONNRESET');
+            if (a === 'hang') return new Promise<Response>((_, rej) => signal.addEventListener('abort', () => rej(new Error('The operation was aborted')), { once: true }));
+            return new Response('{}', { status: a });
+        }) as unknown as typeof fetch;
+        w.logs.length = 0;
+        expect(w.fetches.length).toBe(start);
+        return { w, crashes, probes };
+    }
+    const FROZEN = 'frozen (no health answer after missed first word)';
+
+    it('constants: two tries, 1,500 ms each, 500 ms apart', () => {
+        expect([FREEZE_HEALTH_TIMEOUT_MS, FREEZE_HEALTH_TRIES, FREEZE_HEALTH_GAP_MS]).toEqual([1500, 2, 500]);
+    });
+    it('both tries fail: our pid is killed once, state down, the frozen line is last, .crash kept, onCrash once', async () => {
+        const { w, crashes, probes } = await ready();
+        const t0 = w.t();
+        await checkLlamaFrozen('missed first word', w.deps);
+        expect(probes.map((p) => p.url)).toEqual(['http://127.0.0.1:8092/health', 'http://127.0.0.1:8092/health']);
+        expect(probes[1].at - t0).toBe(500);
+        expect(kills(w)).toEqual([4242]);
+        expect(llamaState()).toBe('down');
+        expect(llamaWhy()).toBe(FROZEN);
+        expect(lines(w)).toEqual([FROZEN]);
+        expect(w.logFileOps.at(-1)).toEqual(['rename', CFG.logFile, `${CFG.logFile}.crash`]);
+        expect(crashes).toEqual([{ state: 'down', why: FROZEN }]);
+    });
+    it('the handler runs only after the kill has resolved', async () => {
+        const { w, crashes } = await ready();
+        let done!: () => void;
+        const run = w.deps.run;
+        w.deps.run = (f, a, t) => (f === 'taskkill' ? new Promise<string>((ok) => { done = () => ok(''); }) : run(f, a, t));
+        const p = checkLlamaFrozen('missed first word', w.deps);
+        await vi.waitFor(() => expect(done).toBeDefined());
+        expect(crashes).toEqual([]);
+        done();
+        await p;
+        expect(crashes).toHaveLength(1);
+    });
+    it('a hung request is cut at 1,500 ms per try (not at 1,499)', async () => {
+        const { w, probes } = await ready(['hang']);
+        vi.useFakeTimers();
+        try {
+            const p = checkLlamaFrozen('missed first word', w.deps);
+            await vi.advanceTimersByTimeAsync(1499);
+            expect(probes[0].signal.aborted).toBe(false);
+            await vi.advanceTimersByTimeAsync(1);
+            expect(probes[0].signal.aborted).toBe(true);
+            await vi.advanceTimersByTimeAsync(1500);
+            await p;
+            expect(kills(w)).toEqual([4242]);
+            expect(vi.getTimerCount()).toBe(0);
+        } finally { vi.useRealTimers(); }
+    });
+    for (const status of [200, 503]) {
+        it(`any HTTP answer (${status}) is alive: one log line, nothing else changes`, async () => {
+            const { w, crashes, probes } = await ready([status]);
+            await checkLlamaFrozen('missed first word', w.deps);
+            expect(probes).toHaveLength(1);
+            expect(lines(w)).toEqual(['health ok after missed first word']);
+            expect(kills(w)).toEqual([]);
+            expect(crashes).toEqual([]);
+            expect(llamaState()).toBe('ready');
+        });
+    }
+    it('one failed try then an answer: nothing is killed', async () => {
+        const { w, crashes, probes } = await ready(['fail', 200]);
+        await checkLlamaFrozen('silence mid-answer', w.deps);
+        expect(probes).toHaveLength(2);
+        expect(lines(w)).toEqual(['health ok after silence mid-answer']);
+        expect(kills(w)).toEqual([]);
+        expect(crashes).toEqual([]);
+        expect(llamaState()).toBe('ready');
+    });
+    for (const [name, end] of [['stopLlama (meeting end)', (w: World) => stopLlama(w.deps)], ['killLlamaSync (quit)', async (w: World) => killLlamaSync(w.deps)]] as const) {
+        for (const when of [1, 2]) {
+            it(`${name} during try ${when}: the check kills nothing, logs no frozen line, calls no handler`, async () => {
+                const { w, crashes } = await ready();
+                let n = 0, ended: Promise<void> | undefined;
+                w.deps.fetch = (async () => { if (++n === when) ended = end(w); throw new Error('ECONNRESET'); }) as unknown as typeof fetch;
+                await checkLlamaFrozen('missed first word', w.deps);
+                await ended;
+                expect(n).toBe(when);
+                expect(kills(w).filter((p) => p === 4242).length + w.syncs.filter((s) => s.args[1] === '4242').length).toBe(1);   // the stop's own kill only
+                expect(lines(w).some((l) => l.startsWith('frozen'))).toBe(false);
+                expect(crashes).toEqual([]);
+                expect(llamaState()).toBe('off');
+            });
+        }
+    }
+    it('a stop during the gap between the tries ends the check at once: no second fetch', async () => {
+        const { w, crashes, probes } = await ready();
+        const sleep = w.deps.sleep;
+        w.deps.sleep = async (ms, s) => { await stopLlama(w.deps); await sleep(ms, s); };
+        await checkLlamaFrozen('missed first word', w.deps);
+        expect(probes).toHaveLength(1);
+        expect(crashes).toEqual([]);
+    });
+    it('the server exits during the gap between the tries: no second fetch', async () => {
+        const { w, probes } = await ready();
+        const sleep = w.deps.sleep;
+        w.deps.sleep = async (ms, s) => { exes(w)[0].child.emit('exit', 1, null); await sleep(ms, s); };
+        await checkLlamaFrozen('missed first word', w.deps);
+        expect(probes).toHaveLength(1);
+        expect(kills(w)).toEqual([]);
+    });
+    it('an answered request leaves no timer behind', async () => {
+        const { w } = await ready([200]);
+        vi.useFakeTimers();
+        try {
+            await checkLlamaFrozen('missed first word', w.deps);
+            expect(vi.getTimerCount()).toBe(0);
+        } finally { vi.useRealTimers(); }
+    });
+    it('a stop while the kill is in flight: no handler, no rename, the state stays off', async () => {
+        const { w, crashes } = await ready();
+        const run = w.deps.run;
+        let first = true, ended: Promise<void> | undefined;
+        w.deps.run = async (f, a, t) => { const r = await run(f, a, t); if (f === 'taskkill' && first) { first = false; ended = stopLlama(w.deps); } return r; };
+        await checkLlamaFrozen('missed first word', w.deps);
+        await ended;
+        expect(crashes).toEqual([]);
+        expect(w.logFileOps.filter((o) => o[0] === 'rename')).toEqual([]);
+        expect(llamaState()).toBe('off');
+    });
+    it('the server exits by itself during the check: the crash path handles it once, the check kills nothing', async () => {
+        const { w, crashes } = await ready();
+        w.deps.fetch = (async () => { exes(w)[0].child.emit('exit', 1, null); throw new Error('ECONNRESET'); }) as unknown as typeof fetch;
+        await checkLlamaFrozen('missed first word', w.deps);
+        expect(crashes).toHaveLength(1);
+        expect(kills(w)).toEqual([]);
+        expect(lines(w)).toEqual(['exited code=1']);
+    });
+    it("the kill's own exit event calls no second handler and logs nothing; a later stop then kills no reused pid", async () => {
+        const { w, crashes } = await ready();
+        await checkLlamaFrozen('missed first word', w.deps);
+        setLlamaCrashHandler(() => { crashes.push({ state: 'second', why: '' }); });
+        exes(w)[0].child.emit('exit', 1, null);
+        expect(crashes).toHaveLength(1);
+        expect(llamaWhy()).toBe(FROZEN);
+        await stopLlama(w.deps);
+        expect(kills(w)).toEqual([4242]);
+        expect(w.fileMap.has(CFG.pidFile)).toBe(false);
+    });
+    it('a kill that failed (no exit event): the meeting end tries the same pid again', async () => {
+        const { w } = await ready();
+        await checkLlamaFrozen('missed first word', w.deps);
+        await stopLlama(w.deps);
+        expect(kills(w).filter((p) => p === 4242)).toHaveLength(2);
+    });
+    it('a second freeze after the one restart: down, server killed, no restart', async () => {
+        const w = world();
+        let restarts = 0, restarted: Promise<void> | undefined;
+        setLlamaCrashHandler(() => { restarts++; restarted = startLlama(ON1, w.deps); });
+        await startLlama(ON1, w.deps);
+        const inner = w.deps.fetch;
+        let frozen = true;
+        w.deps.fetch = (async (url: string, init: RequestInit) => { if (frozen && String(url).endsWith('/health')) throw new Error('ECONNRESET'); return (inner as any)(url, init); }) as unknown as typeof fetch;
+        await checkLlamaFrozen('missed first word', w.deps);
+        frozen = false;
+        await restarted;
+        expect(llamaState()).toBe('ready');
+        frozen = true;
+        await checkLlamaFrozen('missed first word', w.deps);
+        expect(restarts).toBe(1);
+        expect(exes(w)).toHaveLength(2);
+        expect(llamaState()).toBe('down');
+        expect(kills(w)).toContain(exes(w)[1].child.pid);
+    });
+    it('concurrent calls: one check, one kill, one handler', async () => {
+        const { w, crashes, probes } = await ready();
+        await Promise.all([checkLlamaFrozen('missed first word', w.deps), checkLlamaFrozen('silence mid-answer', w.deps), checkLlamaFrozen('missed first word', w.deps)]);
+        expect(probes).toHaveLength(2);
+        expect(kills(w)).toEqual([4242]);
+        expect(crashes).toHaveLength(1);
+    });
+    it('a finished check does not block the next one', async () => {
+        const { w, probes } = await ready([200]);
+        await checkLlamaFrozen('missed first word', w.deps);
+        await checkLlamaFrozen('missed first word', w.deps);
+        expect(probes).toHaveLength(2);
+    });
+    it('not ready (off, loading, warming, after a stop): no fetch', async () => {
+        const w = world();
+        const seen: string[] = [];
+        const inner = w.deps.fetch;
+        w.deps.fetch = (async (url: string, init: RequestInit) => {
+            if (String(url).includes('/v1/chat')) { const n = w.fetches.length; await checkLlamaFrozen('missed first word', w.deps); seen.push(`warming ${w.fetches.length - n}`); }
+            else { const n = w.fetches.length; await checkLlamaFrozen('missed first word', w.deps); seen.push(`loading ${w.fetches.length - n}`); }
+            return (inner as any)(url, init);
+        }) as unknown as typeof fetch;
+        await checkLlamaFrozen('missed first word', w.deps);
+        expect(w.fetches).toHaveLength(0);
+        await startLlama(ON1, w.deps);
+        expect(seen).toEqual(['loading 0', 'warming 0']);
+        await stopLlama(w.deps);
+        const n = w.fetches.length;
+        await checkLlamaFrozen('missed first word', w.deps);
+        expect(w.fetches).toHaveLength(n);
+    });
+    it('never throws: a failing kill and a failing handler are swallowed', async () => {
+        const { w } = await ready();
+        setLlamaCrashHandler(() => { throw new Error('handler boom'); });
+        w.deps.run = async () => { throw new Error('taskkill boom'); };
+        await expect(checkLlamaFrozen('missed first word', w.deps)).resolves.toBeUndefined();
+        expect(llamaState()).toBe('down');
     });
 });

@@ -1,7 +1,11 @@
 // q4-1210 Task 5: llamaChatStream, the local leg's streamed chat against llama-server (the ollamaChatStream contract). Injected fetch with
 // SSE bodies; no server is started. Synthetic text only.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { llamaChatStream, LLAMA_DEFAULT_PORT, LLAMA_SAMPLING } from './llamaLocal';
+
+const srv = vi.hoisted(() => ({ checkLlamaFrozen: vi.fn(async (_reason: string) => undefined) }));
+vi.mock('./llamaServer', async (orig) => ({ ...(await orig<typeof import('./llamaServer')>()), ...srv }));
+
+import { llamaChatStream, LLAMA_DEFAULT_PORT, LLAMA_SAMPLING, LLAMA_SILENCE_MS } from './llamaLocal';
 import { QwenDeadlineError, QwenTotalTimeoutError } from './qwenLocal';
 import { QWEN_FIRST_TOKEN_MS, QWEN_TOTAL_MS } from './qwenFallback';
 
@@ -38,7 +42,7 @@ function sseFetch(parts: string[], opts: { gap?: number; delay?: number; hang?: 
 const run = (fetchImpl: typeof fetch, extra: Record<string, unknown> = {}) => llamaChatStream({ systemInstruction: 'SYS', userMessage: 'USER', fetchImpl, ...extra });
 const collect = async (g: AsyncGenerator<string>) => { const o: string[] = []; for await (const p of g) o.push(p); return o; };
 
-beforeEach(() => { calls = []; });
+beforeEach(() => { calls = []; srv.checkLlamaFrozen.mockClear(); });
 afterEach(() => { vi.useRealTimers(); });
 
 describe('llamaChatStream request', () => {
@@ -132,17 +136,17 @@ describe('deadlines and abort', () => {
     it('the deadline is cleared at the first piece: a stream still going at 20 s is not cut', async () => {
         vi.useFakeTimers();
         const got: string[] = [];
-        const done = (async () => { for await (const p of run(sseFetch([delta('a'), delta('b'), delta('c'), 'data: [DONE]\n\n'], { delay: 8000, gap: 6000 }))) got.push(p); })();
+        const done = (async () => { for await (const p of run(sseFetch([delta('a'), delta('b'), delta('c'), delta('d'), delta('e'), 'data: [DONE]\n\n'], { delay: 8000, gap: 3000 }))) got.push(p); })();
         await vi.advanceTimersByTimeAsync(8000 + 12_000);
         expect(calls[0].signal!.aborted).toBe(false);
         await vi.advanceTimersByTimeAsync(20_000);
         await done;
-        expect(got).toEqual(['a', 'b', 'c']);
+        expect(got).toEqual(['a', 'b', 'c', 'd', 'e']);
     });
-    it('pieces then silence: aborted at 60 000 ms (not at 59 999) and QwenTotalTimeoutError is thrown', async () => {
+    it('a stream that trickles bytes but never ends: aborted at 60 000 ms (not at 59 999) and QwenTotalTimeoutError is thrown', async () => {
         vi.useFakeTimers();
         expect(QWEN_TOTAL_MS).toBe(60_000);
-        const gen = run(sseFetch([delta('a')], { hang: true }));
+        const gen = run(sseFetch([delta('a'), ...Array<string>(30).fill(': keep-alive\n\n')], { gap: 3000 }));
         expect((await gen.next()).value).toBe('a');
         const pending = gen.next().then((): unknown => null, (e: unknown): unknown => e);
         await vi.advanceTimersByTimeAsync(59_999);
@@ -176,5 +180,75 @@ describe('deadlines and abort', () => {
         expect(await pending).toBe('threw');
         const dead = new AbortController(); dead.abort();
         await expect(collect(run(sseFetch([delta('x')]), { signal: dead.signal }))).rejects.toThrow();
+    });
+});
+
+describe('a frozen server: the leg asks llamaServer to check', () => {
+    const fail = (g: Promise<unknown>) => g.then((): unknown => null, (e: unknown): unknown => e);
+    it('the first-word deadline starts one check', async () => {
+        vi.useFakeTimers();
+        const settled = fail(collect(run(sseFetch([delta('late')], { delay: 20_000 }))));
+        await vi.advanceTimersByTimeAsync(8333);
+        expect(await settled).toBeInstanceOf(QwenDeadlineError);
+        expect(srv.checkLlamaFrozen.mock.calls).toEqual([['missed first word']]);
+    });
+    it('an abort by the caller (supersede, a lost race) or a consumer .return() starts none', async () => {
+        const stop = new AbortController();
+        const before = fail(collect(run(sseFetch([delta('x')], { delay: 20_000 }), { signal: stop.signal })));
+        stop.abort();
+        expect(await before).toBeInstanceOf(Error);
+        const mid = new AbortController();
+        const gen = run(sseFetch([delta('a')], { hang: true }), { signal: mid.signal });
+        await gen.next();
+        const pending = fail(gen.next());
+        mid.abort();
+        expect(await pending).toBeInstanceOf(Error);
+        const other = run(sseFetch([delta('a')], { hang: true }));
+        await other.next();
+        await other.return(undefined);
+        expect(srv.checkLlamaFrozen).not.toHaveBeenCalled();
+    });
+    it('no bytes for 4,000 ms after the first piece (not 3,999): aborted, a check, an error that says so', async () => {
+        vi.useFakeTimers();
+        expect(LLAMA_SILENCE_MS).toBe(4000);
+        const gen = run(sseFetch([delta('a')], { hang: true }));
+        expect((await gen.next()).value).toBe('a');
+        const pending = fail(gen.next());
+        await vi.advanceTimersByTimeAsync(3999);
+        expect(calls[0].signal!.aborted).toBe(false);
+        expect(srv.checkLlamaFrozen).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(calls[0].signal!.aborted).toBe(true);
+        const err = await pending;
+        expect((err as Error).message).toBe('llama-server silent for 4000ms mid-answer');
+        expect(err).not.toBeInstanceOf(QwenDeadlineError);
+        expect(srv.checkLlamaFrozen.mock.calls).toEqual([['silence mid-answer']]);
+        expect(vi.getTimerCount()).toBe(0);
+    });
+    it('every read restarts the timer, any bytes count: gaps of 3,999 ms never fire it', async () => {
+        vi.useFakeTimers();
+        const done = collect(run(sseFetch([delta('a'), ': keep-alive\n\n', delta('b'), delta('c'), 'data: [DONE]\n\n'], { gap: 3999 })));
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(await done).toEqual(['a', 'b', 'c']);
+        expect(srv.checkLlamaFrozen).not.toHaveBeenCalled();
+    });
+    it('before the first piece a 6 s gap is not silence', async () => {
+        vi.useFakeTimers();
+        const done = collect(run(sseFetch([delta('', { reasoning_content: 'r' }), delta('a') + 'data: [DONE]\n\n'], { gap: 6000 })));
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(await done).toEqual(['a']);
+        expect(srv.checkLlamaFrozen).not.toHaveBeenCalled();
+    });
+    it('a slow consumer does not fire it: the generator is parked at yield for 30 s', async () => {
+        vi.useFakeTimers();
+        const gen = run(sseFetch([delta('a') + delta('b'), delta('c'), 'data: [DONE]\n\n'], { gap: 1000 }));
+        const got = [(await gen.next()).value];
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(calls[0].signal!.aborted).toBe(false);
+        for (let i = 0; i < 2; i++) { const n = gen.next(); await vi.advanceTimersByTimeAsync(0); got.push((await n).value); }
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect((await gen.next()).done).toBe(true);
+        expect(got).toEqual(['a', 'b', 'c']);
+        expect(srv.checkLlamaFrozen).not.toHaveBeenCalled();
     });
 });
