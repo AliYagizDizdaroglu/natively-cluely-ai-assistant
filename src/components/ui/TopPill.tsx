@@ -60,7 +60,7 @@ export default function TopPill({
                         onDragStart={(e) => e.preventDefault()}
                     />
                 </button>
-                <ArchiveDot />
+                <ArchiveDot onClick={onLogoClick} />
                 </div>
 
                 {/* CONTEXT TOGGLE — gates Resume + JD injection */}

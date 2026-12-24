@@ -4,11 +4,14 @@
  *   node electron/test/golden/archiveReplay.mjs <archive folder> --out <dir> [--force]
  *
  *   <dir>/replay.wav                     the interviewer track, to play as ONE file
- *   <dir>/interview60.timeline.json      items in the interview60 timeline shape (the player adds startedMs / playedAt)
+ *   <dir>/interview60.timeline.json      items with the interview60 timeline's per-item fields
  *   <dir>/replay.questions.draft.mjs     the same items as a question bank
  *
  * Both are DRAFTS: the texts are the transcriber's final lines and need a hand check before anything is graded.
- * The output holds interview text, so it may not be written inside a git repository. Prints counts only.
+ * Nothing plays them yet: no "play this WAV" mode exists, so the timeline has no startedMs, playedAt or log offsets and
+ * the interview60 readers cannot score it as it is.
+ * The output holds interview text, so it may not be written inside a git repository or a OneDrive folder, and an existing
+ * output file is never overwritten (the draft may hold hand corrections). Prints counts only.
  */
 import fs from 'fs';
 import path from 'path';
@@ -23,6 +26,7 @@ const STALE_SEC = 10;           // a final line this long after the last sound h
 const SHORT_SEC = 2;            // the wav may end this much before the manifest's duration
 
 const refuse = (why) => { throw new Error(why); };
+const OUTPUTS = ['replay.wav', 'interview60.timeline.json', 'replay.questions.draft.mjs'];
 const readJson = (file) => {
     try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return refuse(`${path.basename(file)} cannot be read: ${e.code ?? e.message}`); }
 };
@@ -52,6 +56,10 @@ function insideGitRepo(dir) {
 
 export function buildReplay(folder, outDir, { force = false } = {}) {
     if (insideGitRepo(outDir)) refuse(`--out ${outDir} is inside a git repository: the output holds interview text`);
+    if (path.resolve(outDir).split(path.sep).some((part) => /^onedrive($| )/i.test(part))) {
+        refuse(`--out ${outDir} is inside OneDrive, which would upload the interview text`);
+    }
+    for (const name of OUTPUTS) if (fs.existsSync(path.join(outDir, name))) refuse(`${path.join(outDir, name)} already exists; use an empty --out folder`);
     const manifest = readJson(path.join(folder, 'manifest.json'));
     if (manifest.schema !== 1 || !Number.isFinite(manifest.startTimeMs)) refuse('manifest.json is not an interview archive manifest (schema 1 with startTimeMs)');
     if (manifest.recordingClosed !== true && !force) refuse('the manifest says the recording was not closed cleanly (crash, kill or quit); --force to continue');
@@ -108,7 +116,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     const out = args.indexOf('--out');
     const outDir = out >= 0 ? args[out + 1] : undefined;
     const folder = args.find((a, i) => !a.startsWith('--') && (out < 0 || i !== out + 1));
-    if (!folder || !outDir) { console.error('usage: node archiveReplay.mjs <archive folder> --out <dir> [--force]'); process.exit(2); }
+    if (!folder || !outDir || outDir.startsWith('--')) { console.error('usage: node archiveReplay.mjs <archive folder> --out <dir> [--force]'); process.exit(2); }
     try {
         const s = buildReplay(folder, outDir, { force: args.includes('--force') });
         console.log(`DRAFT written to ${outDir}: items=${s.items} finalLines=${s.lines} withoutAudio=${s.withoutAudio} over60s=${s.longItems} wavSec=${s.wavSec.toFixed(1)}. Check the texts by hand before grading.`);

@@ -58,6 +58,39 @@ describe('archiveReplay: an archived interview becomes a harness draft', () => {
         expect(read(path.join(out, 'interview60.timeline.json')).items[0]).toMatchObject({ startSec: 1, clipSecs: 0, noAudio: true });
     });
 
+    it('a line long after the last sound has no audio of its own', () => {
+        const out = mkTmp();
+        expect(buildReplay(archive({ lines: [{ speaker: 'interviewer', content: 'synthetic', timestamp_ms: START + 23_000 }] }), out).withoutAudio).toBe(1);
+    });
+
+    it('never overwrites a draft (it may hold hand corrections)', () => {
+        for (const name of ['replay.wav', 'interview60.timeline.json', 'replay.questions.draft.mjs']) {
+            const out = mkTmp();
+            fs.writeFileSync(path.join(out, name), 'hand checked');
+            expect(() => buildReplay(archive(), out)).toThrow(/already exists/);
+            expect(fs.readdirSync(out)).toEqual([name]);
+            expect(fs.readFileSync(path.join(out, name), 'utf8')).toBe('hand checked');
+        }
+    });
+
+    it('refuses an output folder that OneDrive syncs', () => {
+        for (const dir of ['OneDrive', 'OneDrive - Some Company']) {
+            const out = path.join(mkTmp(), dir, 'Desktop', 'out');
+            expect(() => buildReplay(archive(), out)).toThrow(/OneDrive/);
+            expect(fs.existsSync(out)).toBe(false);
+        }
+    });
+
+    it('--out without a folder is a usage error, not a folder called --force', () => {
+        const script = path.join(__dirname, 'archiveReplay.mjs');
+        const cwd = mkTmp();
+        let failed: any;
+        try { execFileSync(process.execPath, [script, archive(), '--out', '--force'], { stdio: 'pipe', cwd }); } catch (e) { failed = e; }
+        expect(failed?.status).toBe(2);
+        expect(String(failed.stderr)).toContain('usage');
+        expect(fs.readdirSync(cwd)).toEqual([]);
+    });
+
     it('refuses loudly: unclosed recording and short wav (unless forced), missing wav, no lines, output inside a repository', () => {
         expect(() => buildReplay(archive({ closed: false }), mkTmp())).toThrow(/not closed cleanly/);
         expect(buildReplay(archive({ closed: false }), mkTmp(), { force: true }).items).toBe(2);

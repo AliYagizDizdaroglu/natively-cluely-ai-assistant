@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { readAppCommit, readDistBuiltAt, readHeadMovedAt } from './appInfo';
+import { readAppCommit, readDistBuiltAt, readHeadMovedAt, readBuildInfo } from './appInfo';
 
 const SHA1 = 'a'.repeat(40);
 const SHA2 = 'b'.repeat(40);
@@ -84,5 +84,20 @@ describe('readHeadMovedAt', () => {
         fs.writeFileSync(path.join(gitdir, 'logs', 'HEAD'),
             `${SHA1} ${SHA2} A B <a@b.c> 1700000000 +0300\tcommit: one\n${SHA2} ${SHA3} A B <a@b.c> 1800000000 +0300\tcommit: two 1 +0000\n`);
         expect(readHeadMovedAt(app)).toBe(new Date(1800000000_000).toISOString());
+    });
+});
+
+describe('readBuildInfo', () => {
+    it('flags a build older than the last HEAD move; null when either time is unknown', () => {
+        const app = mk('buildinfo');
+        expect(readBuildInfo(app).buildOlderThanHead).toBeNull();
+        fs.mkdirSync(path.join(app, '.git', 'logs'), { recursive: true });
+        fs.writeFileSync(path.join(app, '.git', 'HEAD'), SHA1);
+        fs.writeFileSync(path.join(app, '.git', 'logs', 'HEAD'), `${SHA2} ${SHA1} A <a@b.c> 1800000000 +0000\tcommit: x\n`);
+        const main = path.join(mk('buildinfo', 'dist-electron', 'electron'), 'main.js');
+        fs.writeFileSync(main, '');
+        const at = (s: number) => { fs.utimesSync(main, new Date(s * 1000), new Date(s * 1000)); return readBuildInfo(app); };
+        expect(at(1700000000)).toMatchObject({ commit: SHA1, buildOlderThanHead: true });
+        expect(at(1900000000).buildOlderThanHead).toBe(false);
     });
 });

@@ -65,3 +65,11 @@ export function readDistBuiltAt(appPath: string): string | null {
         return null;
     }
 }
+
+/** Which code is running, read ONCE at start: other sessions commit and rebuild in the same checkout during a meeting. */
+export function readBuildInfo(appPath: string): { commit: string; distBuiltAt: string | null; headMovedAt: string | null; buildOlderThanHead: boolean | null } {
+    const distBuiltAt = readDistBuiltAt(appPath);
+    const headMovedAt = readHeadMovedAt(appPath);
+    const buildOlderThanHead = distBuiltAt && headMovedAt ? distBuiltAt < headMovedAt : null; // ISO strings sort by time
+    return { commit: readAppCommit(appPath), distBuiltAt, headMovedAt, buildOlderThanHead };
+}

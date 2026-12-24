@@ -268,4 +268,28 @@ describe('AudioTrackWriter', () => {
         expect(w.lastRealAtMs).toBe(START + 20);
         expect(w.lastAtMs).toBe(START + 40);
     });
+
+    it('17. a second long hole among the waiting chunks keeps their order', async () => {
+        const f = newFile();
+        const w = new AudioTrackWriter(f, START, realStream, label);
+        w.write(c48(500), 48000, START + 20);
+        w.write(c48(1), 48000, START + 300_020);
+        w.write(c48(2), 48000, START + 600_020);
+        w.write(c48(3), 48000, START + 600_040);
+        await w.close(601_000);
+        const { samples } = readWav(f);
+        expect(samples.length).toBe(601_000 * 16);
+        expect([samples[300_000 * 16], samples[600_000 * 16], samples[600_020 * 16]]).toEqual([1, 2, 3]);
+    });
+
+    it('18. speech waiting behind a silence is capped like the disk backlog', () => {
+        const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const w = new AudioTrackWriter('x', START, () => new FakeStream(), label);
+        w.write(c48(500), 48000, START + 20);
+        const big = chunk(16000, 1000, 800);
+        for (let k = 1; k <= 300; k++) w.write(big, 16000, START + 600_000 + 1000 * k);
+        expect(w.stats().error).toContain('waiting behind a silence');
+        expect(err).toHaveBeenCalledTimes(1);
+        void w.abandon();
+    });
 });

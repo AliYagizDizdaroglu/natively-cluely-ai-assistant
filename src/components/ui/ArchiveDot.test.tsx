@@ -22,11 +22,11 @@ describe('ArchiveDot', () => {
         const { push, off } = api(Promise.resolve({ state: 'silent', detail: 'no sound from you yet' }));
         const { unmount } = render(<ArchiveDot />);
         await waitFor(() => expect(dot().getAttribute('data-state')).toBe('silent'));
-        expect(dot().getAttribute('title')).toBe('Recording: no sound from you yet');
+        expect(dot().getAttribute('title')).toBe('Waiting for sound: no sound from you yet');
         push({ state: 'recording', detail: 'recording both sides' });
         expect(dot().getAttribute('data-state')).toBe('recording');
         push({ state: 'failed', detail: 'your track stopped recording' });
-        expect(dot().getAttribute('title')).toBe('Recording problem: your track stopped recording');
+        expect(dot().getAttribute('title')).toBe('Audio problem: your track stopped recording');
         unmount();
         expect(off).toHaveBeenCalled();
     });
@@ -49,5 +49,28 @@ describe('ArchiveDot', () => {
         expect(dot().tagName).toBe('SPAN');
         expect(dot().className).toContain('absolute');
         expect(dot().className).toContain('no-drag'); // otherwise the drag region swallows the hover and the tooltip
+    });
+
+    it('says "Recording" only when audio has arrived, and the states differ by more than colour', async () => {
+        const { push } = api(Promise.resolve({ state: 'off', detail: 'no meeting is being recorded' }));
+        render(<ArchiveDot />);
+        const looks: string[] = [];
+        for (const state of ['off', 'recording', 'silent', 'failed'] as const) {
+            push({ state, detail: 'd' });
+            if (state !== 'recording') expect(dot().getAttribute('title')).not.toMatch(/^Recording/);
+            expect(dot().getAttribute('data-archive-dot')).not.toBeNull();
+            looks.push(dot().className.replace(/(bg|border)-[\w/-]+/g, '') + dot().textContent);
+        }
+        expect(dot().textContent).toBe('!');
+        expect(looks[2]).not.toBe(looks[1]);
+        expect(looks[3]).not.toBe(looks[1]);
+    });
+
+    it('a click on the dot reaches the logo\'s action', () => {
+        (window as any).electronAPI = {};
+        const onClick = vi.fn();
+        render(<ArchiveDot onClick={onClick} />);
+        dot().click();
+        expect(onClick).toHaveBeenCalledTimes(1);
     });
 });

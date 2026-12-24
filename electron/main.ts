@@ -287,7 +287,7 @@ import { describeFollowUpParentAtStartup } from './llm/followUpParent'
 import { describeEarlierQuestionAtStartup } from './llm/earlierQuestion'
 import { InterviewArchive, preserveCrashLogs, ArchiveStatus } from './archive/InterviewArchive'
 import { resolveArchiveMode, describeArchiveAtStartup } from './archive/archiveMode'
-import { readAppCommit, readDistBuiltAt, readHeadMovedAt } from './archive/appInfo'
+import { readBuildInfo } from './archive/appInfo'
 import { readSwitches } from './archive/setupInfo'
 import { AudioDevices } from './audio/AudioDevices'
 import { waitAtMost } from './archive/waitAtMost'
@@ -569,7 +569,7 @@ export class AppState {
         diagLogPath: path.join(process.cwd(), 'verbal-diag.log'),
         readMeeting: id => DatabaseManager.getInstance().getMeetingExportRows(id),
         integrity: () => DatabaseManager.getInstance().getStartupIntegrity(),
-        appInfo: { commit: readAppCommit(app.getAppPath()), distBuiltAt: readDistBuiltAt(app.getAppPath()) },
+        appInfo: (this.buildInfo = readBuildInfo(app.getAppPath())),
         now: Date.now,
         openStream: f => fs.createWriteStream(f, { flags: 'a' }),
         setup: () => this.archiveSetup(),
@@ -1725,6 +1725,7 @@ export class AppState {
         });
       } catch (err2) {
         console.error('[Main] Failed to initialize SystemAudioCapture (Default):', err2);
+        this.interviewArchive?.captureError('interviewer', (err2 as Error)?.message ?? 'no system audio capture');
         this.broadcastDeviceSelection({
           kind: 'output',
           requested: outputDeviceId || null,
@@ -1793,6 +1794,7 @@ export class AppState {
         });
       } catch (err2) {
         console.error('[Main] Failed to initialize MicrophoneCapture (Default):', err2);
+        this.interviewArchive?.captureError('me', (err2 as Error)?.message ?? 'no microphone capture');
         this.broadcastDeviceSelection({
           kind: 'input',
           requested: inputDeviceId || null,
@@ -1871,6 +1873,7 @@ export class AppState {
 
     this.systemAudioCapture.on('error', async (err: Error) => {
       if (!this.isMeetingActive) return; // Only attempt recovery during active meetings
+      this.interviewArchive?.captureError('interviewer', err.message);
 
       const now = Date.now();
       this._systemAudioLastFailureAt = now;
@@ -1930,6 +1933,7 @@ export class AppState {
 
     this.microphoneCapture.on('error', async (err: Error) => {
       if (!this.isMeetingActive) return;
+      this.interviewArchive?.captureError('me', err.message);
 
       if (this._micRecoveryInProgress || this._micRecoveryAttempts >= 3) {
         console.warn(
@@ -2155,6 +2159,12 @@ export class AppState {
       this.intelligenceManager.setMeetingMetadata(metadata);
     }
 
+    // Known before the archive's first setup read (reconfigureAudio, which also sets them, runs later).
+    if (metadata?.audio) {
+      this._lastRequestedInputDeviceId = metadata.audio.inputDeviceId || undefined;
+      this._lastRequestedOutputDeviceId = metadata.audio.outputDeviceId || undefined;
+    }
+
     // Persist the interview every 60 s from here on, so a crash, kill or quit does not lose it.
     this.intelligenceManager.startMeetingAutosave();
 
@@ -2221,6 +2231,8 @@ export class AppState {
         console.log('[Main] Audio pipeline started successfully.');
       } catch (err) {
         console.error('[Main] Error initializing audio pipeline:', err);
+        this.interviewArchive?.captureError('interviewer', (err as Error).message);
+        this.interviewArchive?.captureError('me', (err as Error).message);
         // Notify UI so user knows microphone/audio failed to start
         this.broadcast('meeting-audio-error', (err as Error).message || 'Audio pipeline failed to start');
       }
@@ -2622,18 +2634,22 @@ export class AppState {
     return this.interviewArchive?.status() ?? { state: 'off', detail: 'recording is not available here' }
   }
 
+  private buildInfo: ReturnType<typeof readBuildInfo> | null = null
+
   private archiveDeviceNames: { inputs: string[]; outputs: string[] } | null = null   // listed once per run: a native call
 
   /** The run's setup for the archive manifest. No secret: switches by allow-list, models, provider and device names. */
   private archiveSetup(): Record<string, unknown> {
     const { CredentialsManager } = require('./services/CredentialsManager')
     const cm = CredentialsManager.getInstance()
-    this.archiveDeviceNames ??= {
-      inputs: AudioDevices.getInputDevices().map(d => d.name),
-      outputs: AudioDevices.getOutputDevices().map(d => d.name),
+    if (!this.archiveDeviceNames) {
+      const t0 = Date.now()   // a synchronous native call on the meeting-start path: its cost is logged
+      this.archiveDeviceNames = {
+        inputs: AudioDevices.getInputDevices().map(d => d.name),
+        outputs: AudioDevices.getOutputDevices().map(d => d.name),
+      }
+      console.log(`[Archive] device listing took ${Date.now() - t0} ms`)
     }
-    const builtAt = readDistBuiltAt(app.getAppPath())
-    const headMovedAt = readHeadMovedAt(app.getAppPath())
     return {
       switches: readSwitches(process.env),
       models: {
@@ -2649,8 +2665,8 @@ export class AppState {
         requestedOutput: this._lastRequestedOutputDeviceId ?? 'default',
         ...this.archiveDeviceNames,
       },
-      headMovedAt,
-      buildOlderThanHead: builtAt && headMovedAt ? builtAt < headMovedAt : null,   // ISO strings sort by time
+      headMovedAt: this.buildInfo?.headMovedAt ?? null,
+      buildOlderThanHead: this.buildInfo?.buildOlderThanHead ?? null,
     }
   }
 

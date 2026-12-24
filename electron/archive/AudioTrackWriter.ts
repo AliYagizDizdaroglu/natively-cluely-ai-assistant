@@ -77,6 +77,11 @@ export class AudioTrackWriter {
         private readonly label: { meetingId: string; track: string },
     ) {}
 
+    /** Audio accepted but not on disk yet. */
+    get queuedBytes(): number {
+        return (this.stream?.writableLength ?? 0) + this.heldBytes;
+    }
+
     write(chunk: Buffer, sampleRate: number, atMs: number): void {
         if (this.failed) return;
         const t0 = performance.now();

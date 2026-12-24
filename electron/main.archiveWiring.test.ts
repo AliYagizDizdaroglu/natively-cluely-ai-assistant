@@ -31,6 +31,29 @@ describe('the recording state reaches the overlay', () => {
         expect(preload).toContain('ipcRenderer.on("archive-status"');
     });
     it('the dot is in the TopPill', () => {
-        expect(read('../src/components/ui/TopPill.tsx')).toContain('<ArchiveDot />');
+        expect(read('../src/components/ui/TopPill.tsx')).toContain('<ArchiveDot onClick={onLogoClick} />');
+    });
+});
+
+describe('main.ts: what the recorder is told', () => {
+    const between = (from: string, to: string) => src.slice(src.indexOf(from), src.indexOf(to, src.indexOf(from)));
+    it('capture errors, exhausted recovery and a failed pipeline start reach the dot', () => {
+        for (const [from, track] of [['private setupAudioRecoveryHandler(', 'interviewer'], ['private setupMicRecoveryHandler(', 'me']]) {
+            const handler = between(from, 'RecoveryInProgress ||');
+            expect(handler).toContain(`captureError('${track}', err.message)`);
+        }
+        const start = between('Error initializing audio pipeline', '}, 0);');
+        expect(start).toContain("captureError('interviewer'");
+        expect(start).toContain("captureError('me'");
+        expect(between('Failed to initialize SystemAudioCapture (Default)', '});')).toContain("captureError('interviewer'");
+        expect(between('Failed to initialize MicrophoneCapture (Default)', '});')).toContain("captureError('me'");
+    });
+    it('reads the build once, at construction, not at every setup', () => {
+        expect(src.match(/readBuildInfo\(/g)).toHaveLength(1);
+        expect(between('private archiveSetup(', 'buildOlderThanHead')).not.toMatch(/readHeadMovedAt|readDistBuiltAt|readBuildInfo/);
+    });
+    it('knows the requested devices before the first setup, and times the device listing', () => {
+        expect(between('public async startMeeting', 'startMeetingAutosave()')).toContain('this._lastRequestedOutputDeviceId = metadata.audio.outputDeviceId || undefined;');
+        expect(between('private archiveSetup(', 'return {')).toMatch(/device listing took .*ms/);
     });
 });
