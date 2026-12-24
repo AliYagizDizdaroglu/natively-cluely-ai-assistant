@@ -4,7 +4,7 @@ import os from 'os';
 import path from 'path';
 import zlib from 'zlib';
 import { EventEmitter } from 'events';
-import { InterviewArchive, ExportRows, InterviewArchiveDeps } from './InterviewArchive';
+import { InterviewArchive, ExportRows, InterviewArchiveDeps, preserveCrashLogs } from './InterviewArchive';
 import { capturePrompt, setPromptArchiveSink } from '../llm/promptCapture';
 
 // Everything runs in temp dirs with injected paths; real fs streams; a fake clock drives the audio timeline.
@@ -1019,5 +1019,65 @@ describe('InterviewArchive: quit then sweep (16, second half)', () => {
         expect(man.durationMs).toBe(61_000);
         expect(logs.filter((l) => l.includes('header repaired'))).toEqual([]);
         expect(man.tracks.interviewer.headerRepaired).toBe(false);
+    });
+});
+
+describe('preserveCrashLogs: a crashed meeting keeps its log through later restarts (L8)', () => {
+    const header = (h: number) => `=== Natively session started 2026-11-10T1${h}:00:00.000Z ===`;
+    /** What main.ts does at every start: preserve, then the log becomes .1 and a fresh one is written. */
+    const restart = (env: Env, h: number) => {
+        preserveCrashLogs(env.root, env.debugLog);
+        fs.rmSync(env.debugLog + '.1', { force: true });
+        fs.renameSync(env.debugLog, env.debugLog + '.1');
+        fs.writeFileSync(env.debugLog, header(h) + '\n');
+    };
+    const crashed = async (env: Env) => {
+        const a = env.make();
+        a.started('A', START);
+        feed(a, env, 31);
+        await a.checkpoint();
+        a.quitting('A'); // releases the files and leaves the recording unclosed, as a crash does
+        await a.whenIdle();
+    };
+
+    it('two quick restarts before the sweep lose nothing', async () => {
+        const env = mkEnv();
+        await crashed(env);
+        restart(env, 1);
+        restart(env, 2);
+        const b = env.make();
+        await b.sweep();
+        const folder = finals(env.root)[0];
+        expect(fs.readFileSync(path.join(env.root, folder, 'logs', 'natively_debug.log'), 'utf8')).toBe(`${SESSION_HEADER}\nsome debug line\n`);
+        expect(manifestOf(env.root, folder).logs.debug).toBe('copied');
+        expect(manifestOf(env.root, folder).failures.filter((f: any) => f.step === 'logs')).toEqual([]);
+    });
+
+    it('a log that rotated at 10 MB during the crashed session: both parts are kept', async () => {
+        const env = mkEnv();
+        await crashed(env);
+        fs.renameSync(env.debugLog, env.debugLog + '.1');
+        fs.writeFileSync(env.debugLog, 'the later part\n');
+        restart(env, 1);
+        restart(env, 2);
+        await env.make().sweep();
+        const folder = finals(env.root)[0];
+        const logsDir = path.join(env.root, folder, 'logs');
+        expect(fs.readFileSync(path.join(logsDir, 'natively_debug.log.1'), 'utf8')).toBe(`${SESSION_HEADER}\nsome debug line\n`);
+        expect(fs.readFileSync(path.join(logsDir, 'natively_debug.log'), 'utf8')).toBe('the later part\n');
+        expect(manifestOf(env.root, folder).logs.debug).toBe('copied');
+    });
+
+    it('another session\'s log is never taken, and nothing here throws', async () => {
+        const env = mkEnv();
+        await crashed(env);
+        fs.writeFileSync(env.debugLog, header(3) + '\n');
+        expect(() => preserveCrashLogs(env.root, env.debugLog)).not.toThrow();
+        expect(fs.existsSync(path.join(env.root, '.staging', 'A', 'logs'))).toBe(false);
+        expect(preserveCrashLogs(path.join(env.work, 'nowhere'), env.debugLog)).toEqual([]);
+        fs.writeFileSync(path.join(env.root, '.staging', 'A', 'recording.json'), '{not json');
+        const lines = preserveCrashLogs(env.root, env.debugLog);
+        expect(lines).toHaveLength(1);
+        expect(lines[0]).toContain('[Archive] FAILED meeting=A step=preserve');
     });
 });

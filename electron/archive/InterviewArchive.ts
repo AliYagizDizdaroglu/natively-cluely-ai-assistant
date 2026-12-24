@@ -139,6 +139,50 @@ function firstLine(file: string): string | null {
     }
 }
 
+const LOG_NAMES = ['natively_debug.log', 'natively_debug.log.1'] as const;
+
+/**
+ * At startup, BEFORE the debug log becomes .log.1: every meeting still in staging whose session wrote that log gets its own
+ * copy, so a second restart before the sweep cannot delete it. Synchronous (runs before the app is up), never throws;
+ * returns the lines to log once the new log exists.
+ */
+export function preserveCrashLogs(root: string, debugLogPath: string): string[] {
+    const notes: string[] = [];
+    let ids: string[] = [];
+    try {
+        ids = fs.readdirSync(path.join(root, '.staging'), { withFileTypes: true })
+            .filter((e) => e.isDirectory() && !e.name.endsWith(DISCARD_SUFFIX)).map((e) => e.name);
+    } catch { return notes; }
+    for (const id of ids) {
+        try {
+            const dir = path.join(root, '.staging', id);
+            const wanted = JSON.parse(fs.readFileSync(path.join(dir, 'recording.json'), 'utf8')).sessionHeader;
+            if (!wanted) continue;
+            const current = firstLine(debugLogPath);
+            const rotated = firstLine(debugLogPath + '.1');
+            const copies: Array<[string, string]> = [];
+            if (current === wanted) {
+                copies.push([debugLogPath, LOG_NAMES[0]]);
+            } else if (rotated === wanted) {
+                // Rotated in-session at 10 MB: .1 is the first part, the current file (no session header) the rest.
+                copies.push([debugLogPath + '.1', LOG_NAMES[1]]);
+                if (current !== null && !current.startsWith('=== Natively session started')) copies.push([debugLogPath, LOG_NAMES[0]]);
+            }
+            if (!copies.length) continue;
+            fs.mkdirSync(path.join(dir, 'logs'), { recursive: true });
+            for (const [from, name] of copies) {
+                const dst = path.join(dir, 'logs', name);
+                fs.copyFileSync(from, dst + '.tmp');
+                fs.renameSync(dst + '.tmp', dst);
+            }
+            notes.push(`[Archive] preserved meeting=${id} logs=${copies.map(([, n]) => n).join(',')}`);
+        } catch (err) {
+            notes.push(`[Archive] FAILED meeting=${id} step=preserve reason=${errMsg(err)} (meeting unaffected; staging kept)`);
+        }
+    }
+    return notes;
+}
+
 export class InterviewArchive implements MeetingLifecycleListener {
     private open: Recording | null = null;
     private checkpointTimer: ReturnType<typeof setInterval> | null = null;
@@ -644,7 +688,13 @@ export class InterviewArchive implements MeetingLifecycleListener {
                 await m.io(fs.promises.rename(dst + '.tmp', dst));
                 copiedLogs.push(name);
             };
-            if (found === null) {
+            // Preserved at a startup (preserveCrashLogs) or by an earlier run of this job: this session's log is already here.
+            const kept: string[] = [];
+            for (const name of LOG_NAMES) if (await m.io(exists(path.join(logsDir, name)))) kept.push(name);
+            if (wanted !== null && kept.some((name) => firstLine(path.join(logsDir, name)) === wanted)) {
+                copiedLogs.push(...kept);
+                debugLog = 'copied';
+            } else if (found === null) {
                 debugLog = `natively_debug.log missing at ${src}`;
                 fail('logs', debugLog);
             } else if (wanted === null || found !== wanted) {

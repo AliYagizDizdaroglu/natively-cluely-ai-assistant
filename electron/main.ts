@@ -285,7 +285,7 @@ import { describeLocalLlamaAtStartup, llamaStartupCleanup, killLlamaSync, meetin
 import { describeQwenFallbackAtStartup, qwenMeetingStart, qwenMeetingEnd, qwenQuitRelease, qwenFallbackEnabled, qwenBreakerN } from './llm/qwenFallback'
 import { describeFollowUpParentAtStartup } from './llm/followUpParent'
 import { describeEarlierQuestionAtStartup } from './llm/earlierQuestion'
-import { InterviewArchive } from './archive/InterviewArchive'
+import { InterviewArchive, preserveCrashLogs } from './archive/InterviewArchive'
 import { resolveArchiveMode, describeArchiveAtStartup } from './archive/archiveMode'
 import { readAppCommit, readDistBuiltAt } from './archive/appInfo'
 import { waitAtMost } from './archive/waitAtMost'
@@ -3831,9 +3831,12 @@ async function initializeApp() {
 
   // Reset the log file on every startup so each run starts clean.
   // The previous session's log is preserved as .log.1 for post-mortem use.
+  let preserved: string[] = []
   try {
     const logFile = getLogFile();
     if (logFile) {
+      const root = archiveRoot()
+      if (root) preserved = preserveCrashLogs(root, logFile)   // before the rename below: a crashed meeting keeps its log
       if (fs.existsSync(logFile)) {
         const prev = logFile + '.1';
         if (fs.existsSync(prev)) fs.unlinkSync(prev);
@@ -3842,6 +3845,7 @@ async function initializeApp() {
       fs.writeFileSync(logFile, `=== Natively session started ${new Date().toISOString()} ===\n`);
     }
   } catch { /* non-fatal */ }
+  for (const line of preserved) console.log(line)
 
   // Validate the verbal hedge's env once, here — after whenReady (so the log file above already
   // exists) and before credentials, IPC or any window. h40c re-review N1: this used to run right
