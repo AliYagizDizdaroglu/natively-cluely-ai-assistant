@@ -13,6 +13,9 @@ export class SystemAudioCapture extends EventEmitter {
     private monitor: any = null;
     private chunkCount: number = 0;
     private sampleRatePollTimers: NodeJS.Timeout[] = [];
+    /** The rate last sent with 'sample_rate_changed'. Separate from detectedSampleRate, which any getSampleRate() call updates. */
+    private announcedSampleRate = 48000;
+    private generation = 0;   // one per start(): a stopped stream's queued callbacks must not land in the next one
 
     constructor(deviceId?: string | null) {
         super();
@@ -48,6 +51,28 @@ export class SystemAudioCapture extends EventEmitter {
         return this.detectedSampleRate;
     }
 
+    private announceRate(): void {
+        const rate = this.getSampleRate();
+        if (rate && rate !== this.announcedSampleRate) {
+            this.announcedSampleRate = rate;
+            console.log(`[SystemAudioCapture] Detected sample rate: ${rate}Hz`);
+            this.emit('sample_rate_changed', rate);
+        }
+    }
+
+    /**
+     * Stop and start on the same native object, which opens the current device. Also after a stream error, which leaves
+     * the native side "running": without the extra stop, start() would fail with "Capture already running".
+     */
+    public restart(): void {
+        if (this.isRecording) {
+            this.stop();
+        } else {
+            try { this.monitor?.stop(); } catch (e) { console.error('[SystemAudioCapture] Error stopping:', e); }
+        }
+        this.start();
+    }
+
     /**
      * Start capturing audio
      */
@@ -75,11 +100,13 @@ export class SystemAudioCapture extends EventEmitter {
         try {
             console.log('[SystemAudioCapture] Starting native capture...');
             this.chunkCount = 0;
+            const generation = ++this.generation;
 
             this.isRecording = true; // Set BEFORE start() to prevent re-entrant calls
 
             this.monitor.start((err: Error | null, chunk: Buffer) => {
                 // napi v3 ThreadsafeFunction passes (err, arg) format
+                if (generation !== this.generation) return;
                 if (err) {
                     console.error('[SystemAudioCapture] Callback error:', err);
                     this.isRecording = false; // Allow recovery via restart
@@ -91,6 +118,7 @@ export class SystemAudioCapture extends EventEmitter {
                     if (this.chunkCount <= 3 || this.chunkCount % 200 === 0) {
                         console.log(`[SystemAudioCapture] Chunk #${this.chunkCount}: ${chunk.length} bytes from Rust`);
                     }
+                    this.announceRate();   // before the chunk: the new device's rate may differ
                     const buffer = Buffer.from(chunk);
                     this.emit('data', buffer);
                 }
@@ -109,16 +137,7 @@ export class SystemAudioCapture extends EventEmitter {
             // always returns the constructor default (48000), not the real hardware rate.
             // Fetch real sample rate as soon as monitor starts
             if (typeof this.monitor.getSampleRate === 'function' || typeof this.monitor.get_sample_rate === 'function') {
-                const pollRate = () => {
-                    const rate = typeof this.monitor?.getSampleRate === 'function' 
-                        ? this.monitor.getSampleRate() 
-                        : this.monitor?.get_sample_rate?.();
-                    if (rate && rate !== this.detectedSampleRate) {
-                        this.detectedSampleRate = rate;
-                        console.log(`[SystemAudioCapture] Detected sample rate: ${rate}Hz`);
-                        this.emit('sample_rate_changed', rate);
-                    }
-                };
+                const pollRate = () => this.announceRate();
                 
                 // Poll quickly initially, then once after SCK is likely fully initialized.
                 // Store timer IDs so stop() can cancel them if called before they fire —
