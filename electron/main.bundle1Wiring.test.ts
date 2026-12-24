@@ -29,6 +29,12 @@ describe('main.ts wiring: fault drill', () => {
     });
 });
 
+describe('main.ts wiring: mic-stall drill', () => {
+    it('silences the capture that is current when the timer fires', () => {
+        expect(src).toContain('this.microphoneCapture?.drillStall();');
+    });
+});
+
 describe('main.ts wiring: silent-listener failover', () => {
     it('the watch exists only with the router flag, is armed on the ear\'s first connected status, and is fed captions', () => {
         expect(src).toContain('const silence = this.routerEnabled ? createEarSilenceWatch({ tailMs: earSilenceTailMsFromEnv() }) : null;');

@@ -2559,7 +2559,8 @@ export class AppState {
 
   /**
    * Fault drill (bundle-1 SPEC 7), armed at meeting start. parseDrill refuses unless unpackaged + harness start + router flag;
-   * a refusal arms nothing and says why. router-drop closes the router session's socket; ear-mute feeds the current ear zeros.
+   * a refusal arms nothing and says why. router-drop closes the router session's socket; ear-mute feeds the current ear zeros;
+   * mic-stall silences the current microphone capture.
    */
   private armFaultDrill(): void {
     const spec = process.env.NATIVELY_FAULT_DRILL;
@@ -2577,6 +2578,9 @@ export class AppState {
         if (f.kind === 'router-drop') {
           if (this.routerSession) this.routerSession.drillDrop();
           else console.log('[Drill] router-drop skipped: no router session');
+        } else if (f.kind === 'mic-stall') {
+          this.microphoneCapture?.drillStall();
+          console.log('[Drill] mic-stall');
         } else {
           this.drillMutedEar = this.liveRouter;
           console.log(`[Drill] ear-mute model=${this.liveRouter?.getModel() ?? '-'}`);
