@@ -274,7 +274,7 @@ function backupSettled(line: string): void {
 
 /** Wait before the one mid-meeting restart. In tol.mjs (2026-12-22) VRAM was back to baseline within 8.1 s and 9.5 s of a kill; shorter is unmeasured. */
 export const LLAMA_RESTART_DELAY_MS = 8_000;
-/** The one restart. It does not register the crash handler again: that, plus the handler being one-shot, IS the limit of one. */
+/** The one restart. The handler it registers again only logs: that, plus the handler being one-shot, IS the limit of one. */
 async function restartLlama(env: NodeJS.ProcessEnv, gen: number): Promise<void> {
     const why = llamaWhy();
     console.warn(`[LLMHelper] local backup: DOWN (llama ${why}); restarting in ${LLAMA_RESTART_DELAY_MS}ms`);
@@ -282,6 +282,7 @@ async function restartLlama(env: NodeJS.ProcessEnv, gen: number): Promise<void> 
     if (gen !== meetingGen) return;
     await startLlama(env);
     if (gen !== meetingGen) return;
+    if (llamaState() === 'ready') setLlamaCrashHandler(() => { console.warn(`[LLMHelper] local backup: NONE (llama ${llamaWhy()}; the one restart is used)`); });
     backupSettled(llamaState() === 'ready' ? `llama (restarted after ${why})` : `NONE (llama restart failed: ${llamaWhy()})`);
 }
 

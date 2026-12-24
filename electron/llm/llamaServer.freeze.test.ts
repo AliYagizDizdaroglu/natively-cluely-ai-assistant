@@ -11,21 +11,26 @@ vi.mock('./llamaServer', async (orig) => {
         startLlama: (env: NodeJS.ProcessEnv) => real.startLlama(env, fake.deps),
         stopLlama: () => real.stopLlama(fake.deps),
         meetingResourcesLine: async () => 'resources (fake)',
+        // the leg calls it without deps: the real check must never get the real taskkill here
+        checkLlamaFrozen: (reason: string, deps?: any) => real.checkLlamaFrozen(reason, deps ?? fake.deps),
     };
 });
 
-import { checkLlamaFrozen, llamaState, resetLlamaForTest } from './llamaServer';
+import { checkLlamaFrozen, startLlama, setLlamaCrashHandler, llamaState, resetLlamaForTest } from './llamaServer';
+import { llamaChatStream } from './llamaLocal';
+import { QwenDeadlineError } from './qwenLocal';
 import { qwenMeetingStart, qwenMeetingEnd, backupBackend, setBackupForTest, LLAMA_RESTART_DELAY_MS } from './qwenFallback';
 import { captureConsole } from './hedgeTestKit';
 
 const ENV = { NATIVELY_QWEN_FALLBACK: '1', NATIVELY_LOCAL_LLAMA: '1' } as NodeJS.ProcessEnv;
 let spawned: number[], killed: number[], frozen: boolean;
+let children: EventEmitter[];
 let cons: ReturnType<typeof captureConsole>;
 
 beforeEach(() => {
     vi.useFakeTimers();
     resetLlamaForTest(); setBackupForTest('llama');
-    spawned = []; killed = []; frozen = false;
+    spawned = []; killed = []; frozen = false; children = [];
     let pid = 100;
     fake.deps = {
         platform: 'win32', home: 'C:\\Users\\tester', electronPid: 1, execPath: 'electron.exe',
@@ -37,7 +42,7 @@ beforeEach(() => {
         },
         spawn: (file: string) => {
             const child = Object.assign(new EventEmitter(), { pid: file === 'electron.exe' ? 999 : pid++, unref: (): void => undefined });
-            if (file !== 'electron.exe') { spawned.push(child.pid); frozen = false; }   // a new process answers again
+            if (file !== 'electron.exe') { spawned.push(child.pid); children.push(child); frozen = false; }   // a new process answers again
             return child;
         },
         run: async (file: string, args: string[]) => { if (file === 'taskkill') killed.push(Number(args[1])); return ''; },
@@ -75,5 +80,49 @@ describe('meeting scope: a frozen server', () => {
         await vi.advanceTimersByTimeAsync(LLAMA_RESTART_DELAY_MS);
         expect(spawned).toEqual([100]);
         expect(llamaState()).toBe('off');
+    });
+});
+
+describe('the one restart is used up', () => {
+    const NONE = (why: string) => `[LLMHelper] local backup: NONE (llama ${why}; the one restart is used)`;
+    const FROZEN = 'frozen (no health answer after missed first word)';
+    const freeze = async () => { frozen = true; const c = checkLlamaFrozen('missed first word', fake.deps); await vi.advanceTimersByTimeAsync(500); await c; };
+    async function restarted() {
+        await qwenMeetingStart(ENV);
+        await freeze();
+        await vi.advanceTimersByTimeAsync(LLAMA_RESTART_DELAY_MS);
+        expect(llamaState()).toBe('ready');
+        cons.lines.length = 0;
+    }
+    it('a second freeze: one NONE line with the reason, no restart', async () => {
+        await restarted();
+        await freeze();
+        await vi.advanceTimersByTimeAsync(LLAMA_RESTART_DELAY_MS);
+        expect(backupLines()).toEqual([NONE(FROZEN)]);
+        expect(spawned).toEqual([100, 101]);
+    });
+    it('a crash after the restart: the same line', async () => {
+        await restarted();
+        children[1].emit('exit', 1, null);
+        await vi.advanceTimersByTimeAsync(LLAMA_RESTART_DELAY_MS);
+        expect(backupLines()).toEqual([NONE('exited code=1')]);
+        expect(spawned).toEqual([100, 101]);
+    });
+});
+
+describe('the real leg joined to the real check', () => {
+    it('a frozen server: deadline -> check -> one kill, state down, the handler once', async () => {
+        let crashes = 0;
+        setLlamaCrashHandler(() => { crashes++; });
+        await startLlama(ENV);
+        frozen = true;
+        const hang = ((_u: string, init: RequestInit) => new Promise<Response>((_, rej) => init.signal!.addEventListener('abort', () => rej(new Error('aborted')), { once: true }))) as unknown as typeof fetch;
+        const settled = llamaChatStream({ systemInstruction: 'SYS', userMessage: 'USER', fetchImpl: hang }).next().then((): unknown => null, (e: unknown): unknown => e);
+        await vi.advanceTimersByTimeAsync(8333);
+        expect(await settled).toBeInstanceOf(QwenDeadlineError);
+        await vi.advanceTimersByTimeAsync(500);
+        expect(killed).toEqual([100]);
+        expect(llamaState()).toBe('down');
+        expect(crashes).toBe(1);
     });
 });
