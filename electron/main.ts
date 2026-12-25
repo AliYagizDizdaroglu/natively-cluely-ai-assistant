@@ -2456,6 +2456,7 @@ export class AppState {
   public setLiveMode(mode: 'off' | 'suggest' | 'auto'): void {
     const next = mode === 'suggest' || mode === 'auto' ? mode : 'off';
     const wasRunning = this.liveMode !== 'off';
+    const spotted = this.spotter !== null;
     this.liveMode = next;
     const { CredentialsManager } = require('./services/CredentialsManager');
     CredentialsManager.getInstance().setLiveMode(next);
@@ -2465,6 +2466,8 @@ export class AppState {
     // the mode isn't 'auto', but an already-armed timer would otherwise still
     // fire into a mode that no longer wants the answer.
     if (next !== 'auto') this.resetTurn();
+    // resetTurn dropped the spotter, so applyPipeline below sees no change: the session still needs Version 1's instruction
+    if (spotted && next !== 'auto') this.askVersionRefresh();
     this.applyPipeline();   // before a session start below, so the spotter hears its `up`
     if (next === 'off') {
       this.stopLiveRouter();

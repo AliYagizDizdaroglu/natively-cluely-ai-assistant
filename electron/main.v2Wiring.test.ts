@@ -1,6 +1,7 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
+import ts from 'typescript';
 
 /**
  * Version 2 T6: main.ts passes events to the spotter and acts on its answer. No unit harness for main.ts, so every hook is pinned
@@ -138,6 +139,49 @@ describe('main.ts Version 2: switching', () => {
         before(mode, 'this.applyPipeline();', 'this.startRouterSession();');
         before(mode, "if (next !== 'auto') this.resetTurn();", 'this.applyPipeline();');
         before(src.slice(src.indexOf('this.setupSystemAudioPipeline();\n\n        // Start System Audio')), 'this.applyPipeline();', 'this.startRouterSession();');
+    });
+});
+
+/** The real mode-switch methods of main.ts, run on a bare object (main.ts itself cannot be imported). */
+function modeSwitch(version: 1 | 2) {
+    const names = ['public setLiveMode(', 'private applyPipeline(', 'private dropSpotter(', 'private resetTurn(', 'private askVersionRefresh('];
+    const js = ts.transpileModule(`class Bare { ${names.map(n => `${method(n)}\n  }`).join('\n')} }`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+    const Bare = new Function('require', `${js}; return Bare;`)(() => ({ CredentialsManager: { getInstance: () => ({ setLiveMode() {} }) } }));
+    const asked: string[] = [];
+    const noop = () => {};
+    const app = Object.assign(new Bare(), {
+        pipeline: { version }, liveMode: 'off', spotter: null, isMeetingActive: false,
+        routerSession: { refresh: (reason: string) => { asked.push(reason); } },
+        turn: { snapshot: () => ({ open: false }), reset: noop }, routerWiring: { turnIdentity: noop },
+        intelligenceManager: { setDetectorGroq: noop }, liveHold: { cancel: noop }, fragmentHold: { cancel: noop },
+        newSpotter: () => ({ reset: noop, session: noop }), watchSpotter: noop, clearSpotterWatch: noop,
+        stopLiveRouter: noop, stopRouterSession: noop, broadcast: noop,
+    });
+    return { asked, to: (mode: 'off' | 'suggest' | 'auto') => app.setLiveMode(mode) };
+}
+
+describe('main.ts: the Live mode and the version refresh', () => {
+    beforeEach(() => { vi.spyOn(console, 'log').mockImplementation(() => {}); });
+    afterEach(() => { vi.restoreAllMocks(); });
+    it('Version 2 asks when hands-free is left and again on the way back', () => {
+        const m = modeSwitch(2);
+        m.to('auto');
+        expect(m.asked).toEqual(['version']);
+        m.to('suggest');
+        expect(m.asked).toEqual(['version', 'version']);
+        m.to('auto');
+        expect(m.asked).toEqual(['version', 'version', 'version']);
+    });
+    it('Version 2 asks nothing when the Live mode goes off: the session is stopped', () => {
+        const m = modeSwitch(2);
+        m.to('auto');
+        m.to('off');
+        expect(m.asked).toEqual(['version']);
+    });
+    it('Version 1 never asks', () => {
+        const m = modeSwitch(1);
+        for (const mode of ['auto', 'suggest', 'auto', 'off'] as const) m.to(mode);
+        expect(m.asked).toEqual([]);
     });
 });
 
