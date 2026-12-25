@@ -22,9 +22,9 @@ const ROUTER4_TOOLS = [{ functionDeclarations: [
   { name: 'hand_off', description: 'Gives the question to the expert. Use it for every question that is not easy.' },
 ] }];
 
-/** NATIVELY_LIVE_ROUTER_MODEL: unset = gemini-3.8-live. Any other value than the two models is refused at start-up. */
+/** NATIVELY_LIVE_ROUTER_MODEL: unset = gemini-4-live (user ruling 2026-12-24); gemini-3.8-live is the way back. Any other value than the two models is refused at start-up. */
 export function readRouterModel(raw: string | undefined): { model: string; source: 'default' | 'env' } {
-  if (raw === undefined) return { model: ROUTER_MODEL, source: 'default' };
+  if (raw === undefined) return { model: ROUTER4_MODEL, source: 'default' };
   if (raw !== ROUTER_MODEL && raw !== ROUTER4_MODEL) throw new Error(`NATIVELY_LIVE_ROUTER_MODEL=${JSON.stringify(raw)} is not allowed: use ${ROUTER_MODEL} or ${ROUTER4_MODEL}, or unset it`);
   return { model: raw, source: 'env' };
 }

@@ -219,7 +219,8 @@ describe('routerPreflight', () => {
         '[Main] Live Mode status: connected',
         '[Router] ear model=gemini-3.1-flash-live-preview',
     ];
-    const env = { NATIVELY_ROUTER_CONTEXT_SHA12: 'abc123abc123' };
+    const on38 = { NATIVELY_LIVE_ROUTER_MODEL: 'gemini-3.8-live' };   // these logs are 3.8 logs; unset means gemini-4-live
+    const env = { ...on38, NATIVELY_ROUTER_CONTEXT_SHA12: 'abc123abc123' };
     const fails = (lines: string[]) => lines.filter((l) => l.startsWith('FAIL'));
 
     it('passes a complete healthy log', () => {
@@ -249,7 +250,7 @@ describe('routerPreflight', () => {
         expect(routerPreflight(bad, env).ok).toBe(false);
     });
     it('with NATIVELY_ROUTER_CONTEXT_SHA12 unset it prints the sha and does not gate it', () => {
-        const r = routerPreflight([connect({ ctx: 'ffffffffffff' }), ...good.slice(1)].join('\n'), {});
+        const r = routerPreflight([connect({ ctx: 'ffffffffffff' }), ...good.slice(1)].join('\n'), on38);
         expect(r.ok).toBe(true);
         expect(r.lines.join('\n')).toContain('ffffffffffff');
     });
@@ -408,11 +409,12 @@ describe('routerPreflight on a gemini-4-live run', () => {
         expect(ok([c4(), ...rest, c4(), '[Router] session close gen=1 code=- reason=goAway stale=no quota=no', '[Router] session up setup_ms=500 promoted=yes'])).toBe(true);
     });
     it('a model other than the expected one fails in both directions', () => {
-        expect(ok([c4(), ...rest], {})).toBe(false);
+        expect(ok([c4(), ...rest], {})).toBe(true);   // unset = the app's default, gemini-4-live
         expect(ok([c38, ...rest])).toBe(false);
         expect(ok([c4('gemini-3.8-live'), ...rest])).toBe(false);
         expect(ok([c38.replace('gemini-3.8-live', 'gemini-4-live'), ...rest], {})).toBe(false);
-        expect(ok([c38, ...rest], {})).toBe(true);
+        expect(ok([c38, ...rest], {})).toBe(false);
+        expect(ok([c4(), ...rest], { NATIVELY_LIVE_ROUTER_MODEL: 'gemini-3.8-live' })).toBe(false);
         expect(ok([c38, ...rest], { NATIVELY_LIVE_ROUTER_MODEL: 'gemini-3.8-live' })).toBe(true);
     });
     it('fails a wrong sha, a context, a block, or a 3.8 smoke sha', () => {

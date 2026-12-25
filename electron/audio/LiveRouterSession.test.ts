@@ -517,10 +517,10 @@ describe('bundle-1 drillDrop (fault drill router-drop)', () => {
     expect(h.logs.some((l) => l.includes('session close'))).toBe(false);
   });
 });
-// Design 2026-12-22 (live4-router): the switch NATIVELY_LIVE_ROUTER_MODEL. With it unset the config and the log lines are today's.
+// Design 2026-12-22 (live4-router): the switch NATIVELY_LIVE_ROUTER_MODEL. Unset = gemini-4-live (user, 2026-12-24); gemini-3.8-live is the way back.
 describe('readRouterModel (NATIVELY_LIVE_ROUTER_MODEL)', () => {
   it('unset is the default, both model names are accepted', () => {
-    expect(readRouterModel(undefined)).toEqual({ model: 'gemini-3.8-live', source: 'default' });
+    expect(readRouterModel(undefined)).toEqual({ model: 'gemini-4-live', source: 'default' });
     expect(readRouterModel('gemini-3.8-live')).toEqual({ model: 'gemini-3.8-live', source: 'env' });
     expect(readRouterModel('gemini-4-live')).toEqual({ model: 'gemini-4-live', source: 'env' });
     expect(ROUTER4_MODEL).toBe('gemini-4-live');
