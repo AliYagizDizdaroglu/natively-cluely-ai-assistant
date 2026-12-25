@@ -160,12 +160,51 @@ describe('follower', () => {
         it('a part of the joined text that was sent is a repeat too', () => {
             const r = two('Assume ten million users.');
             r.turn.answerDue(2, r.now());
-            r.say('Ten million users.');
+            r.say('Assume ten million users.');
             r.wait(4000);
             expect(r.sent[2].follows!.why).toBe('follow-repeat');
         });
-        it('words that only look contained are not ("in go" in "within google")', () => {
-            expect(two('In Go.', 'Explain the caching used within Google.').sent[1].follows!.why).toBe('sent');
+        it('under 4 words is never a repeat: "Why?" contained in T1 goes out joined', () => {
+            const first = 'Tell me why you chose a hash map.';
+            const r = two('Why?', first);
+            expect(r.sent[1].follows!.why).toBe('sent');
+            expect(r.sent[1].text).toBe(`${first} Why?`);
+        });
+        it('"In Java?" after "... in Go" goes out', () => {
+            expect(two('In Java?', 'Explain how you would write the limiter in Go.').sent[1].follows!.why).toBe('sent');
+        });
+        it('the same frame with one swapped content word goes out, however similar', () => {
+            const r = two('How would you build a small rate limiter in Java?', 'How would you build a small rate limiter in Go');
+            expect(r.sent[1].follows!.why).toBe('sent');
+            expect(r.sent[1].text).toBe('How would you build a small rate limiter in Java?');
+        });
+        for (const own of ['Explain how a hash map handles no collisions.', 'Why a hash map handles collisions.']) {
+            it(`one new word is enough: ${own}`, () => {
+                expect(two(own).sent[1].follows!.why).toBe('sent');
+            });
+        }
+        const HEARD = 'Explain how a hashmap handles collisions and resizing under load';   // the ear's spelling
+        const TYPED = 'Explain how a hash map handles collisions and resizing under load.';
+        it('two spellings of a transcript T1 is not a repeat: similarity is only for the ear\'s words', () => {
+            expect(two(TYPED, `${HEARD}.`).sent[1].follows!.why).toBe('sent');
+        });
+        const fromEar = (heard: string, typed: string) => {
+            const r = rig();
+            r.turn.liveClaim(heard, r.now());
+            r.turn.detected('live', r.now());
+            r.wait(10_000);
+            expect(r.sent[0].fromLive).toBe(true);
+            r.turn.answerDue(1, r.now());
+            r.wait(1000);
+            r.final(typed);
+            r.wait(4000);
+            return r.sent[1].follows!.why;
+        };
+        it('T1 sent on the ear\'s words only, then its transcript spelled differently: one answer', () => {
+            expect(fromEar(HEARD, TYPED)).toBe('follow-repeat');
+        });
+        it('not even then for own words under 4 words', () => {
+            expect(fromEar('Explain the hashmap collisions', 'The hashmap collisions.')).toBe('sent');   // 3 words, over the threshold
         });
         const Q = 'How does a hash map handle collisions';   // Deepgram lost the "?": unsealed
         it('ending in "?" goes out when T1 has no answer', () => {
@@ -182,19 +221,6 @@ describe('follower', () => {
         });
         it('ending without "?" stays unsent when T1 failed', () => {
             expect(two(T1, T1, false).sent[1].follows!.why).toBe('follow-repeat');
-        });
-        it('T1 sent on the ear\'s words only, then its transcript: nothing', () => {
-            const r = rig();
-            r.turn.liveClaim('Explain how a hash map handles collisions', r.now());
-            r.turn.detected('live', r.now());
-            r.wait(20_000 - 14_000);
-            r.wait(4000);
-            expect(r.sent[0].fromLive).toBe(true);
-            r.turn.answerDue(1, r.now());
-            r.wait(1000);
-            r.final(T1);
-            r.wait(4000);
-            expect(r.sent[1].follows!.why).toBe('follow-repeat');
         });
     });
 

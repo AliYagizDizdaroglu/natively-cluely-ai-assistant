@@ -31,22 +31,32 @@ export function followerAsksNothing(own: string): boolean {
 
 const ENDS_ASKING = /\?["'”’)\]]*$/;
 
-/** R2: equal to, contained in (whole words), or near-identical to the text that was sent. */
-function repeats(own: string, sent: string): boolean {
-    return ` ${normalizeForContainment(sent)} `.includes(` ${normalizeForContainment(own)} `) || jaccardSimilarity(own, sent) >= DEDUP_THRESHOLD;
+/** Words that ask for nothing new by themselves. Question words, negations and "go" are not here: swapping or adding one changes the question. */
+const GRAMMAR = new Set(('a an the and or but so to of in on at for with from by as is are was were be been do does did you your we our i me my ' +
+    'it its this that these those they them their there then can could would will should have has had if about just also please um uh').split(' '));
+
+/**
+ * R2: own words of 4+, every content word of which the sent text already holds. `heard`: that text is the ear's words alone, spelled
+ * differently from the transcript, so the deduper's similarity counts too.
+ */
+function repeats(own: string, sent: string, heard: boolean): boolean {
+    if (own.split(/\s+/).length < 4) return false;
+    const have = new Set(normalizeForContainment(sent).split(' '));
+    const content = normalizeForContainment(own).split(' ').filter((w) => !GRAMMAR.has(w));
+    return (content.length > 0 && content.every((w) => have.has(w))) || (heard && jaccardSimilarity(own, sent) >= DEDUP_THRESHOLD);
 }
 
 /**
  * What a follower of `leaderText` sends for its own words. R1: they go alone only if they are a question by themselves; else after the
  * leader's text, and so too when that mentions the screen, so the screenshot is taken again. `leaderAnswered`: an answer is committed
- * and has not failed so far; a repeat that ends in "?" goes out when not.
+ * and has not failed so far; a repeat that ends in "?" goes out when not. `leaderHeard`: the leader went out on the ear's words alone.
  */
-export function followerPlan(own: string, leaderText: string, leaderAnswered: boolean): { text: string; joined: boolean; why: FollowWhy } {
+export function followerPlan(own: string, leaderText: string, leaderAnswered: boolean, leaderHeard = false): { text: string; joined: boolean; why: FollowWhy } {
     const t = own.trim();
     const asks = ENDS_ASKING.test(t);
     const alone = ((asks && t.split(/\s+/).length >= 4) || looksLikeCodingRequest(t)) && !mentionsScreen(leaderText);
     const why: FollowWhy = followerAsksNothing(t) ? 'follow-empty'
-        : repeats(t, leaderText) && (leaderAnswered || !asks) ? 'follow-repeat'
+        : repeats(t, leaderText, leaderHeard) && (leaderAnswered || !asks) ? 'follow-repeat'
         : 'sent';
     return { text: alone ? t : `${leaderText} ${t}`, joined: !alone, why };
 }
