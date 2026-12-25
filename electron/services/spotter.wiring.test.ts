@@ -530,3 +530,21 @@ describe('Version 2 in noise: an assumed stop', () => {
         expect(a.finalizes).toHaveLength(0);
     });
 });
+
+describe('T11 review F2: the words 4 Live heard go out with the lead-in', () => {
+    it('a Finalize answered after 300 ms: one answer holding both, no correction', async () => {
+        const a = app(); a.setVersion(2);
+        await a.voice(true); await a.wait(8000);
+        await a.interim();
+        await a.final('So that is how the team is organised.');
+        await a.wait(1500);
+        await a.interim();
+        await a.wait(1400);
+        await a.call4('question');
+        await a.wait(300);
+        await a.final('What is an ROC curve?');
+        await a.wait(15_000);
+        expect(a.committed).toHaveLength(1);
+        expect(a.texts()[0]).toContain('ROC curve');
+    });
+});
