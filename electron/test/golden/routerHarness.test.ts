@@ -410,6 +410,8 @@ describe('routerPreflight on a gemini-4-live run', () => {
     });
     it('a model other than the expected one fails in both directions', () => {
         expect(ok([c4(), ...rest], {})).toBe(true);   // unset = the app's default, gemini-4-live
+        const v2 = c4('gemini-4-live', { instr: '053cf6a6ba6c' });   // Version 2 has its own instruction; neither version may fly with the other's
+        expect([ok([v2, ...rest], { NATIVELY_PIPELINE: '2' }), ok([v2, ...rest], {}), ok([c4(), ...rest], { NATIVELY_PIPELINE: '2' })]).toEqual([true, false, false]);
         expect(ok([c38, ...rest])).toBe(false);
         expect(ok([c4('gemini-3.8-live'), ...rest])).toBe(false);
         expect(ok([c38.replace('gemini-3.8-live', 'gemini-4-live'), ...rest], {})).toBe(false);
