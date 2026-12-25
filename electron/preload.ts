@@ -850,6 +850,16 @@ contextBridge.exposeInMainWorld("electronAPI", {
   // ── Live Mode (Gemini Live listener) ──
   setLiveMode: (mode: 'off' | 'suggest' | 'auto') => ipcRenderer.invoke("live-mode:set", mode),
   getLiveMode: () => ipcRenderer.invoke("live-mode:get"),
+  // ── Pipeline version (1 = today, 2 = 4 Live also spots questions) ──
+  getPipelineStatus: () => ipcRenderer.invoke("pipeline:get"),
+  setPipelineVersion: (version: 1 | 2) => ipcRenderer.invoke("pipeline:set", version),
+  onPipelineStatus: (callback: (status: { version: 1 | 2; source: 'env' | 'setting' | 'default'; fallback?: 'saved-invalid' | 'router-off' | 'router-model' | 'revive-off'; spotterDown?: true }) => void) => {
+    const subscription = (_: any, status: any) => callback(status)
+    ipcRenderer.on("pipeline-status", subscription)
+    return () => {
+      ipcRenderer.removeListener("pipeline-status", subscription)
+    }
+  },
   // ── Whisper→chip detection pipeline (independent on/off) ──
   setDetectionEnabled: (enabled: boolean) => ipcRenderer.invoke("detection:set-enabled", enabled),
   getDetectionEnabled: () => ipcRenderer.invoke("detection:get-enabled"),
@@ -871,7 +881,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
       ipcRenderer.removeListener("live-mode-status", subscription)
     }
   },
-  onLiveQuestion: (callback: (data: { question: string; intent: 'verbal' | 'coding' | 'behavioral'; replace?: boolean }) => void) => {
+  onLiveQuestion: (callback: (data: { question: string; intent: 'verbal' | 'coding' | 'behavioral'; replace?: boolean; joinsTurn?: number }) => void) => {
     const subscription = (_: any, data: any) => callback(data)
     ipcRenderer.on("live-question", subscription)
     return () => {

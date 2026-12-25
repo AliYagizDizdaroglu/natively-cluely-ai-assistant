@@ -70,6 +70,7 @@ interface Message {
     metrics?: StreamMetrics;
     hasScreenshot?: boolean;
     screenshotPreview?: string;
+    joined?: true;
     isCode?: boolean;
     intent?: string;
     isNegotiationCoaching?: boolean;
@@ -862,7 +863,7 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({ onEndMeeting, ove
                 setIsProcessing(true);
                 setIsExpanded(true);
                 setInFlightQuestion({ question: data.question, intent: data.intent });
-                setMessages(prev => applyLiveQuestion(prev as AnswerMessage[], data.question, data.replace === true, () => `live-${Date.now()}`) as Message[]);
+                setMessages(prev => applyLiveQuestion(prev as AnswerMessage[], data.question, data.replace === true, () => `live-${Date.now()}`, data.joinsTurn) as Message[]);
             }));
         }
 
@@ -2648,6 +2649,19 @@ Provide only the answer, nothing else.`;
                             {(messages.length > 0 || isManualRecording || isProcessing) && (
                                 <motion.div ref={scrollContainerRef} className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3 no-drag" style={{ scrollbarWidth: 'none', minHeight: '60px' }}>
                                     {messages.map((msg) => {
+                                        // A question joined to the answer above it: a thin divider, not a bubble. The text wraps, never cut.
+                                        if (msg.role === 'user' && msg.joined) {
+                                            const line = `h-px flex-1 min-w-[16px] ${isLightTheme ? 'bg-black/10' : 'bg-white/10'}`;
+                                            return (
+                                                <div key={msg.id} data-joined="true" className="w-full flex items-center gap-2 animate-fade-in-up">
+                                                    <div className={line} />
+                                                    <div className="max-w-[80%] text-center text-[12px] leading-snug overlay-text-muted whitespace-pre-wrap break-words">
+                                                        {msg.text.replace(/^🎙 /, '')}
+                                                    </div>
+                                                    <div className={line} />
+                                                </div>
+                                            );
+                                        }
                                         // Every row spans the full inner width of the scroll
                                         // container, which itself rides the shell's animated
                                         // width. Bubble max-widths are percentages so the text

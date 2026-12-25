@@ -14,6 +14,7 @@ export interface AppSettings {
     knowledgeMode?: boolean;
     phoneMirrorEnabled?: boolean;
     phoneMirrorExposeOnLan?: boolean;
+    pipelineVersion?: 1 | 2;   // hand-editable and not validated on load: read it as unknown (services/pipelineVersion.ts)
 }
 
 export class SettingsManager {

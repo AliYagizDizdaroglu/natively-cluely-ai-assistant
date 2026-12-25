@@ -30,6 +30,10 @@ export interface AnswerMessage {
     label?: string;
     /** The source label in force when the bubble was created; a later source event never relabels it. */
     sourceLabel?: string;
+    /** A 🎙 row that continues the answer above it: drawn as a divider. */
+    joined?: true;
+    /** On a 🎙 row (joined or not): the turn this question follows; that turn's late "(full answer)" stays above it. */
+    joinsTurn?: number;
     [k: string]: unknown;
 }
 
@@ -138,6 +142,18 @@ function replaceFirstOfTurn(prev: AnswerMessage[], first: number, turnId: number
 }
 
 /**
+ * A new keyed row. A "(full answer)" whose turn a later 🎙 row names (`joinsTurn`: Version 2 only) goes right after
+ * the last row of its own turn, above that question; everything else goes at the end.
+ */
+function addKeyedRow(prev: AnswerMessage[], row: AnswerMessage): AnswerMessage[] {
+    if (row.append === true && row.turnId !== undefined && prev.some((m) => m.joinsTurn === row.turnId)) {
+        const own = lastIndexWhere(prev, (m) => m.turnId === row.turnId);
+        if (own !== -1) return [...prev.slice(0, own + 1), row, ...prev.slice(own + 1)];
+    }
+    return [...prev, row];
+}
+
+/**
  * A token of a what_to_answer stream. `replace` is true only on the FIRST token of a
  * replacing stream (IntelligenceEngine emits it that way — R30): that token restarts the
  * last what_to_answer bubble in place, whether or not it is still marked streaming (the
@@ -184,7 +200,7 @@ export function applyAnswerToken(
                 return updated;
             }
         }
-        return [...prev, { id: newId(), role: 'system', text: token, intent: 'what_to_answer', isStreaming: true, ...fields, ...withCues }];
+        return addKeyedRow(prev, { id: newId(), role: 'system', text: token, intent: 'what_to_answer', isStreaming: true, ...fields, ...withCues });
     }
 
     const tag = storedTag(meta);
@@ -244,7 +260,7 @@ export function applyFinalAnswer(
         }
         // fix1 M3: an append bubble always opens under its header, even when no append token came first.
         const label = meta.label ?? (meta.append ? '(full answer)' : undefined);
-        return [...prev, { ...finalize(null), ...keyedFields({ ...meta, label }) }];
+        return addKeyedRow(prev, { ...finalize(null), ...keyedFields({ ...meta, label }) });
     }
 
     const target = unkeyedStreamingTarget(prev, meta);
@@ -266,12 +282,19 @@ export function applyFinalAnswer(
     return [...prev, { ...finalize(null), ...storedTag(meta) }];
 }
 
-/** The 🎙 question bubble. replace=true rewrites the last 🎙 bubble's text. */
+/** Texts shown in place of an answer (IntelligenceEngine's placeholder, WhatToAnswerLLM's NO_ANSWER_SENTINEL): never joined to. */
+const FAILED_ANSWER_STARTS = ['Could you repeat that?', '[No answer — '];
+
+/**
+ * The 🎙 question bubble. replace=true rewrites the last 🎙 bubble's text (and keeps its `joined`). A new row is
+ * `joined` only when the last message is the finished answer of turn `joinsTurn`.
+ */
 export function applyLiveQuestion(
     prev: AnswerMessage[],
     question: string,
     replace: boolean,
-    newId: () => string
+    newId: () => string,
+    joinsTurn?: number
 ): AnswerMessage[] {
     if (replace) {
         const i = lastIndexWhere(prev, (m) => m.role === 'user' && m.text.startsWith('🎙 '));
@@ -282,5 +305,9 @@ export function applyLiveQuestion(
         }
     }
 
-    return [...prev, { id: newId(), role: 'user', text: `🎙 ${question}` }];
+    const last = prev[prev.length - 1];
+    const joined = joinsTurn !== undefined && last?.role === 'system' && last.intent === 'what_to_answer'
+        && !last.isStreaming && !!last.text && last.turnId === joinsTurn
+        && !FAILED_ANSWER_STARTS.some((start) => last.text.startsWith(start));
+    return [...prev, { id: newId(), role: 'user', text: `🎙 ${question}`, ...(joined ? { joined: true as const } : {}), ...(joinsTurn !== undefined ? { joinsTurn } : {}) }];
 }

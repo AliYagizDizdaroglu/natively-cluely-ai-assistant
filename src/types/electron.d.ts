@@ -235,7 +235,11 @@ export interface ElectronAPI {
   setLiveMode: (mode: 'off' | 'suggest' | 'auto') => Promise<{ mode: 'off' | 'suggest' | 'auto'; state: string }>
   getLiveMode: () => Promise<{ mode: 'off' | 'suggest' | 'auto'; state: string }>
   onLiveModeStatus: (callback: (data: { state: string; reason?: string }) => void) => () => void
-  onLiveQuestion: (callback: (data: { question: string; intent: 'verbal' | 'coding' | 'behavioral'; replace?: boolean }) => void) => () => void
+  onLiveQuestion: (callback: (data: { question: string; intent: 'verbal' | 'coding' | 'behavioral'; replace?: boolean; joinsTurn?: number }) => void) => () => void
+  // Pipeline version (1 = today, 2 = 4 Live also spots questions)
+  getPipelineStatus: () => Promise<{ version: 1 | 2; source: 'env' | 'setting' | 'default'; fallback?: 'saved-invalid' | 'router-off' | 'router-model' | 'revive-off'; spotterDown?: true }>
+  setPipelineVersion: (version: 1 | 2) => Promise<{ version: 1 | 2; source: 'env' | 'setting' | 'default'; fallback?: 'saved-invalid' | 'router-off' | 'router-model' | 'revive-off'; spotterDown?: true }>
+  onPipelineStatus: (callback: (status: { version: 1 | 2; source: 'env' | 'setting' | 'default'; fallback?: 'saved-invalid' | 'router-off' | 'router-model' | 'revive-off'; spotterDown?: true }) => void) => () => void
   // Whisper→chip detection pipeline (independent on/off)
   setDetectionEnabled: (enabled: boolean) => Promise<{ enabled: boolean }>
   getDetectionEnabled: () => Promise<{ enabled: boolean }>

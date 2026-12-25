@@ -1,0 +1,333 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createInterviewerTurn, readsFinished, type TurnDecision } from './interviewerTurn';
+import { ChipDeduper } from './ChipDeduper';
+import { reconcileLiveQuestion, reconcileWindowMs, type RecentSpeech, type ReconcileVerdict } from './questionReconcile';
+import { QuestionDetector } from './QuestionDetector';
+import { createSpotter, type Spotter, type SpotIntent } from './spotter';
+import { pickTurnDetection, turnDispatchInput } from './turnDispatch';
+import { answerStart, commitAnswer, commitSupersede, type CommitDeps, type CommitDetection } from './turnFeed';
+import { createAnswerQueue } from './answerQueue';
+import { applyLiveQuestion, type AnswerMessage } from '../../src/lib/answerMessages';
+import type { DetectionResponse } from '../llm/prompts/questionDetection';
+
+/**
+ * Version 2: the real turn machine, ChipDeduper, reconcileLiveQuestion, QuestionDetector and spotter, chained in main.ts's order
+ * (main.ts itself cannot be imported; main.v2Wiring.test.ts pins its hooks on the source). Fake clock, fake Groq, no network.
+ */
+beforeEach(() => { vi.useFakeTimers(); vi.spyOn(console, 'log').mockImplementation(() => {}); vi.spyOn(console, 'warn').mockImplementation(() => {}); });
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+
+type Intent = 'verbal' | 'coding' | 'behavioral';
+interface Input extends CommitDetection { question: string; intent: Intent; source: 'live' | 'whisper'; anchor?: string; verdict: ReconcileVerdict; turnDispatch?: true; standIn?: true; liveText?: string }
+
+function app(o: { queue?: boolean } = {}) {
+    const logs: string[] = [];
+    const log = (l: string) => { logs.push(l); };
+    const turn = createInterviewerTurn(undefined, readsFinished, { revive: true, seal: true, rescue: true });
+    const deduper = new ChipDeduper();
+    const recent: RecentSpeech[] = [];
+    const asked: { text: string; answer(r: DetectionResponse | null): Promise<void> }[] = [];
+    const committed: { question: string; intent: string; source: string; replace: boolean; joinsTurn?: number; turnId?: number }[] = [];
+    const running: number[] = [];
+    let rows: AnswerMessage[] = [];
+    let rowId = 0;
+    let detectorGroq = true;
+    let spotter: Spotter | null = null;
+    let version: 1 | 2 = 1;
+    let turnSeenId: number | null = null;
+    let turnDetection: Input | null = null;
+    let turnDedupId: number | undefined;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let calls = 0;
+    const queue = o.queue ? createAnswerQueue({ now: Date.now, setTimer: (fn, ms) => setTimeout(fn, ms), clearTimer: (h) => clearTimeout(h as never), log, stallMs: 0, startStallMs: 0, onNoFirstToken: () => {}, typedHoldMaxMs: 60_000 }) : null;
+
+    const newSpotter = () => createSpotter({
+        now: Date.now,
+        setTimer: (fn, ms) => setTimeout(fn, ms),
+        clearTimer: (h) => clearTimeout(h as never),
+        markSpotted: (id, at) => turn.markSpotted(id, at),
+        onMarked: (_id, _by, intent: SpotIntent | null) => {
+            sync();
+            turnDetection ??= { question: '', intent: intent ?? 'verbal', source: 'whisper', verdict: 'match', standIn: true };
+            queueMicrotask(tick);
+        },
+        askGroq: (text) => new Promise((resolve) => { asked.push({ text, answer: async (r) => { resolve(r); await vi.advanceTimersByTimeAsync(0); } }); }),
+        noEasyAnswer: () => {},
+        reopen: () => {},
+        log,
+    });
+    /** main's applyPipeline: a session event follows the switch (the refresh), modelled as arriving at once. */
+    const apply = (atTurnChange = false) => {
+        const want = version === 2;
+        if (want === (spotter !== null)) return;
+        const s = turn.snapshot();
+        if (!atTurnChange && s.open && !s.dispatched) return;
+        if (want) { spotter = newSpotter(); detectorGroq = false; spotter.session({ gen: 1, at: Date.now(), why: 'up' }); }
+        else { spotter!.reset(); spotter = null; detectorGroq = true; }
+    };
+    const turnIs = (prev: number | null, next: number | null) => { apply(true); spotter?.turnIs(prev, next, Date.now()); };
+    function sync() {
+        const id = turn.snapshot().id;
+        if (id === turnSeenId) return;
+        const prev = turnSeenId;
+        turnSeenId = id; turnDetection = null; turnDedupId = undefined;
+        turnIs(prev, id);
+    }
+    const deps = (): CommitDeps => ({
+        broadcast: (_c, p) => {
+            committed.push({ ...p });
+            rows = applyLiveQuestion(rows, p.question, p.replace, () => `q${++rowId}`, p.joinsTurn);
+        },
+        turnAnswered: (id, at) => turn.answered(id, at),
+        noteAnswered: () => {},
+        routerAnswered: () => {},
+        outcomeDispatched: () => {},
+        answerDetection: async (d, opts) => {
+            if (d.turnId == null) return;
+            running.push(d.turnId);
+            if (!opts.replace) rows = [...rows, { id: `a${++rowId}`, role: 'system', intent: 'what_to_answer', text: `answer ${d.turnId}`, turnId: d.turnId }];
+        },
+        now: Date.now,
+        logError: log,
+    });
+    function dispatch(d: Input) {
+        if (!d.turnDispatch) {   // the mark block (Auto)
+            const now = Date.now();
+            if (deduper.answeredDuplicate({ question: d.question, source: d.source, anchor: d.anchor })) return;
+            if (turn.lateReport(now)) return;
+            if (d.source === 'live' && spotter?.report31(d.verdict, now) === 'ignore') return;
+            if (d.source === 'live') turn.liveClaim(d.liveText ?? d.question, now);
+            turn.detected(d.source, now, undefined, undefined, undefined, undefined, d.source === 'live' ? (d.liveText ?? d.question) : d.question);
+            sync();
+            const verified = d.verdict === 'match' || d.verdict === 'paraphrase';
+            turnDetection = turnDetection?.standIn && verified ? d : pickTurnDetection(turnDetection, d);
+            spotter?.marked(turnSeenId!, d.source === 'live' ? '3.1' : 'rule', now);
+            tick();
+            return;
+        }
+        const v = deduper.admit({ question: d.question, source: d.source, anchor: d.anchor });
+        if (!v.admitted) return;
+        turnDedupId = v.id; deduper.markAnswered(v.id);
+        if (d.turnId != null) { turn.answerDue(d.turnId, Date.now()); spotter?.answered(d.turnId, Date.now()); }
+        commitAnswer(queue, d.turnId, answerStart(deps(), d, v.id!, 'fresh'));
+    }
+    const spotDispatched = (input: CommitDetection) => {
+        if (input.turnId == null) return;
+        const joins = spotter?.joinsTurn(input.turnId);
+        if (joins !== undefined) input.joinsTurn = joins;
+        spotter?.dispatched(input.turnId, Date.now());
+    };
+    const detector = new QuestionDetector({
+        client: { detect: async () => null },   // NO_GROQ: the text rule
+        snapshotProvider: { getRecentInterviewerTranscript: () => recent.map((r) => r.text).join(' '), getContextSnapshot: () => '' },
+        onChip: (c) => dispatch({ question: c.question, intent: c.intent, source: 'whisper', anchor: c.question, verdict: 'match' }),
+    });
+    function act(d: TurnDecision) {
+        if (d.kind === 'classify') {
+            void detector.detectNow(d.text).then((verdict) => {
+                const out = turn.detected('whisper', Date.now(), verdict, d.turn, d.finals, d.live);
+                if (out && out.outcome === 'declined') { log(`declined turn=${out.turn}`); spotter?.ruleNo(out.turn, Date.now()); }
+                if (out && out.outcome === 'revived') spotter?.marked(out.turn, 'rule', Date.now());
+                tick();
+            });
+        } else if (d.kind === 'dispatch' || d.kind === 'supersede') {
+            const base: Input = turnDetection ?? { question: d.text, intent: 'verbal', source: 'whisper', anchor: d.text, verdict: 'match' };
+            const input = turnDispatchInput(base, d, turn.snapshot().id) as Input;
+            spotDispatched(input);
+            if (d.kind === 'dispatch' || turnDedupId === undefined) { dispatch(input); return; }
+            deduper.extend(turnDedupId, d.text);
+            if (input.turnId != null) { turn.answerDue(input.turnId, Date.now()); spotter?.answered(input.turnId, Date.now()); }
+            commitSupersede(queue, input.turnId, { inPlace: answerStart(deps(), input, turnDedupId, 'inPlace'), fresh: answerStart(deps(), input, turnDedupId, 'fresh') });
+        } else if (d.kind === 'close') {
+            turnDetection = null; turnDedupId = undefined;
+            const prev = turnSeenId; turnSeenId = null;
+            turnIs(prev, null);
+        }
+    }
+    function tick() {
+        if (timer) { clearTimeout(timer); timer = null; }
+        sync();
+        for (let i = 0; i < 8; i++) {
+            const d = turn.tick(Date.now());
+            if (d.kind === 'idle' || d.kind === 'hold') break;
+            act(d);
+        }
+        const next = turn.nextTimerAt(Date.now());
+        if (next !== null) timer = setTimeout(tick, Math.max(0, next - Date.now()));
+    }
+
+    const wait = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); };
+    const voice = async (active: boolean) => { const at = Date.now(); spotter?.voice(active, at); turn.speech(active, at); tick(); await wait(0); };
+    /** A stretch of voice with interim words, then the stop and the final. */
+    const say = async (text: string, ms = 1500) => {
+        await voice(true);
+        await wait(ms);
+        turn.interim(); spotter?.words(Date.now());
+        await voice(false);
+        const at = Date.now();
+        recent.push({ text, at, final: true });
+        turn.final(text, at);
+        if (spotter) { sync(); const id = turn.snapshot().id; if (id !== null) spotter.final(id, text, at); }
+        detector.onTranscriptFinal({ speaker: 'interviewer', text, timestamp: at, final: true });
+        tick();
+        await wait(0);
+    };
+    const call4 = async (kind: 'question' | 'no', type?: 'behavioral' | 'verbal_technical' | 'coding_heavy') => {
+        spotter?.spot({ gen: 1, id: `c${++calls}`, kind, at: Date.now(), ...(type ? { type } : {}) });
+        await wait(0);
+    };
+    const report31 = async (question: string, intent: Intent = 'verbal') => {
+        const r = reconcileLiveQuestion(question, recent.filter((s) => s.at >= Date.now() - reconcileWindowMs(question)));
+        dispatch({ question: r.text, intent: r.verdict === 'replaced' ? 'verbal' : intent, source: 'live', anchor: r.anchor ?? undefined, verdict: r.verdict, liveText: question });
+        await wait(0);
+    };
+    const setVersion = (v: 1 | 2) => { version = v; apply(); };
+    return {
+        say, voice, wait, call4, report31, setVersion, committed, asked, logs, running, queue,
+        rows: () => rows,
+        texts: () => committed.map((c) => c.question),
+        groq: () => detectorGroq,
+        hasSpotter: () => spotter !== null,
+        lines: (p: string) => logs.filter((l) => l.startsWith(p)),
+    };
+}
+
+/** The text rule rejects it: no "?", no question word first. */
+const TOPIC = 'Right, now your own thoughts on regularisation, please.';   // over six words: reads finished, no unfinished hold
+const groqYes: DetectionResponse = { detected: true, question: 'thoughts on regularisation', intent: 'coding', confidence: 0.9 };
+
+describe('Version 2 in main order', () => {
+    it('a one-topic question only Groq finds is answered once', async () => {
+        const a = app(); a.setVersion(2);
+        await a.say(TOPIC);
+        await a.wait(2500);
+        expect(a.lines('declined')).toHaveLength(1);
+        expect(a.asked).toHaveLength(1);
+        expect(a.committed).toHaveLength(0);
+        await a.asked[0].answer(groqYes);
+        expect(a.texts()).toEqual([TOPIC]);   // ticked at once: a parked turn's own next timer is the 8 s fail-safe
+        await a.wait(15_000);
+        expect(a.texts()).toEqual([TOPIC]);
+        expect(a.committed[0].intent).toBe('coding');   // Groq alone marked: its type
+        expect(a.asked).toHaveLength(1);
+    });
+
+    it("4 Live's question, then 3.1's report of it: one answer", async () => {
+        const a = app(); a.setVersion(2);
+        await a.say(TOPIC);
+        await a.wait(1200);
+        await a.call4('question', 'behavioral');
+        await a.wait(300);
+        await a.report31('What are your thoughts on regularisation?');
+        await a.wait(15_000);
+        expect(a.texts()).toEqual([TOPIC]);
+        expect(a.asked).toHaveLength(0);
+    });
+
+    it('a stand-in from 4 Live gives way to a verified 3.1 mark that comes before the dispatch', async () => {
+        const a = app(); a.setVersion(2);
+        await a.say('Right, your thoughts on regularisation and');   // unfinished: the dispatch waits
+        await a.wait(900);
+        await a.call4('question', 'behavioral');
+        expect(a.committed).toHaveLength(0);
+        await a.report31('What are your thoughts on regularisation?');
+        await a.wait(15_000);
+        expect(a.committed).toHaveLength(1);
+        expect(a.committed[0].intent).toBe('verbal');   // 3.1's verified type, not the stand-in's
+    });
+
+    it('a report the words do not support, after a valid "no", passes and is logged would-ignore', async () => {
+        const a = app(); a.setVersion(2);
+        await a.say('So that is how the team is organised.');
+        await a.wait(1200);
+        await a.call4('no');
+        await a.wait(1500);
+        expect(a.asked).toHaveLength(0);
+        await a.report31('How would you shard a busy database?');
+        await a.wait(15_000);
+        expect(a.lines('[Spot] report31')).toEqual(['[Spot] report31 would-ignore turn=1 why=valid-no']);
+        expect(a.committed).toHaveLength(1);
+    });
+
+    it('a follow-up on an open answered turn: 4 Live keeps its call, the turn is corrected, Groq is not asked', async () => {
+        const a = app(); a.setVersion(2);
+        await a.say('Explain how a hash map handles collisions.');
+        await a.wait(4000);
+        expect(a.committed).toHaveLength(1);
+        await a.say('Your thoughts on resizing too.');
+        await a.wait(1000);
+        await a.call4('question');
+        await a.wait(15_000);
+        expect(a.lines('[Spot] call=question').some((l) => l.includes('used=kept why=follow-up'))).toBe(true);
+        expect(a.committed.map((c) => c.replace)).toEqual([false, true]);
+        expect(a.asked).toHaveLength(0);
+    });
+
+    it('1 to 2 to 1 with Groq in flight: the answer that comes late marks nothing', async () => {
+        const a = app();
+        await a.say('Explain what a bloom filter is.');
+        await a.wait(12_000);
+        expect(a.committed).toHaveLength(1);
+        a.setVersion(2);
+        expect(a.groq()).toBe(false);
+        await a.say(TOPIC);
+        await a.wait(2500);
+        expect(a.asked).toHaveLength(1);
+        a.setVersion(1);
+        expect(a.hasSpotter()).toBe(true);        // the turn is open and not dispatched: at the next turn
+        await a.wait(15_000);                     // the declined turn closes
+        expect(a.hasSpotter()).toBe(false);
+        expect(a.groq()).toBe(true);
+        await a.asked[0].answer(groqYes);
+        await a.wait(15_000);
+        expect(a.committed).toHaveLength(1);
+        expect(a.lines('[Spot] groq asked')).toHaveLength(0);   // reset() dropped the answer on its way
+        await a.say('Explain how consistent hashing works.');
+        await a.wait(12_000);
+        expect(a.committed).toHaveLength(2);
+    });
+
+    it('a correction of a joined second question, on screen: the first row is untouched', async () => {
+        const a = app(); a.setVersion(2);
+        await a.say('What is a race condition in threaded code?');
+        await a.wait(1500);
+        await a.say('Explain how you would prevent one.');
+        await a.wait(4000);
+        expect(a.committed[1].joinsTurn).toBe(1);
+        await a.say('Using only a mutex.');
+        await a.wait(15_000);
+        expect(a.committed[2]).toMatchObject({ replace: true, joinsTurn: 1 });
+        const questions = a.rows().filter((r) => r.role === 'user');
+        expect(questions.map((r) => [r.text.slice(2).trim(), r.joined === true])).toEqual([
+            ['What is a race condition in threaded code?', false],
+            ['Explain how you would prevent one. Using only a mutex.', true],
+        ]);
+    });
+
+    it('a correction of a joined second question while it is queued: one commit, still joined to the first', async () => {
+        const a = app({ queue: true }); a.setVersion(2);
+        await a.say('What is a race condition in threaded code?');   // its answer never ends below: turn 2 waits
+        await a.wait(1500);
+        await a.say('Explain how you would prevent one.');
+        await a.wait(4000);
+        await a.say('Using only a mutex.');
+        await a.wait(3000);
+        expect(a.committed).toHaveLength(1);
+        a.queue!.ended(1, 'completed');
+        await a.wait(0);
+        expect(a.committed).toHaveLength(2);
+        expect(a.committed[1]).toMatchObject({ question: 'Explain how you would prevent one. Using only a mutex.', replace: false, joinsTurn: 1 });
+        expect(a.rows().filter((r) => r.role === 'user')[0].text).toContain('race condition');
+    });
+
+    it('Version 1: no spotter, no joinsTurn key, no Spot line', async () => {
+        const a = app();
+        await a.say('What is a race condition in threaded code?');
+        await a.wait(1500);
+        await a.say('Explain how you would prevent one.');
+        await a.wait(15_000);
+        expect(a.committed).toHaveLength(2);
+        expect(a.committed.every((c) => !('joinsTurn' in c))).toBe(true);
+        expect(a.lines('[Spot]')).toHaveLength(0);
+    });
+});
