@@ -1095,6 +1095,8 @@ export class AppState {
       onMarked: (_turnId, _by, intent) => this.onSpotterMarked(intent),
       askGroq: (text) => this.intelligenceManager.askGroqOnce(text),
       noEasyAnswer: (turnId) => this.routerArbiter.noEasyAnswer(turnId),
+      assumeStop: (at) => this.onAssumedStop(at),
+      resume: (at) => this.onSpotterResume(at),
       reopen: () => this.routerSession?.refresh('silent'),
       log: (line) => console.log(line),
     });
@@ -1182,9 +1184,24 @@ export class AppState {
     queueMicrotask(() => this.turnTick());   // at once, but outside the running call: the mark can come from inside turnTick (turnIs)
   }
 
-  private spotVoice(active: boolean, at: number): void {
+  /** false: the transition belongs to a stop the spotter assumed, the turn machine does not get it. */
+  private spotVoice(active: boolean, at: number): boolean {
     this.spotterVoice = active && this.spotter !== null;
-    this.spotter?.voice(active, at);
+    return this.spotter?.voice(active, at) ?? true;
+  }
+
+  /** Noise holds our detector at "speaking" and 4 Live heard the end: a voice stop's Finalize and a stop for the turn. */
+  private onAssumedStop(at: number): void {
+    this.lastVoiceOffAt = at;
+    this.googleSTT?.notifyVoice?.(false);
+    this.turn.speech(false, at);
+    queueMicrotask(() => this.turnTick());   // after the spotter's mark, and outside a running turnTick
+  }
+
+  private onSpotterResume(at: number): void {
+    this.googleSTT?.notifyVoice?.(true);   // the next stop flushes again
+    this.turn.speech(true, at);
+    queueMicrotask(() => this.turnTick());
   }
 
   /** A VAD thrown away while it hears speech never reports the stop: the spotter is told, if it was told of the start. */
@@ -1226,7 +1243,7 @@ export class AppState {
     if (u.changed) {
       if (!u.speaking) this.lastVoiceOffAt = u.at;
       this.googleSTT?.notifyVoice?.(u.speaking);   // Deepgram: a stop flushes its buffer (Finalize, once per segment)
-      this.spotVoice(u.speaking, u.at);
+      if (!this.spotVoice(u.speaking, u.at)) return;
       this.turn.speech(u.speaking, u.at);
       this.turnTick();
     }

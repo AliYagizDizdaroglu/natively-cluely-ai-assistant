@@ -39,6 +39,8 @@ function app(o: { queue?: boolean } = {}) {
     let turnDedupId: number | undefined;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let calls = 0;
+    const finalizes: number[] = [];   // main's notifyVoice(false) for an assumed stop
+    const dispatchedAt: number[] = [];
     const queue = o.queue ? createAnswerQueue({ now: Date.now, setTimer: (fn, ms) => setTimeout(fn, ms), clearTimer: (h) => clearTimeout(h as never), log, stallMs: 0, startStallMs: 0, onNoFirstToken: () => {}, typedHoldMaxMs: 60_000 }) : null;
 
     const newSpotter = () => createSpotter({
@@ -54,6 +56,8 @@ function app(o: { queue?: boolean } = {}) {
         askGroq: (text) => new Promise((resolve) => { asked.push({ text, answer: async (r) => { resolve(r); await vi.advanceTimersByTimeAsync(0); } }); }),
         noEasyAnswer: () => {},
         reopen: () => {},
+        assumeStop: (at: number) => { finalizes.push(Date.now()); turn.speech(false, at); queueMicrotask(tick); },
+        resume: (at: number) => { turn.speech(true, at); queueMicrotask(tick); },
         log,
     });
     /** main's applyPipeline: a session event follows the switch (the refresh), modelled as arriving at once. */
@@ -83,6 +87,7 @@ function app(o: { queue?: boolean } = {}) {
         routerAnswered: () => {},
         outcomeDispatched: () => {},
         answerDetection: async (d, opts) => {
+            dispatchedAt.push(Date.now());
             if (d.turnId == null) return;
             running.push(d.turnId);
             if (!opts.replace) rows = [...rows, { id: `a${++rowId}`, role: 'system', intent: 'what_to_answer', text: `answer ${d.turnId}`, turnId: d.turnId }];
@@ -157,7 +162,19 @@ function app(o: { queue?: boolean } = {}) {
     }
 
     const wait = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); };
-    const voice = async (active: boolean) => { const at = Date.now(); spotter?.voice(active, at); turn.speech(active, at); tick(); await wait(0); };
+    const voice = async (active: boolean) => { const at = Date.now(); if (spotter?.voice(active, at) !== false) { turn.speech(active, at); tick(); } await wait(0); };
+    /** main's transcript path: an interim, and a final with no voice transition of its own (noise holds the detector at "speaking"). */
+    const interim = async () => { turn.interim(); spotter?.words(Date.now()); await wait(0); };
+    const final = async (text: string) => {
+        const at = Date.now();
+        recent.push({ text, at, final: true });
+        turn.final(text, at);
+        if (spotter) { sync(); const id = turn.snapshot().id; if (id !== null) spotter.final(id, text, at); }
+        detector.onTranscriptFinal({ speaker: 'interviewer', text, timestamp: at, final: true });
+        tick();
+        await wait(0);
+    };
+    const candidate = async () => { turn.candidateSpoke(Date.now()); tick(); await wait(0); };
     /** A stretch of voice with interim words, then the stop and the final. */
     const say = async (text: string, ms = 1500) => {
         await voice(true);
@@ -183,7 +200,7 @@ function app(o: { queue?: boolean } = {}) {
     };
     const setVersion = (v: 1 | 2) => { version = v; apply(); };
     return {
-        say, voice, wait, call4, report31, setVersion, committed, asked, logs, running, queue,
+        say, voice, interim, final, candidate, finalizes, dispatchedAt, wait, call4, report31, setVersion, committed, asked, logs, running, queue,
         rows: () => rows,
         texts: () => committed.map((c) => c.question),
         groq: () => detectorGroq,
@@ -329,5 +346,187 @@ describe('Version 2 in main order', () => {
         expect(a.committed).toHaveLength(2);
         expect(a.committed.every((c) => !('joinsTurn' in c))).toBe(true);
         expect(a.lines('[Spot]')).toHaveLength(0);
+    });
+});
+
+/** T11, smoke v2s item C01: steady noise holds our detector at "speaking"; 4 Live's question call is then the end of speech. */
+describe('Version 2 in noise: an assumed stop', () => {
+    const ASK = 'What is an ROC curve?';
+    const noisy = () => { const a = app(); a.setVersion(2); return a; };
+    /** C01: speech ends at 0 (48.38 in the log), the call 1.36 s later; returns the zero. Deepgram answers the Finalize 0.17 s after it. */
+    const c01 = async (a: ReturnType<typeof app>, text = ASK) => {
+        await a.voice(true);            // noise, long before the question
+        await a.wait(8000);
+        await a.interim();
+        await a.wait(400);
+        const end = Date.now();
+        await a.wait(1360);
+        await a.call4('question', 'verbal_technical');
+        await a.wait(170);
+        await a.final(text);
+        return end;
+    };
+
+    it('C01: one Finalize at the call, the answer within 0.5 s of its final', async () => {
+        const a = noisy();
+        const end = await c01(a);
+        await a.wait(500);
+        expect(a.finalizes).toEqual([end + 1360]);
+        expect(a.texts()).toEqual([ASK]);
+        expect(a.dispatchedAt[0] - (end + 1530)).toBeGreaterThanOrEqual(200);
+        expect(a.lines('[Spot] assumed-stop')).toEqual(['[Spot] assumed-stop turn=1 id=1:c1']);
+    });
+
+    it("the detector's own stop, later, changes nothing", async () => {
+        const a = noisy();
+        await c01(a);
+        await a.wait(1400);
+        await a.voice(false);           // 52.28 in the log
+        await a.wait(20_000);
+        expect(a.texts()).toEqual([ASK]);
+        expect(a.committed[0].replace).toBe(false);
+        expect(a.finalizes).toHaveLength(1);
+    });
+
+    it("the detector's stop between the call and the final does not move the gate", async () => {
+        const a = noisy();
+        await a.voice(true); await a.wait(8000); await a.interim();
+        await a.wait(1760);
+        await a.call4('question');
+        const called = Date.now();
+        await a.wait(100); await a.voice(false); await a.voice(true);
+        await a.wait(70); await a.final(ASK);
+        await a.wait(500);
+        expect(a.texts()).toEqual([ASK]);
+        expect(a.dispatchedAt[0] - called).toBeLessThanOrEqual(670);
+    });
+
+    it('noise for 20 s, with blips: one answer, and the next question in noise is its own', async () => {
+        const a = noisy();
+        await c01(a);
+        for (let i = 0; i < 5; i++) { await a.wait(3000); await a.voice(false); await a.wait(1000); await a.voice(true); }
+        expect(a.texts()).toEqual([ASK]);
+        expect(a.committed[0].replace).toBe(false);
+        await c01(a, 'How does a random forest work?');
+        await a.wait(15_000);
+        expect(a.texts()).toEqual([ASK, 'How does a random forest work?']);
+        expect(a.committed[1].replace).toBe(false);
+    });
+
+    it('a lead-in ("no") then the question in noise: one answer, after the question', async () => {
+        const a = noisy();
+        await a.voice(true); await a.wait(8000);
+        await a.interim();
+        await a.final('Right, a new topic now.');
+        await a.wait(900);
+        await a.call4('no');
+        expect(a.finalizes).toHaveLength(0);
+        await a.wait(1500);
+        await a.interim();
+        await a.wait(1400);
+        await a.call4('question');
+        await a.wait(170);
+        await a.final(ASK);
+        await a.wait(15_000);
+        expect(a.committed).toHaveLength(1);
+        expect(a.texts()[0]).toContain(ASK);
+        expect(a.finalizes).toHaveLength(1);
+    });
+
+    it('a two-part question in noise: the second part is a continuation', async () => {
+        const a = noisy();
+        await c01(a, 'Explain to me what an ROC curve is.');
+        await a.wait(1500);
+        expect(a.committed).toHaveLength(1);
+        await a.interim();              // real new words: the voice is on again
+        await a.wait(1200);
+        await a.final('And how do you read it?');
+        await a.wait(1000);
+        expect(a.committed).toHaveLength(1);   // still speaking: waits, as today
+        await a.call4('question');
+        await a.wait(600);
+        expect(a.committed.map((c) => c.replace)).toEqual([false, true]);
+        expect(a.finalizes).toHaveLength(2);
+        await a.wait(1000); await a.voice(false);
+        await a.wait(15_000);
+        expect(a.committed).toHaveLength(2);
+    });
+
+    it('new words before the dispatch hold it: the two parts go out as one', async () => {
+        const a = noisy();
+        await c01(a, 'Explain the ROC curve to me and');
+        await a.wait(800);
+        await a.interim();
+        await a.wait(1500);
+        expect(a.committed).toHaveLength(0);
+        await a.final('how do you read it?');
+        await a.call4('question');
+        await a.wait(15_000);
+        expect(a.texts()).toEqual(['Explain the ROC curve to me and how do you read it?']);
+    });
+
+    it('a call with no words at all: nothing is dispatched, the turn times out as today', async () => {
+        const a = noisy();
+        await a.voice(true); await a.wait(9000);
+        await a.call4('question');
+        await a.wait(20_000);
+        expect(a.committed).toHaveLength(0);
+        expect(a.asked).toHaveLength(0);
+        await c01(a);
+        await a.wait(15_000);
+        expect(a.texts()).toEqual([ASK]);
+    });
+
+    it('a call with no turn open marks the turn that opens within 3 s', async () => {
+        const a = noisy();
+        await a.voice(true); await a.wait(8000);
+        await a.interim(); await a.candidate();   // the turn closes, the noise goes on
+        await a.wait(1000);
+        await a.call4('question');
+        await a.wait(170);
+        await a.final(TOPIC);   // the text rule says no
+                await a.wait(500);
+        expect(a.texts()).toEqual([TOPIC]);
+    });
+
+    it('... and not one that opens later than that', async () => {
+        const a = noisy();
+        await a.voice(true); await a.wait(8000);
+        await a.interim(); await a.candidate();
+        await a.wait(1000);
+        await a.call4('question');
+        await a.wait(3500);
+        await a.final('So that is how the team is organised.');
+        await a.wait(20_000);
+        expect(a.committed).toHaveLength(0);
+    });
+
+    it('a call while the answered turn is still open: no second answer, no correction', async () => {
+        const a = noisy();
+        await c01(a);
+        await a.wait(2000);
+        await a.voice(false); await a.wait(400); await a.voice(true);
+        await a.wait(3000);
+        await a.call4('question');
+        await a.wait(20_000);
+        expect(a.texts()).toEqual([ASK]);
+    });
+
+    it('the detector stopped just now (not noise): no assumed stop, though it speaks again', async () => {
+        const a = noisy();
+        await a.voice(true); await a.wait(1500); await a.interim(); await a.voice(false);
+        await a.wait(900);
+        await a.voice(true); await a.interim();
+        await a.wait(300);
+        await a.call4('question');
+        expect(a.finalizes).toHaveLength(0);
+        expect(a.lines('[Spot] assumed-stop')).toHaveLength(0);
+    });
+
+    it('a "no" call assumes nothing', async () => {
+        const a = noisy();
+        await a.voice(true); await a.wait(8000); await a.interim();
+        await a.call4('no');
+        expect(a.finalizes).toHaveLength(0);
     });
 });
