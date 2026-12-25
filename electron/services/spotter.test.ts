@@ -796,9 +796,9 @@ describe('T11: whose call is it, after a dispatch in noise', () => {
         h.words(7000);
         return h;
     };
-    it('the answered turn never had its call: this is it, late, and the next turn is not marked', () => {
+    it('next words under 1 s old: this is the last answer\'s call, late, and the next turn is not marked', () => {
         const h = sent(false);
-        h.call('question', 8000);
+        h.call('question', 7900);
         h.open(2, 8500);
         expect(h.marks).toEqual([]);
     });
@@ -821,5 +821,23 @@ describe('T11: a second call for an answered turn', () => {
         h.call('question', 8000);
         h.open(2, 8500);
         expect(h.marks.map((m) => m.turn)).toEqual([1]);
+    });
+});
+
+describe('T11 review: which question the call is', () => {
+    it('F1: the answered turn had no call of its own, the next question was heard over 1 s ago: the call is the new one\'s', () => {
+        const h = up();
+        h.on(1000); h.open(1, 1000); h.words(5000); h.final(1, 5500); h.dispatch(1, 6000);
+        h.words(7000);
+        h.call('question', 9000);
+        h.open(2, 9300);
+        expect(h.marks.map((m) => m.turn)).toEqual([2]);
+    });
+    it('F3: a final just heard, its turn closed, the open one has none: the call is the closed turn\'s', () => {
+        const h = up();
+        h.on(1000); h.open(1, 1000); h.words(5000); h.final(1, 5500);
+        h.open(2, 5800);
+        h.call('question', 6500);
+        expect(h.marks).toEqual([]);
     });
 });
