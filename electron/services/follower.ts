@@ -36,27 +36,29 @@ const GRAMMAR = new Set(('a an the and or but so to of in on at for with from by
     'it its this that these those they them their there then can could would will should have has had if about just also please um uh').split(' '));
 
 /**
- * R2: own words of 4+, every content word of which the sent text already holds. `heard`: that text is the ear's words alone, spelled
- * differently from the transcript, so the deduper's similarity counts too.
+ * R2'': all of these, else it goes out (a second answer costs a line, a lost question the interview): own words of 4+; near-equal to the
+ * sent text or, when that is joined, to its last part; and no content word it lacks. `heard`: the sent text is the ear's words alone, spelled
+ * differently from the transcript, so near-equal is enough. That the answer is on screen is the caller's condition.
  */
-function repeats(own: string, sent: string, heard: boolean): boolean {
+function repeats(own: string, sent: string, part: string | undefined, heard: boolean): boolean {
     if (own.split(/\s+/).length < 4) return false;
+    if (![sent, part].some((t) => t !== undefined && jaccardSimilarity(own, t) >= DEDUP_THRESHOLD)) return false;
+    if (heard) return true;
     const have = new Set(normalizeForContainment(sent).split(' '));
-    const content = normalizeForContainment(own).split(' ').filter((w) => !GRAMMAR.has(w));
-    return (content.length > 0 && content.every((w) => have.has(w))) || (heard && jaccardSimilarity(own, sent) >= DEDUP_THRESHOLD);
+    return normalizeForContainment(own).split(' ').every((w) => GRAMMAR.has(w) || have.has(w));
 }
 
 /**
  * What a follower of `leaderText` sends for its own words. R1: they go alone only if they are a question by themselves; else after the
- * leader's text, and so too when that mentions the screen, so the screenshot is taken again. `leaderAnswered`: an answer is committed
- * and has not failed so far; a repeat that ends in "?" goes out when not. `leaderHeard`: the leader went out on the ear's words alone.
+ * leader's text, and so too when that mentions the screen, so the screenshot is taken again. `leaderShown`: its answer has text on
+ * screen and has not failed. `leaderHeard`: the leader went out on the ear's words alone. `lastPart`: see repeats().
  */
-export function followerPlan(own: string, leaderText: string, leaderAnswered: boolean, leaderHeard = false): { text: string; joined: boolean; why: FollowWhy } {
+export function followerPlan(own: string, leaderText: string, leaderShown: boolean, leaderHeard: boolean, lastPart?: string): { text: string; joined: boolean; why: FollowWhy } {
     const t = own.trim();
     const asks = ENDS_ASKING.test(t);
     const alone = ((asks && t.split(/\s+/).length >= 4) || looksLikeCodingRequest(t)) && !mentionsScreen(leaderText);
     const why: FollowWhy = followerAsksNothing(t) ? 'follow-empty'
-        : repeats(t, leaderText, leaderHeard) && (leaderAnswered || !asks) ? 'follow-repeat'
+        : leaderShown && repeats(t, leaderText, lastPart, leaderHeard) ? 'follow-repeat'
         : 'sent';
     return { text: alone ? t : `${leaderText} ${t}`, joined: !alone, why };
 }

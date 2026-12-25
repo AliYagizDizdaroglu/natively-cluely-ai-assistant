@@ -281,3 +281,10 @@ describe('main.ts Version 2 step 2: follower turns', () => {
         before(sup, "if (this.spotter) console.error(`[Spot] error supersede-in-v2 turn=${input.turnId ?? '-'}`);", 'commitSupersede(');
     });
 });
+
+describe('main.ts Version 2 step 2: the machine learns when an answer has text on screen', () => {
+    it('at the one place every token and final reaches the renderer, the pipeline\'s and 4 Live\'s', () => {
+        const fn = between('const send = (o: Outbound) => {', '\n    }\n');
+        before(fn, 'if (!win) return', "if (o.ch !== 'source' && o.p.turnId !== undefined) this.turn.answerShown(o.p.turnId)");
+    });
+});

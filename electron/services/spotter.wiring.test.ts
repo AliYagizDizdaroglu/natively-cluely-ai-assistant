@@ -93,6 +93,7 @@ function app(o: { queue?: boolean } = {}) {
             dispatchedAt.push(Date.now());
             if (d.turnId == null) return;
             running.push(d.turnId);
+            turn.answerShown(d.turnId);
             if (!opts.replace) rows = [...rows, { id: `a${++rowId}`, role: 'system', intent: 'what_to_answer', text: `answer ${d.turnId}`, turnId: d.turnId }];
         },
         now: Date.now,
@@ -692,5 +693,21 @@ describe('Version 2 never replaces an answer (follower turns)', () => {
         a.setVersion(1);
         await a.wait(4000);
         expect(a.committed.map((c) => c.replace)).toEqual([false, false]);
+    });
+});
+
+describe('SF3: a queued turn that takes another\'s place is joined where that one was', () => {
+    it('though its own pause from the turn before is longer than a join', async () => {
+        const a = app({ queue: true }); a.setVersion(2);
+        await a.say('Explain how a hash map handles collisions.');
+        await a.wait(3000);
+        await a.say('In production.');
+        await a.wait(5500);
+        await a.say('On a budget.');
+        await a.wait(4000);
+        a.queue!.ended(1, 'completed');
+        await a.wait(0);
+        expect(a.committed).toHaveLength(2);
+        expect(a.committed[1].joinsTurn).toBe(1);
     });
 });

@@ -161,6 +161,8 @@ export interface InterviewerTurn {
     answerDue(turnId: number, at: number): void;
     /** D1: that answer did not happen (failed, or dropped from the queue): the turn closed unanswered, or will. */
     answerFailed(turnId: number, at: number): void;
+    /** Version 2 (R2''): the first of turn `turnId`'s answer text reached the screen. */
+    answerShown(turnId: number): void;
     voiceHeard(at: number): void;
     liveClaim(text: string, at: number): void;
     /**
@@ -224,8 +226,8 @@ interface OpenTurn {
     /** Revive flag only: a "not a question" verdict parks the turn here instead of closing it; null: not declined. */
     declined: { at: number } | null;
     candidateAt: number | null;
-    /** `fromLive`: the sent text is the ear's words alone. */
-    dispatched: { at: number; text: string; fromLive?: boolean } | null;
+    /** `fromLive`: the sent text is the ear's words alone. `part`: a joined follower's own words, the last part of `text`. */
+    dispatched: { at: number; text: string; fromLive?: boolean; part?: string } | null;
     pendingAfterDispatch: boolean;
     /** D2: when main committed an answer for this turn (dispatchDetection's answer branch); null: dropped, held, or not dispatched. */
     answeredAt: number | null;
@@ -246,7 +248,7 @@ interface OpenTurn {
     /** D1: answerDue(); null: no answer committed, or it failed. */
     answerDueAt: number | null;
     /** Version 2: this turn follows `turn`, which sent `text`; `joined`: that text holds its own leader's. */
-    follows?: { turn: number; text: string; joined: boolean; fromLive: boolean };
+    follows?: { turn: number; text: string; joined: boolean; fromLive: boolean; part?: string };
     /** Version 2, a dispatched follower only: what a follower of THIS turn follows (itself, or its own leader when it sent nothing). */
     lead?: { turn: number; joined: boolean };
 }
@@ -335,8 +337,8 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
     // answer is dispatched before it is committed).
     let dispatchedText = '';
     let answeredText = '';
-    // Version 2: turns with an answer committed that has not failed. By id, not on the turn: a leader can be two turns back.
-    const answering = new Set<number>();
+    // Version 2: turns whose answer has text on screen and has not failed. By id, not on the turn: a leader can be two turns back.
+    const shown = new Set<number>();
     const markDispatch = (at: number): void => { voicedAtDispatch = voicedUpTo(at); wordsSinceDispatch = false; };
 
     /** Closes the open turn `t` at `closedAt` and remembers it (D2). Every close goes through here, tick's and reopenIfStale's. */
@@ -520,7 +522,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             if (text.trim()) wordsSinceDispatch = true;   // D1: an absorbed late final counts too
             // Version 2: never a replacement. One already pending (the version changed under it) goes out as it would have.
             const leader: OpenTurn | null = opts.split?.() && turn?.dispatched && !turn.pendingAfterDispatch && !sealed(turn) ? turn : null;
-            const follows = leader ? { turn: leader.lead?.turn ?? leader.id, text: leader.dispatched!.text, joined: leader.lead?.joined ?? false, fromLive: leader.dispatched!.fromLive === true } : undefined;
+            const follows = leader ? { turn: leader.lead?.turn ?? leader.id, text: leader.dispatched!.text, joined: leader.lead?.joined ?? false, fromLive: leader.dispatched!.fromLive === true, part: leader.dispatched!.part } : undefined;
             if (leader) sealClose(leader, at, true);
             else if (sealed(turn)) sealClose(turn, at);   // R7: a complete question never absorbs a later utterance
             // D2: a final whose words were already showing as an interim before an ANSWERED turn closed,
@@ -553,14 +555,17 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
 
         answerDue(turnId: number, at: number): void {
             if (turn && turn.id === turnId) turn.answerDueAt = at;   // main commits in the same tick as the dispatch: the turn is open
-            answering.add(turnId);
         },
 
         answerFailed(turnId: number, at: number): void {
             if (turn && turn.id === turnId) turn.answerDueAt = null;
             else if (lastClosed && lastClosed.id === turnId) lastClosed.answerDueAt = null;
-            answering.delete(turnId);
+            shown.delete(turnId);
             unansweredAt = at;
+        },
+
+        answerShown(turnId: number): void {
+            shown.add(turnId);
         },
 
         voiceHeard(at: number): void {
@@ -726,7 +731,9 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
                     // maxHoldMs has passed since the LATER of the last final and the last VAD
                     // off-transition, same as the plain fail-safe above.
                     if (quiet(t, now) || now >= Math.max(t.lastFinalAt, t.lastSpeechAt) + c.maxHoldMs) {
-                        const { text, fromLive } = textOf(t);
+                        const { text: heardText, fromLive } = textOf(t);
+                        // Back to Version 1 on a follower: what it sent with its leader's text keeps that text.
+                        const text = t.follows && t.dispatched.text.startsWith(t.follows.text) ? `${t.follows.text} ${heardText}` : heardText;
                         const replaces = t.dispatched.text;
                         t.dispatched = { at: now, text }; // the dispatch time moves to now
                         if (!fromLive) markDispatch(now);
@@ -765,7 +772,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             }
 
             const { text: ownText, fromLive } = textOf(t);
-            const plan = t.follows ? followerPlan(ownText, t.follows.text, answering.has(t.follows.turn), t.follows.fromLive) : null;
+            const plan = t.follows ? followerPlan(ownText, t.follows.text, shown.has(t.follows.turn), t.follows.fromLive, t.follows.part) : null;
             const text = plan ? plan.text : ownText;
             const isFinished = finished(t.follows ? `${t.follows.text} ${ownText}` : ownText);   // a short tail is not a lead-in
             // A Live-only text (no finals) never dispatches at the plain gate — only on the unfinished-hold or fail-safe branches below.
@@ -778,7 +785,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
                 const silent = plan !== null && plan.why !== 'sent';
                 const follows: Follows | undefined = plan ? { turn: t.follows!.turn, why: plan.why, joined: plan.joined, leaderJoined: t.follows!.joined, own: ownText } : undefined;
                 if (plan) t.lead = silent ? { turn: t.follows!.turn, joined: t.follows!.joined } : { turn: t.id, joined: plan.joined };
-                t.dispatched = { at: now, text: silent ? t.follows!.text : text, fromLive: silent ? t.follows!.fromLive : fromLive };
+                t.dispatched = silent ? { at: now, text: t.follows!.text, fromLive: t.follows!.fromLive, part: t.follows!.part } : { at: now, text, fromLive, part: plan?.joined ? ownText : undefined };
                 // A dispatch from the ear alone comes late, maybe after the next question was spoken: its voice must stay counted.
                 if (!fromLive) markDispatch(now);
                 dispatchedText = t.dispatched.text;
@@ -831,7 +838,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             markDispatch(0);
             dispatchedText = '';
             answeredText = '';
-            answering.clear();
+            shown.clear();
         },
 
         speechEnd() {

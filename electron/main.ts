@@ -3143,6 +3143,7 @@ export class AppState {
     const send = (o: Outbound) => {
       const win = mainWindow()
       if (!win) return
+      if (o.ch !== 'source' && o.p.turnId !== undefined) this.turn.answerShown(o.p.turnId)   // Version 2 (R2''): its text is on screen
       if (o.ch === 'token') win.webContents.send('intelligence-suggested-answer-token', o.p)
       else if (o.ch === 'final') win.webContents.send('intelligence-suggested-answer', o.p)
       else if (o.turnId !== undefined) win.webContents.send('intelligence-suggested-answer-source', o.label, o.turnId)

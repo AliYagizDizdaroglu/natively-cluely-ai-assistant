@@ -31,7 +31,7 @@ function rig(split: boolean | 'absent' = true) {
         turn.detected('whisper', now);
         wait(4000);
         const d = sent.at(-1)!;
-        if (answered) turn.answerDue(d.id, now);
+        if (answered) { turn.answerDue(d.id, now); turn.answerShown(d.id); }
         return d;
     };
     return { turn, sent, wait, final, say, ask, now: () => now, split: (v: boolean) => { on = v; } };
@@ -160,6 +160,7 @@ describe('follower', () => {
         it('a part of the joined text that was sent is a repeat too', () => {
             const r = two('Assume ten million users.');
             r.turn.answerDue(2, r.now());
+            r.turn.answerShown(2);
             r.say('Assume ten million users.');
             r.wait(4000);
             expect(r.sent[2].follows!.why).toBe('follow-repeat');
@@ -195,6 +196,7 @@ describe('follower', () => {
             r.wait(10_000);
             expect(r.sent[0].fromLive).toBe(true);
             r.turn.answerDue(1, r.now());
+            r.turn.answerShown(1);
             r.wait(1000);
             r.final(typed);
             r.wait(4000);
@@ -219,8 +221,8 @@ describe('follower', () => {
             expect(r.sent[1].follows!.why).toBe('sent');
             expect(two(`${Q}?`, Q).sent[1].follows!.why).toBe('follow-repeat');
         });
-        it('ending without "?" stays unsent when T1 failed', () => {
-            expect(two(T1, T1, false).sent[1].follows!.why).toBe('follow-repeat');
+        it('ending without "?" goes out too when T1 failed', () => {
+            expect(two(T1, T1, false).sent[1].follows!.why).toBe('sent');
         });
     });
 
@@ -319,5 +321,83 @@ describe('follower', () => {
         expect(r.turn.snapshot()).not.toHaveProperty('follows');
         r.say('Using open addressing.');
         expect(r.turn.snapshot().follows).toBe(true);
+    });
+});
+
+/** T12 review: a second answer costs a line on screen, a lost question costs the interview (ruling R2''). */
+describe('R2\'\': a repeat is dropped only when its answer is on screen and the words are near-equal', () => {
+    const followUp = (first: string, own: string, t1: (r: ReturnType<typeof rig>) => void = () => {}) => {
+        const r = rig();
+        r.ask(first, false);
+        t1(r);
+        r.say(own);
+        r.wait(4000);
+        return r.sent[1].follows!.why;
+    };
+    const shown = (r: ReturnType<typeof rig>) => { r.turn.answerDue(1, r.now()); r.turn.answerShown(1); };
+    const WALK = 'Walk me through how you would shard the database.';
+
+    it('MF1: a new question built only from the first one\'s words goes out', () => {
+        expect(followUp('Tell me how you would design a database that has to scale across regions.', 'How would you scale the database?', shown)).toBe('sent');
+    });
+    it('MF2: the answer failed and the interviewer repeats it without "?"', () => {
+        expect(followUp(WALK, WALK, (r) => { r.turn.answerDue(1, r.now()); r.turn.answerFailed(1, r.now()); })).toBe('sent');
+    });
+    it('it failed after some text showed: the repeat goes out', () => {
+        expect(followUp(WALK, WALK, (r) => { shown(r); r.turn.answerFailed(1, r.now()); })).toBe('sent');
+    });
+    it('SF1: a repeat while the answer is pending goes out (it may still fail)', () => {
+        expect(followUp(WALK, WALK, (r) => r.turn.answerDue(1, r.now()))).toBe('sent');
+    });
+    it('with text on screen the near-equal repeat sends nothing', () => {
+        expect(followUp(WALK, WALK, shown)).toBe('follow-repeat');
+    });
+});
+
+describe('SF2: back to Version 1 on a dispatched follower', () => {
+    const switched = (second: string) => {
+        const r = rig();
+        r.ask(T1);
+        r.say(second);
+        r.wait(4000);
+        r.split(false);
+        r.say('On a budget.');
+        r.wait(4000);
+        return r.sent.at(-1)!;
+    };
+    it('the replacement of a joined answer keeps the first question', () => {
+        const d = switched('Assume ten million users.');
+        expect(d.kind).toBe('supersede');
+        expect(d.text).toBe(`${T1} Assume ten million users. On a budget.`);
+    });
+    it('a follower that sent its own words alone is replaced by its own', () => {
+        expect(switched('Write the resize function.').text).toBe('Write the resize function. On a budget.');
+    });
+});
+
+describe('SF3: what a silent follower leaves behind', () => {
+    it('it is never sealed, so the next part still follows the first', () => {
+        const r = rig();
+        r.ask(T1);
+        r.say('Okay?');
+        r.wait(4000);
+        expect(r.sent[1]).not.toHaveProperty('sealed');
+        r.say('Using open addressing.');
+        r.wait(4000);
+        expect(r.sent[2].text).toBe(`${T1} Using open addressing.`);
+    });
+    it('it keeps that the first went out on the ear\'s words', () => {
+        const r = rig();
+        r.turn.liveClaim('Explain how a hashmap handles collisions and resizing under load', r.now());
+        r.turn.detected('live', r.now());
+        r.wait(10_000);
+        r.turn.answerDue(1, r.now());
+        r.turn.answerShown(1);
+        r.wait(1000);
+        r.final('Okay.');
+        r.wait(4000);
+        r.final('Explain how a hash map handles collisions and resizing under load.');
+        r.wait(4000);
+        expect(r.sent[2].follows!.why).toBe('follow-repeat');
     });
 });
