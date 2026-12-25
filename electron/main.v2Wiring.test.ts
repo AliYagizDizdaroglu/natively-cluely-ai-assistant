@@ -36,11 +36,20 @@ describe('main.ts Version 2: the spotter is optional', () => {
 
 describe('main.ts Version 2: each hook', () => {
     it('our detector: voice before turn.speech, and only what it was told is taken back', () => {
-        before(method('private onInterviewerAudio('), 'this.spotVoice(u.speaking, u.at);', 'this.turn.speech(u.speaking, u.at);');
-        expect(method('private spotVoice(')).toContain('this.spotter?.voice(active, at);');
+        before(method('private onInterviewerAudio('), 'if (!this.spotVoice(u.speaking, u.at)) return;', 'this.turn.speech(u.speaking, u.at);');
+        expect(method('private spotVoice(')).toContain('return this.spotter?.voice(active, at) ?? true;');
         expect(method('private spotVadDropped(')).toContain('if (this.spotterVoice) this.spotVoice(false, Date.now());');
         // every place that throws the VAD away takes the voice back first (resetTurn resets the spotter instead)
         expect(count('this.spotVadDropped();\n')).toBe(4);
+    });
+    it('an assumed stop: a voice stop\'s Finalize and a stop for the machine; new words give both back', () => {
+        const stop = method('private onAssumedStop(');
+        before(stop, 'this.googleSTT?.notifyVoice?.(false);', 'this.turn.speech(false, at);');
+        before(stop, 'this.turn.speech(false, at);', 'queueMicrotask(() => this.turnTick());');
+        const resume = method('private onSpotterResume(');
+        before(resume, 'this.googleSTT?.notifyVoice?.(true);', 'this.turn.speech(true, at);');
+        expect(method('private newSpotter(')).toContain('assumeStop: (at) => this.onAssumedStop(at),');
+        expect(method('private newSpotter(')).toContain('resume: (at) => this.onSpotterResume(at),');
     });
     it('interim words', () => {
         expect(src).toContain("if (!segment.isFinal && speaker === 'interviewer' && segment.text.trim()) this.spotter?.words(Date.now());");

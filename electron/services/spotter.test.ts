@@ -34,6 +34,8 @@ function make() {
         askGroq: (text) => new Promise((resolve) => { asked.push({ text, at: now, answer: async (r) => { resolve(r); await Promise.resolve(); await Promise.resolve(); } }); }),
         noEasyAnswer: (id) => { noEasy.push(id); },
         reopen: () => { reopens.push(now); },
+        assumeStop: () => {},
+        resume: () => {},
         log: (l) => { logs.push(l); },
     };
     const s = createSpotter(deps);
@@ -183,7 +185,7 @@ describe('a call with no usable voice stop (ruling 25 Dec)', () => {
         h.final(2, 24_000);
         h.call('question', 25_000);
         expect(h.marks.map((m) => m.turn)).toEqual([2]);
-        expect(h.lines('[Spot] call=')[0]).toBe('[Spot] call=question id=1:c1 turn=2 afterStopMs=- used=yes why=no-stop');
+        expect(h.lines('[Spot] call=')[0]).toBe('[Spot] call=question id=1:c1 turn=2 afterStopMs=- used=yes why=assumed-stop');
     });
     it('the same when its only stop is older than its first words', () => {
         const h = up();
@@ -191,7 +193,7 @@ describe('a call with no usable voice stop (ruling 25 Dec)', () => {
         h.on(5000); h.words(5500); h.final(1, 7000);
         h.call('question', 8000);
         expect(h.marks.map((m) => m.turn)).toEqual([1]);
-        expect(h.lines('[Spot] call=')[0]).toContain('afterStopMs=- used=yes why=no-stop');
+        expect(h.lines('[Spot] call=')[0]).toContain('afterStopMs=- used=yes why=assumed-stop');
         h.s.marked(1, 'rule', 8100);
         h.call('no', 8200);
         expect(h.noEasy).toEqual([]);                    // the question beside it wins
@@ -204,16 +206,12 @@ describe('a call with no usable voice stop (ruling 25 Dec)', () => {
         h.call('no', 2700);
         expect(h.noEasy).toEqual([]);
     });
-    it('no final before the call: kept as rule 3, and placed only by a stop that fits', () => {
+    it('no final before the call: the open turn is marked all the same (T11, the detector stuck on "speaking")', () => {
         const h = noisy();
         h.words(23_000);
         h.call('question', 25_000);
-        expect(h.marks).toEqual([]);
-        expect(h.lines('[Spot] call=')[0]).toBe('[Spot] call=question id=1:c1 turn=- afterStopMs=- used=kept why=no-stop');
-        h.final(2, 25_500);
-        expect(h.marks).toEqual([]);
-        h.off(24_000);                                  // the stop arrives late and fits
         expect(h.marks.map((m) => m.turn)).toEqual([2]);
+        expect(h.lines('[Spot] call=')[0]).toBe('[Spot] call=question id=1:c1 turn=2 afterStopMs=- used=yes why=assumed-stop');
     });
     it('no stop at all and no turn: kept, and it expires', () => {
         const h = up();
@@ -293,7 +291,7 @@ describe('used up, and the kept question (rule 3)', () => {
     it('tried again at a voice stop that arrives after the call', () => {
         const h = sent();
         h.on(5000); h.open(2, 5000);
-        h.call('question', 6100);
+        h.call('question', 5900);
         expect(h.marks).toEqual([]);
         h.off(5200);
         expect(h.marks.map((m) => m.turn)).toEqual([2]);
@@ -725,5 +723,103 @@ describe('safety', () => {
         h.say(2, 6000, 7000); h.s.joinsTurn(2);
         expect(h.logs.length).toBeGreaterThan(3);
         expect(h.logs.join('\n')).not.toContain('zebraword');
+    });
+});
+
+
+describe('T11: an assumed stop, rule by rule', () => {
+    const tags = (h: ReturnType<typeof make>) => h.lines('[Spot] assumed-stop');
+    /** Turn 1 open with a final, the detector stuck on "speaking" since 1000. */
+    const stuck = () => { const h = up(); h.on(1000); h.open(1, 1000); h.words(5000); return h; };
+    it('a stop over 3 s old is not this utterance\'s, though the words began before it', () => {
+        const h = up();
+        h.say(1, 1000, 3000); h.on(3500);
+        h.call('question', 6500);
+        expect(tags(h)).toEqual(['[Spot] assumed-stop turn=1 id=1:c1']);
+    });
+    it('the voice that came back with new words has no stop of its own, however recent the assumed one', () => {
+        const h = stuck();
+        h.call('question', 6000);
+        h.final(1, 6100);
+        h.words(6200);
+        h.call('question', 7000);
+        expect(tags(h)).toHaveLength(2);
+    });
+    it('interims before the Finalize is answered are old audio: the voice stays stopped', () => {
+        const h = stuck();
+        h.call('question', 6000);
+        h.words(6080);                       // 77 ms after the call in the smoke log
+        h.call('question', 6300);
+        expect(tags(h)).toHaveLength(1);
+        expect(h.s.voice(false, 6500)).toBe(false);
+    });
+    it('after the dispatch the next voice-on passes again; the assumed stretch\'s own stop never does', () => {
+        const h = stuck();
+        h.call('question', 6000);
+        h.final(1, 6100); h.dispatch(1, 6600);
+        expect(h.s.voice(false, 7000)).toBe(false);
+        expect(h.s.voice(true, 9000)).toBe(true);
+    });
+    it('before the dispatch noise does not give the voice back', () => {
+        const h = stuck();
+        h.call('question', 6000);
+        expect(h.s.voice(false, 6100)).toBe(false);
+        expect(h.s.voice(true, 6200)).toBe(false);
+    });
+    it('the open turn is marked though the assumed stop lies before the previous turn\'s last words', () => {
+        const h = up();
+        h.on(1000); h.open(1, 1000); h.final(1, 5900); h.dispatch(1, 5950);
+        h.open(2, 6000); h.words(6050);
+        h.call('question', 6500);
+        expect(h.marks.map((m) => m.turn)).toEqual([2]);
+    });
+});
+
+describe('T11: a late call in noise', () => {
+    it('after its turn was answered, with no words since, never marks the next turn', () => {
+        const h = up();
+        h.on(1000); h.open(1, 1000); h.words(5000); h.final(1, 5500); h.dispatch(1, 6000);
+        h.call('question', 8000);                       // the detector still "speaking"
+        h.open(2, 8500);
+        expect(h.marks).toEqual([]);
+        expect(h.lines('[Spot] call=')[0]).toBe('[Spot] call=question id=1:c1 turn=- afterStopMs=- used=no why=answered');
+    });
+});
+
+describe('T11: whose call is it, after a dispatch in noise', () => {
+    /** Turn 1 dispatched with the detector stuck on "speaking"; the next utterance's words are coming. */
+    const sent = (called: boolean) => {
+        const h = up();
+        h.on(1000); h.open(1, 1000); h.words(5000); h.final(1, 5500);
+        if (called) h.call('question', 5600);
+        h.dispatch(1, 6000);
+        h.words(7000);
+        return h;
+    };
+    it('the answered turn never had its call: this is it, late, and the next turn is not marked', () => {
+        const h = sent(false);
+        h.call('question', 8000);
+        h.open(2, 8500);
+        expect(h.marks).toEqual([]);
+    });
+    it('it had its call: this one is kept for the turn that opens', () => {
+        const h = sent(true);
+        h.words(9000);
+        h.call('question', 10_000);
+        h.open(2, 10_500);
+        expect(h.marks.map((m) => m.turn)).toEqual([1, 2]);
+    });
+});
+
+describe('T11: a second call for an answered turn', () => {
+    it('with no words since its dispatch it is used up, though the turn had its call', () => {
+        const h = up();
+        h.on(1000); h.open(1, 1000); h.words(2500); h.off(3000); h.final(1, 3500);
+        h.call('question', 4200);
+        h.on(4500);                                     // noise from here on
+        h.dispatch(1, 4600);
+        h.call('question', 8000);
+        h.open(2, 8500);
+        expect(h.marks.map((m) => m.turn)).toEqual([1]);
     });
 });

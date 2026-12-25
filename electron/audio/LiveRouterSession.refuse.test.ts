@@ -23,7 +23,7 @@ describe('a session refused for quota', () => {
         const spot = createSpotter({
             now: Date.now, setTimer: (fn, ms) => setTimeout(fn, ms), clearTimer: (h) => clearTimeout(h as never),
             markSpotted: () => 'marked', onMarked: () => {}, askGroq: async (t) => { asked.push(t); return null; },
-            noEasyAnswer: () => {}, reopen: () => {}, log: (l) => logs.push(l),
+            noEasyAnswer: () => {}, reopen: () => {}, assumeStop: () => {}, resume: () => {}, log: (l) => logs.push(l),
         });
         s.on('session', (e: RouterSessionEvent) => { events.push(e); spot.session(e); });
         await s.start();
