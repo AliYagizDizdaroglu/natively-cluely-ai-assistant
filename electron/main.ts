@@ -989,7 +989,7 @@ export class AppState {
   //   'auto'    — detected question is answered immediately (hands-free)
   private liveRouter: GeminiLiveRouter | null = null;
   private liveMode: 'off' | 'suggest' | 'auto' = 'auto';   // 'auto' at every launch, whatever was saved last (user ruling 2026-10-18)
-  // The 3.8 Live router (router-default): a second Live session beside the ear, an arbiter that decides which
+  // The Live router (router-default; gemini-4-live since 2026-12-24): a second Live session beside the ear, an arbiter that decides which
   // answer is shown, and the wiring module that holds the glue. On by default (user ruling 2026-10-18);
   // NATIVELY_LIVE_ROUTER=0 turns all of it off.
   private readonly routerEnabled = process.env.NATIVELY_LIVE_ROUTER !== '0';
@@ -2904,8 +2904,7 @@ export class AppState {
     })
     this.routerWiring = createRouterWiring({ arbiter: this.routerArbiter, now: Date.now, speechEnd: () => this.turn.speechEnd(), currentTurnId: () => this.turn.snapshot().id, diag: routerDiag })
     console.log(`[Router] flag NATIVELY_LIVE_ROUTER=${this.routerEnabled ? 'on' : 'off'}`)
-    // Logged only when the variable is set: unset, the log is what it was before the switch.
-    if (this.routerModel.source === 'env') console.log(`[Main] live router model: ${this.routerModel.model} (env)`)
+    console.log(`[Main] live router model: ${this.routerModel.model} (${this.routerModel.source})`)   // always: the judge labels Live answers from it
     // Flag on: the engine hands each turn's history text to the arbiter, which adds it to the session only when its turn shows the pipeline answer.
     if (this.routerEnabled) this.intelligenceManager.setTurnHistorySink((turnId, text, q) => this.routerArbiter.forward({ ch: 'history', turnId, text, question: q }))
 
