@@ -288,3 +288,13 @@ describe('main.ts Version 2 step 2: the machine learns when an answer has text o
         before(fn, 'if (!win) return', "if (o.ch !== 'source' && o.p.turnId !== undefined) this.turn.answerShown(o.p.turnId)");
     });
 });
+
+describe('main.ts Version 2 step 2: what is no longer on screen', () => {
+    it('a failed answer is never shown: before the arbiter hears of the end and whether or not it has decided', () => {
+        const end = between("this.intelligenceManager.on('suggested_answer_end'", "this.intelligenceManager.on('refined_answer_token'");
+        before(end, 'if (turnId != null && isAnswerFailure(kind, generationId)) this.turn.answerNeverShown(turnId)', 'this.routerWiring.onEnd(turnId, kind)');
+    });
+    it('the screen reset reaches the machine', () => {
+        expect(method('public forgetShownAnswers(')).toContain('this.turn.forgetShown()');
+    });
+});

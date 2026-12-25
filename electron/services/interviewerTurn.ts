@@ -163,6 +163,10 @@ export interface InterviewerTurn {
     answerFailed(turnId: number, at: number): void;
     /** Version 2 (R2''): the first of turn `turnId`'s answer text reached the screen. */
     answerShown(turnId: number): void;
+    /** Version 2: turn `turnId`'s answer ended failed: it is never "shown", text already or still to come. */
+    answerNeverShown(turnId: number): void;
+    /** Version 2: the screen was emptied (Ctrl+R). */
+    forgetShown(): void;
     voiceHeard(at: number): void;
     liveClaim(text: string, at: number): void;
     /**
@@ -339,6 +343,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
     let answeredText = '';
     // Version 2: turns whose answer has text on screen and has not failed. By id, not on the turn: a leader can be two turns back.
     const shown = new Set<number>();
+    const neverShown = new Set<number>();   // turns whose answer ended failed: the failure text reaching the screen is not an answer
     const markDispatch = (at: number): void => { voicedAtDispatch = voicedUpTo(at); wordsSinceDispatch = false; };
 
     /** Closes the open turn `t` at `closedAt` and remembers it (D2). Every close goes through here, tick's and reopenIfStale's. */
@@ -564,8 +569,17 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             unansweredAt = at;
         },
 
+        answerNeverShown(turnId: number): void {
+            shown.delete(turnId);
+            neverShown.add(turnId);
+        },
+
+        forgetShown(): void {
+            shown.clear();
+        },
+
         answerShown(turnId: number): void {
-            shown.add(turnId);
+            if (!neverShown.has(turnId)) shown.add(turnId);
         },
 
         voiceHeard(at: number): void {
@@ -732,8 +746,8 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
                     // off-transition, same as the plain fail-safe above.
                     if (quiet(t, now) || now >= Math.max(t.lastFinalAt, t.lastSpeechAt) + c.maxHoldMs) {
                         const { text: heardText, fromLive } = textOf(t);
-                        // Back to Version 1 on a follower: what it sent with its leader's text keeps that text.
-                        const text = t.follows && t.dispatched.text.startsWith(t.follows.text) ? `${t.follows.text} ${heardText}` : heardText;
+                        // Back to Version 1 on a joined follower: its replacement keeps the leader's text.
+                        const text = t.follows && t.lead?.turn === t.id && t.lead.joined ? `${t.follows.text} ${heardText}` : heardText;   // not a silent one: the deduper would drop the next question
                         const replaces = t.dispatched.text;
                         t.dispatched = { at: now, text }; // the dispatch time moves to now
                         if (!fromLive) markDispatch(now);
@@ -839,6 +853,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             dispatchedText = '';
             answeredText = '';
             shown.clear();
+            neverShown.clear();
         },
 
         speechEnd() {

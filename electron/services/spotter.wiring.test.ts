@@ -711,3 +711,17 @@ describe('SF3: a queued turn that takes another\'s place is joined where that on
         expect(a.committed[1].joinsTurn).toBe(1);
     });
 });
+
+describe('2 to 1 after a silent follower', () => {
+    it('the next question is still sent: the deduper does not take it for the first one', async () => {
+        const a = app(); a.setVersion(2);
+        await a.say('Explain how a hash map handles collisions.');
+        await a.wait(4000);
+        await a.say('Okay.');
+        await a.wait(3000);
+        a.setVersion(1);
+        await a.say('What would the load factor be?');
+        await a.wait(4000);
+        expect(a.texts()).toEqual(['Explain how a hash map handles collisions.', 'Okay. What would the load factor be?']);
+    });
+});

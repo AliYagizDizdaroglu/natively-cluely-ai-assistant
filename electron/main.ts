@@ -1405,6 +1405,11 @@ export class AppState {
     this.spotTurnIs(prev, id);   // last: a kept call may mark the new turn inside it, and that detection must survive
   }
 
+  /** Version 2: the screen was emptied (Ctrl+R): a repeat of what was on it is answered again. */
+  public forgetShownAnswers(): void {
+    this.turn.forgetShown()
+  }
+
   private resetTurn(): void {
     if (this.turnTimer) { clearTimeout(this.turnTimer); this.turnTimer = null; }
     this.turn.reset();
@@ -3185,6 +3190,8 @@ export class AppState {
     })
 
     this.intelligenceManager.on('suggested_answer_end', (turnId: number | null, kind: 'completed' | 'aborted' | 'failed', generationId?: number | null) => {
+      // Version 2: before the arbiter, which may put a held failure text on screen (also when it has not decided yet).
+      if (turnId != null && isAnswerFailure(kind, generationId)) this.turn.answerNeverShown(turnId)
       this.routerWiring.onEnd(turnId, kind)
       // Version 2: a failure reaches the spotter before the queue starts the next turn below.
       if (this.spotter && turnId != null && isAnswerFailure(kind, generationId) && this.routerArbiter.pipelineDecided(turnId)) this.spotter?.answerFailed(turnId, Date.now());

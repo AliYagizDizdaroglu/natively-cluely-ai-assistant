@@ -401,3 +401,34 @@ describe('SF3: what a silent follower leaves behind', () => {
         expect(r.sent[2].follows!.why).toBe('follow-repeat');
     });
 });
+
+describe('three holes before the smoke', () => {
+    const WALK = 'Walk me through how you would shard the database.';
+    const repeatAfter = (t1: (r: ReturnType<typeof rig>) => void) => {
+        const r = rig();
+        r.ask(WALK, false);
+        r.turn.answerDue(1, r.now());
+        t1(r);
+        r.say(WALK);
+        r.wait(4000);
+        return r.sent[1].follows!.why;
+    };
+    it('back to Version 1 after a silent follower: the next question is replaced without the first in front', () => {
+        const r = rig();
+        r.ask(T1);
+        r.say('Okay.');
+        r.wait(4000);
+        r.split(false);
+        r.say('What would the load factor be?');
+        r.wait(4000);
+        expect(r.sent.at(-1)!.text).toBe('Okay. What would the load factor be?');
+    });
+    it('a turn whose answer ended failed is never shown, whatever text reaches the screen after', () => {
+        expect(repeatAfter((r) => { r.turn.answerNeverShown(1); r.turn.answerShown(1); })).toBe('sent');
+        expect(repeatAfter((r) => { r.turn.answerShown(1); r.turn.answerNeverShown(1); })).toBe('sent');
+    });
+    it('an emptied screen shows nothing, until text reaches it again', () => {
+        expect(repeatAfter((r) => { r.turn.answerShown(1); r.turn.forgetShown(); })).toBe('sent');
+        expect(repeatAfter((r) => { r.turn.forgetShown(); r.turn.answerShown(1); })).toBe('follow-repeat');
+    });
+});
