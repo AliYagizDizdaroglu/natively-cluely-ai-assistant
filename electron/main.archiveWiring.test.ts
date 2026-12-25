@@ -38,10 +38,9 @@ describe('the recording state reaches the overlay', () => {
 describe('main.ts: what the recorder is told', () => {
     const between = (from: string, to: string) => src.slice(src.indexOf(from), src.indexOf(to, src.indexOf(from)));
     it('capture errors, exhausted recovery and a failed pipeline start reach the dot', () => {
-        for (const [from, track] of [['private setupAudioRecoveryHandler(', 'interviewer'], ['private setupMicRecoveryHandler(', 'me']]) {
-            const handler = between(from, 'RecoveryInProgress ||');
-            expect(handler).toContain(`captureError('${track}', err.message)`);
-        }
+        expect(between('private setupAudioRecoveryHandler(', 'RecoveryInProgress ||')).toContain("captureError('interviewer', err.message)");
+        expect(between('private setupMicRecoveryHandler(', '\n  }')).toContain("captureError('me', err.message)");
+        expect(between('private micRecovery = new MicRecovery(', '\n  });')).toContain("captureError('me', ");
         const start = between('Error initializing audio pipeline', '}, 0);');
         expect(start).toContain("captureError('interviewer'");
         expect(start).toContain("captureError('me'");

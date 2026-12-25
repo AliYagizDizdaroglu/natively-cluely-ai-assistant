@@ -11,6 +11,7 @@ export class MicrophoneCapture extends EventEmitter {
     private monitor: any = null;
     private isRecording: boolean = false;
     private deviceId: string | null = null;
+    private stalled = false;
 
     constructor(deviceId?: string | null) {
         super();
@@ -78,13 +79,14 @@ export class MicrophoneCapture extends EventEmitter {
 
             this.monitor.start((err: Error | null, chunk: Buffer) => {
                 // napi v3 ThreadsafeFunction passes (err, arg) format
+                if (!this.monitor) return;   // destroyed: an 'error' with no listener left would throw
                 if (err) {
                     console.error('[MicrophoneCapture] Callback error:', err);
                     this.isRecording = false; // Allow recovery via restart
                     this.emit('error', err);
                     return;
                 }
-                if (chunk && chunk.length > 0) {
+                if (chunk && chunk.length > 0 && !this.stalled) {
                     // Debug: log occasionally
                     if (Math.random() < 0.05) {
                         console.log(`[MicrophoneCapture] Emitting chunk: ${chunk.length} bytes to JS`);
@@ -109,6 +111,11 @@ export class MicrophoneCapture extends EventEmitter {
         }
     }
 
+    /** Fault drill mic-stall: this instance goes silent for good, with no error (what a device that dies unsignalled does). */
+    public drillStall(): void {
+        this.stalled = true;
+    }
+
     /**
      * Stop capturing
      */
@@ -130,6 +137,11 @@ export class MicrophoneCapture extends EventEmitter {
     }
 
     public destroy(): void {
+        // After an error isRecording is false and stop() skips the native object; release it here, or its
+        // DSP thread runs on until garbage collection (one more per retry).
+        if (!this.isRecording) {
+            try { this.monitor?.stop(); } catch (e) { console.error('[MicrophoneCapture] Error stopping:', e); }
+        }
         this.stop();
         // Remove all listeners BEFORE nulling monitor.
         // In-flight Rust callbacks may still arrive (via napi's scheduler)

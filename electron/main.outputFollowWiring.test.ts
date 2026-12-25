@@ -31,7 +31,7 @@ describe('main.ts: the capture follows the output device', () => {
         for (const h of handlers) expect(h.slice(0, h.indexOf('});'))).toContain('this.googleSTT?.setSampleRate(rate);');
     });
     it('the error recovery uses it, not after the meeting has ended; a device change resets its budget', () => {
-        const recovery = between('private setupAudioRecoveryHandler(', 'private _micRecoveryInProgress');
+        const recovery = between('private setupAudioRecoveryHandler(', 'private micRecovery = new MicRecovery(');
         expect(recovery).toMatch(/if \(!this\.outputFollow\.isArmed\(\)\) return;[^\n]*(\s+\/\/[^\n]*)*\s+this\.restartSystemCapture\(\);/);
         expect(between('private outputFollow', '\n  });')).toContain('resetRecoveryBudget: () => { this._systemAudioRecoveryAttempts = 0; },');
     });

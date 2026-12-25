@@ -20,8 +20,8 @@ const CHECKPOINT_MS = 60_000;
 const STATUS_MS = 2000;
 // The mic sends about 9 chunks a second even in silence, so none for this long is a dead mic. The interviewer's loopback
 // sends nothing at all while nothing plays: its silence says nothing, and only a known error is shown.
-const MIC_STALL_MS = 15_000;
-const MIC_START_MS = 30_000;   // before the first chunk: the device is still opening
+export const MIC_STALL_MS = 15_000;   // these two also drive the mic's restart (audio/micRecovery)
+export const MIC_START_MS = 30_000;   // before the first chunk: the device is still opening
 const BEHIND_BYTES = 1024 * 1024; // about 30 s of one track not on disk yet (the track itself gives up at 8 MiB)
 const WHO: Record<Track, string> = { interviewer: 'the interviewer', me: 'you' };
 const MIN_REAL_SEC_TO_KEEP = 30; // D10: a meeting with no lines and no answers is kept only with this much real audio
