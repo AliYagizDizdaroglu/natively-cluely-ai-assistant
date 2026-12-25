@@ -45,3 +45,24 @@ describe('MicrophoneCapture.drillStall (NATIVELY_FAULT_DRILL mic-stall)', () => 
         expect(s.events).toEqual(['data']);
     });
 });
+
+describe('MicrophoneCapture.destroy', () => {
+    it('releases the native object of a capture that reported an error (it is retried for as long as the meeting lasts)', () => {
+        const s = setup();
+        s.native.fail();
+        s.capture.destroy();
+        expect(s.native.stops).toBe(1);
+    });
+    it('stops a running one once', () => {
+        const s = setup();
+        s.capture.destroy();
+        expect(s.native.stops).toBe(1);
+    });
+    it('a callback still queued in the native thread does nothing, an error included', () => {
+        const s = setup();
+        s.capture.destroy();
+        expect(() => s.native.fail()).not.toThrow();   // 'error' with no listener would throw in the main process
+        s.native.deliver();
+        expect(s.events).toEqual([]);
+    });
+});

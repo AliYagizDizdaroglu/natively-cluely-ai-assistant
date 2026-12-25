@@ -79,6 +79,7 @@ export class MicrophoneCapture extends EventEmitter {
 
             this.monitor.start((err: Error | null, chunk: Buffer) => {
                 // napi v3 ThreadsafeFunction passes (err, arg) format
+                if (!this.monitor) return;   // destroyed: an 'error' with no listener left would throw
                 if (err) {
                     console.error('[MicrophoneCapture] Callback error:', err);
                     this.isRecording = false; // Allow recovery via restart
@@ -136,6 +137,11 @@ export class MicrophoneCapture extends EventEmitter {
     }
 
     public destroy(): void {
+        // After an error isRecording is false and stop() skips the native object; release it here, or its
+        // DSP thread runs on until garbage collection (one more per retry).
+        if (!this.isRecording) {
+            try { this.monitor?.stop(); } catch (e) { console.error('[MicrophoneCapture] Error stopping:', e); }
+        }
         this.stop();
         // Remove all listeners BEFORE nulling monitor.
         // In-flight Rust callbacks may still arrive (via napi's scheduler)
