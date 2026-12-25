@@ -160,6 +160,9 @@ function contentJaccard(a: Set<string>, b: Set<string>): number {
   return shared / (ta.length + tb.size - shared);
 }
 
+/** Jaccard at which two texts are one question (the whisper detector's figure). Also the follower's repeat rule (follower.ts). */
+export const DEDUP_THRESHOLD = 0.7;
+
 /** Answered ring: how many answered questions a Live echo is checked against, with no age limit (S3). */
 const ANSWERED_RING_SIZE = 3;
 
@@ -182,7 +185,7 @@ export class ChipDeduper {
   constructor(opts: ChipDeduperOptions = {}) {
     this.windowMs = opts.windowMs ?? 20_000;
     this.answeredWindowMs = opts.answeredWindowMs ?? 60_000;
-    this.threshold = opts.threshold ?? 0.7;
+    this.threshold = opts.threshold ?? DEDUP_THRESHOLD;
     this.cacheSize = opts.cacheSize ?? 10;
     this.now = opts.now ?? Date.now;
     this.paraphraseEchoOn = opts.paraphraseEcho ?? true;
@@ -213,10 +216,22 @@ export class ChipDeduper {
       };
     }
 
+    return { admitted: true, id: this.add(text, candidate, now) };
+  }
+
+  /**
+   * Version 2: a follower turn's text is admitted without the similarity test (it often shares half its words with, or holds, the
+   * question just answered; follower.ts has already dropped the repeats). Later detector chips of the same text are still dropped.
+   */
+  admitFollower(candidate: DedupCandidate): AdmitResult {
+    return { admitted: true, id: this.add((candidate.question ?? '').trim(), candidate, this.now()) };
+  }
+
+  private add(text: string, candidate: DedupCandidate, now: number): number {
     const entry: CacheEntry = { id: this.nextId++, text, source: candidate.source, at: now, anchor: candidate.anchor, answered: false, answeredSeq: 0 };
     this.cache.push(entry);
     if (this.cache.length > this.cacheSize) this.cache.shift();
-    return { admitted: true, id: entry.id };
+    return entry.id;
   }
 
   /**

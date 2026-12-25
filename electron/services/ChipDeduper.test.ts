@@ -284,3 +284,21 @@ describe('ChipDeduper — injected clock (fix round 1, R12: the golden replay dr
     ).toBe(true); // expired
   });
 });
+
+describe('admitFollower (Version 2)', () => {
+  const T1 = 'Explain how a hash map handles collisions and resizing under load.';
+  const c = (question: string) => ({ question, source: 'whisper' as const, anchor: question });
+
+  for (const second of ['Also how a hash map handles resizing under heavy load.', `${T1} Assume ten million users.`]) {
+    it(`admits what admit() refuses, and the late chip after it is still dropped: ${second.slice(0, 30)}`, () => {
+      const a = new ChipDeduper(), b = new ChipDeduper();
+      for (const d of [a, b]) d.markAnswered(d.admit(c(T1)).id);
+      expect(a.admit(c(second)).admitted).toBe(false);
+      const r = b.admitFollower(c(second));
+      expect(r.admitted).toBe(true);
+      b.markAnswered(r.id);
+      expect(b.admit(c(second)).admitted).toBe(false);
+      expect(b.isAnsweredDuplicate(c(second))).toBe(true);
+    });
+  }
+});
