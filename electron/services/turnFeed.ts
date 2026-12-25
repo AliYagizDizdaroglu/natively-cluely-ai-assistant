@@ -147,7 +147,8 @@ export function answerStart(deps: CommitDeps, d: CommitDetection, dedupId: numbe
 }
 
 /** R22 + QI1: a turn-keyed answer enters the queue; an untagged one (non-auto Live modes, which emit no end) or a queue-off run starts at once. */
-export function commitAnswer(queue: AnswerQueue | null, turnId: number | null | undefined, start: () => void, onDrop?: () => void): void {
+export function commitAnswer(queue: AnswerQueue | null, turnId: number | null | undefined, start: () => void, onDrop?: () => void, replaces?: number): void {
+    if (queue && turnId != null && replaces !== undefined && queue.replaceQueued(replaces, turnId, start, onDrop)) return;   // Version 2 (R4)
     if (queue && turnId != null) queue.submit(turnId, start, onDrop);
     else start();
 }

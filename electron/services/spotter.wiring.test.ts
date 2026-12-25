@@ -5,6 +5,7 @@ import { reconcileLiveQuestion, reconcileWindowMs, type RecentSpeech, type Recon
 import { QuestionDetector } from './QuestionDetector';
 import { createSpotter, type Spotter, type SpotIntent } from './spotter';
 import { pickTurnDetection, turnDispatchInput } from './turnDispatch';
+import { followerDispatch } from './follower';
 import { answerStart, commitAnswer, commitSupersede, type CommitDeps, type CommitDetection } from './turnFeed';
 import { createAnswerQueue } from './answerQueue';
 import { applyLiveQuestion, type AnswerMessage } from '../../src/lib/answerMessages';
@@ -18,12 +19,14 @@ beforeEach(() => { vi.useFakeTimers(); vi.spyOn(console, 'log').mockImplementati
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
 type Intent = 'verbal' | 'coding' | 'behavioral';
-interface Input extends CommitDetection { question: string; intent: Intent; source: 'live' | 'whisper'; anchor?: string; verdict: ReconcileVerdict; turnDispatch?: true; standIn?: true; liveText?: string }
+interface Input extends CommitDetection { question: string; intent: Intent; source: 'live' | 'whisper'; anchor?: string; verdict: ReconcileVerdict; turnDispatch?: true; standIn?: true; liveText?: string; follower?: true; replacesTurn?: number }
 
 function app(o: { queue?: boolean } = {}) {
     const logs: string[] = [];
     const log = (l: string) => { logs.push(l); };
-    const turn = createInterviewerTurn(undefined, readsFinished, { revive: true, seal: true, rescue: true });
+    const turn = createInterviewerTurn(undefined, readsFinished, { revive: true, seal: true, rescue: true, split: () => spotter !== null });
+    let sentType: { turn: number; intent: Intent } | null = null;
+    const noEasy: number[] = [];
     const deduper = new ChipDeduper();
     const recent: RecentSpeech[] = [];
     const asked: { text: string; answer(r: DetectionResponse | null): Promise<void> }[] = [];
@@ -54,7 +57,7 @@ function app(o: { queue?: boolean } = {}) {
             queueMicrotask(tick);
         },
         askGroq: (text) => new Promise((resolve) => { asked.push({ text, answer: async (r) => { resolve(r); await vi.advanceTimersByTimeAsync(0); } }); }),
-        noEasyAnswer: () => {},
+        noEasyAnswer: (id) => { noEasy.push(id); },
         reopen: () => {},
         assumeStop: (at: number) => { finalizes.push(Date.now()); turn.speech(false, at); queueMicrotask(tick); },
         resume: (at: number) => { turn.speech(true, at); queueMicrotask(tick); },
@@ -90,6 +93,7 @@ function app(o: { queue?: boolean } = {}) {
             dispatchedAt.push(Date.now());
             if (d.turnId == null) return;
             running.push(d.turnId);
+            turn.answerShown(d.turnId);
             if (!opts.replace) rows = [...rows, { id: `a${++rowId}`, role: 'system', intent: 'what_to_answer', text: `answer ${d.turnId}`, turnId: d.turnId }];
         },
         now: Date.now,
@@ -110,13 +114,15 @@ function app(o: { queue?: boolean } = {}) {
             tick();
             return;
         }
-        const v = deduper.admit({ question: d.question, source: d.source, anchor: d.anchor });
+        const c = { question: d.question, source: d.source, anchor: d.anchor };
+        const v = d.follower ? deduper.admitFollower(c) : deduper.admit(c);
         if (!v.admitted) return;
         turnDedupId = v.id; deduper.markAnswered(v.id);
         if (d.turnId != null) { turn.answerDue(d.turnId, Date.now()); spotter?.answered(d.turnId, Date.now()); }
-        commitAnswer(queue, d.turnId, answerStart(deps(), d, v.id!, 'fresh'));
+        const dedupId = v.id!, id = d.turnId;
+        commitAnswer(queue, id, answerStart(deps(), d, dedupId, 'fresh'), () => { deduper.unmarkAnswered(dedupId); if (id != null) { turn.answerFailed(id, Date.now()); spotter?.answerFailed(id, Date.now()); } }, d.replacesTurn);
     }
-    const spotDispatched = (input: CommitDetection) => {
+    const spotDispatched = (input: Input) => {
         if (input.turnId == null) return;
         const joins = spotter?.joinsTurn(input.turnId);
         if (joins !== undefined) input.joinsTurn = joins;
@@ -138,6 +144,8 @@ function app(o: { queue?: boolean } = {}) {
         } else if (d.kind === 'dispatch' || d.kind === 'supersede') {
             const base: Input = turnDetection ?? { question: d.text, intent: 'verbal', source: 'whisper', anchor: d.text, verdict: 'match' };
             const input = turnDispatchInput(base, d, turn.snapshot().id) as Input;
+            if (d.kind === 'dispatch' && d.follows && followerDispatch(d.follows, input, { turn, spotter, queue, leaderIntent: sentType?.turn === d.follows.turn ? sentType.intent : undefined, detected: turnDetection?.intent, now: Date.now(), log }) === 'skip') return;
+            if (input.turnId != null) sentType = { turn: input.turnId, intent: input.intent };
             spotDispatched(input);
             if (d.kind === 'dispatch' || turnDedupId === undefined) { dispatch(input); return; }
             deduper.extend(turnDedupId, d.text);
@@ -164,12 +172,20 @@ function app(o: { queue?: boolean } = {}) {
     const wait = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); };
     const voice = async (active: boolean) => { const at = Date.now(); if (spotter?.voice(active, at) !== false) { turn.speech(active, at); tick(); } await wait(0); };
     /** main's transcript path: an interim, and a final with no voice transition of its own (noise holds the detector at "speaking"). */
+    const heard = (text: string, at: number) => {
+        if (!spotter) return;
+        sync();
+        const id = turn.snapshot().id;
+        if (id === null) return;
+        spotter.final(id, text, at);
+        if (turn.snapshot().follows) spotter.marked(id, 'follow', at);
+    };
     const interim = async () => { turn.interim(); spotter?.words(Date.now()); await wait(0); };
     const final = async (text: string) => {
         const at = Date.now();
         recent.push({ text, at, final: true });
         turn.final(text, at);
-        if (spotter) { sync(); const id = turn.snapshot().id; if (id !== null) spotter.final(id, text, at); }
+        heard(text, at);
         detector.onTranscriptFinal({ speaker: 'interviewer', text, timestamp: at, final: true });
         tick();
         await wait(0);
@@ -184,11 +200,13 @@ function app(o: { queue?: boolean } = {}) {
         const at = Date.now();
         recent.push({ text, at, final: true });
         turn.final(text, at);
-        if (spotter) { sync(); const id = turn.snapshot().id; if (id !== null) spotter.final(id, text, at); }
+        heard(text, at);
         detector.onTranscriptFinal({ speaker: 'interviewer', text, timestamp: at, final: true });
         tick();
         await wait(0);
     };
+    /** main's answer failure: the engine's end handler. */
+    const fail = async (id: number) => { turn.answerFailed(id, Date.now()); spotter?.answerFailed(id, Date.now()); queue?.ended(id, 'failed'); await wait(0); };
     const call4 = async (kind: 'question' | 'no', type?: 'behavioral' | 'verbal_technical' | 'coding_heavy') => {
         spotter?.spot({ gen: 1, id: `c${++calls}`, kind, at: Date.now(), ...(type ? { type } : {}) });
         await wait(0);
@@ -200,7 +218,7 @@ function app(o: { queue?: boolean } = {}) {
     };
     const setVersion = (v: 1 | 2) => { version = v; apply(); };
     return {
-        say, voice, interim, final, candidate, finalizes, dispatchedAt, wait, call4, report31, setVersion, committed, asked, logs, running, queue,
+        say, voice, interim, fail, noEasy, final, candidate, finalizes, dispatchedAt, wait, call4, report31, setVersion, committed, asked, logs, running, queue,
         rows: () => rows,
         texts: () => committed.map((c) => c.question),
         groq: () => detectorGroq,
@@ -275,8 +293,8 @@ describe('Version 2 in main order', () => {
         await a.wait(1000);
         await a.call4('question');
         await a.wait(15_000);
-        expect(a.lines('[Spot] call=question').some((l) => l.includes('used=kept why=follow-up'))).toBe(true);
-        expect(a.committed.map((c) => c.replace)).toEqual([false, true]);
+        expect(a.lines('[Spot] call=question').some((l) => l.includes('turn=2 ') && l.includes('used=yes why=already'))).toBe(true);
+        expect(a.committed.map((c) => c.replace)).toEqual([false, false]);
         expect(a.asked).toHaveLength(0);
     });
 
@@ -304,7 +322,7 @@ describe('Version 2 in main order', () => {
         expect(a.committed).toHaveLength(2);
     });
 
-    it('a correction of a joined second question, on screen: the first row is untouched', async () => {
+    it('a correction of a joined second question, on screen: every row is kept', async () => {
         const a = app(); a.setVersion(2);
         await a.say('What is a race condition in threaded code?');
         await a.wait(1500);
@@ -313,15 +331,16 @@ describe('Version 2 in main order', () => {
         expect(a.committed[1].joinsTurn).toBe(1);
         await a.say('Using only a mutex.');
         await a.wait(15_000);
-        expect(a.committed[2]).toMatchObject({ replace: true, joinsTurn: 1 });
+        expect(a.committed[2]).toMatchObject({ replace: false, joinsTurn: 2 });
         const questions = a.rows().filter((r) => r.role === 'user');
         expect(questions.map((r) => [r.text.slice(2).trim(), r.joined === true])).toEqual([
             ['What is a race condition in threaded code?', false],
+            ['Explain how you would prevent one.', true],
             ['Explain how you would prevent one. Using only a mutex.', true],
         ]);
     });
 
-    it('a correction of a joined second question while it is queued: one commit, still joined to the first', async () => {
+    it('a correction of a queued second question (not itself a follower): both are answered', async () => {
         const a = app({ queue: true }); a.setVersion(2);
         await a.say('What is a race condition in threaded code?');   // its answer never ends below: turn 2 waits
         await a.wait(1500);
@@ -332,9 +351,10 @@ describe('Version 2 in main order', () => {
         expect(a.committed).toHaveLength(1);
         a.queue!.ended(1, 'completed');
         await a.wait(0);
-        expect(a.committed).toHaveLength(2);
-        expect(a.committed[1]).toMatchObject({ question: 'Explain how you would prevent one. Using only a mutex.', replace: false, joinsTurn: 1 });
-        expect(a.rows().filter((r) => r.role === 'user')[0].text).toContain('race condition');
+        a.queue!.ended(2, 'completed');
+        await a.wait(0);
+        expect(a.texts().slice(1)).toEqual(['Explain how you would prevent one.', 'Explain how you would prevent one. Using only a mutex.']);
+        expect(a.committed[1].joinsTurn).toBe(1);
     });
 
     it('Version 1: no spotter, no joinsTurn key, no Spot line', async () => {
@@ -445,7 +465,7 @@ describe('Version 2 in noise: an assumed stop', () => {
         expect(a.committed).toHaveLength(1);   // still speaking: waits, as today
         await a.call4('question');
         await a.wait(600);
-        expect(a.committed.map((c) => c.replace)).toEqual([false, true]);
+        expect(a.committed.map((c) => c.replace)).toEqual([false, false]);
         expect(a.finalizes).toHaveLength(2);
         await a.wait(1000); await a.voice(false);
         await a.wait(15_000);
@@ -546,5 +566,162 @@ describe('T11 review F2: the words 4 Live heard go out with the lead-in', () => 
         await a.wait(15_000);
         expect(a.committed).toHaveLength(1);
         expect(a.texts()[0]).toContain('ROC curve');
+    });
+});
+
+/** DESIGN-s2 section A + the T12 rulings, in main's order. Invented text only. */
+describe('Version 2 never replaces an answer (follower turns)', () => {
+    const T1 = 'Explain how a hash map handles collisions.';
+    const two = async (o: { queue?: boolean } = {}) => {
+        const a = app(o); a.setVersion(2);
+        await a.say(T1);
+        await a.wait(4000);
+        return a;
+    };
+    const then = async (a: ReturnType<typeof app>, text: string, ms = 4000) => { await a.say(text); await a.wait(ms); };
+    const follows = (a: ReturnType<typeof app>) => a.lines('[Spot] follow ');
+
+    it('a constraint is a new answer under the first, with its own turn id and one log line', async () => {
+        const a = await two();
+        await then(a, 'Assume ten million users.');
+        expect(a.texts()).toEqual([T1, `${T1} Assume ten million users.`]);
+        expect(a.committed.map((c) => c.replace)).toEqual([false, false]);
+        expect(a.rows().filter((r) => r.role === 'system').map((r) => r.turnId)).toEqual([1, 2]);
+        expect(follows(a)).toEqual(['[Spot] follow turn=2 of=1 text=joined why=sent']);
+    });
+
+    for (const [own, why, text] of [['Take your time.', 'follow-empty', 'joined'], ['Explain how a hash map handles collisions.', 'follow-repeat', 'joined']]) {
+        it(`${why}: nothing is sent, and the next part joins the first`, async () => {
+            const a = await two();
+            await then(a, own);
+            expect(a.texts()).toEqual([T1]);
+            expect(follows(a)).toEqual([`[Spot] follow turn=2 of=1 text=${text} why=${why}`]);
+            await then(a, 'Using open addressing.');
+            expect(a.texts()).toEqual([T1, `${T1} Using open addressing.`]);
+            expect(a.committed[1].joinsTurn).toBe(1);   // the silent turn is skipped
+        });
+    }
+
+    it('the ear\'s late report of the first question after an empty follower is still a late report', async () => {
+        const a = await two();
+        await then(a, 'Okay.', 12_000);
+        await a.report31('How are hash map collisions handled then?');
+        await a.wait(15_000);
+        expect(a.committed).toHaveLength(1);
+    });
+
+    it('a repeat that ends in "?" goes out after the first answer failed', async () => {
+        const a = app(); a.setVersion(2);
+        const q = 'How does a hash map handle collisions';
+        await a.say(q);
+        await a.call4('question');   // the text rule needs no help, the dispatch waits out the unfinished hold
+        await a.wait(6000);
+        await a.fail(1);
+        await then(a, `${q}?`);
+        expect(a.texts()).toEqual([q, `${q}?`]);
+    });
+
+    it('a follower takes the first turn\'s type, and a coding request its own', async () => {
+        const a = app(); a.setVersion(2);
+        await a.say('Tell me about a time you disagreed with your lead.');
+        await a.wait(900);
+        await a.call4('question', 'behavioral');
+        await a.wait(4000);
+        const first = a.committed[0].intent;
+        await then(a, 'Focus on what you learned.');
+        await then(a, 'Write a function that sorts those notes.');
+        expect(a.committed.map((c) => c.intent)).toEqual([first, first, 'coding']);
+    });
+
+    it('a behavioral first turn (4 Live\'s stand-in) keeps it on the follower', async () => {
+        const a = app(); a.setVersion(2);
+        await a.say(TOPIC);
+        await a.wait(1200);
+        await a.call4('question', 'behavioral');
+        await a.wait(2000);
+        await then(a, 'Focus on the testing side.');
+        expect(a.committed.map((c) => c.intent)).toEqual(['behavioral', 'behavioral']);
+    });
+
+    it('4 Live\'s "no" on a follower reaches the arbiter, once, and Groq is not asked', async () => {
+        const a = await two();
+        await a.say('Assume ten million users.');
+        await a.wait(700);
+        await a.call4('no');
+        await a.wait(5000);
+        expect(a.noEasy).toEqual([2]);
+        expect(a.asked).toHaveLength(0);
+        expect(a.lines('[Spot] disagree')).toHaveLength(0);
+    });
+
+    it('three statements behind a running answer: the queued follower is replaced by the longer one', async () => {
+        const a = await two({ queue: true });
+        await then(a, 'In production.', 3000);
+        await then(a, 'On a budget.', 3000);
+        await then(a, 'With two replicas.', 3000);
+        expect(a.queue!.snapshot().queued).toHaveLength(1);
+        a.queue!.ended(1, 'completed');
+        await a.wait(0);
+        expect(a.texts()).toEqual([T1, `${T1} In production. On a budget. With two replicas.`]);
+        expect(a.committed[1].joinsTurn).toBe(1);
+        a.queue!.ended(a.queue!.snapshot().inFlight!, 'completed');
+        await a.wait(0);
+        expect(a.queue!.snapshot()).toMatchObject({ inFlight: null, queued: [] });
+        expect(follows(a).map((l) => l.split('why=')[1])).toEqual(['sent', 'merged', 'merged']);
+    });
+
+    it('a follower already started is never replaced; a question of its own never takes a queued one\'s place', async () => {
+        const a = await two({ queue: true });
+        await then(a, 'In production.', 3000);
+        a.queue!.ended(1, 'completed');        // the follower starts
+        await a.wait(0);
+        await then(a, 'On a budget.', 3000);
+        await then(a, 'What would the load factor be?', 3000);
+        expect(a.queue!.snapshot().queued).toHaveLength(2);
+    });
+
+    it('the first answer fails while the follower waits: the follower still goes out', async () => {
+        const a = await two({ queue: true });
+        await then(a, 'In production.', 3000);
+        await a.fail(1);
+        expect(a.texts()).toEqual([T1, `${T1} In production.`]);
+    });
+
+    it('2 to 1 with a follower open: it is answered the Version 2 way, and the next one replaces again', async () => {
+        const a = await two();
+        await a.say('Assume ten million users.');
+        a.setVersion(1);
+        await a.wait(4000);
+        expect(a.committed.map((c) => c.replace)).toEqual([false, false]);
+    });
+});
+
+describe('SF3: a queued turn that takes another\'s place is joined where that one was', () => {
+    it('though its own pause from the turn before is longer than a join', async () => {
+        const a = app({ queue: true }); a.setVersion(2);
+        await a.say('Explain how a hash map handles collisions.');
+        await a.wait(3000);
+        await a.say('In production.');
+        await a.wait(5500);
+        await a.say('On a budget.');
+        await a.wait(4000);
+        a.queue!.ended(1, 'completed');
+        await a.wait(0);
+        expect(a.committed).toHaveLength(2);
+        expect(a.committed[1].joinsTurn).toBe(1);
+    });
+});
+
+describe('2 to 1 after a silent follower', () => {
+    it('the next question is still sent: the deduper does not take it for the first one', async () => {
+        const a = app(); a.setVersion(2);
+        await a.say('Explain how a hash map handles collisions.');
+        await a.wait(4000);
+        await a.say('Okay.');
+        await a.wait(3000);
+        a.setVersion(1);
+        await a.say('What would the load factor be?');
+        await a.wait(4000);
+        expect(a.texts()).toEqual(['Explain how a hash map handles collisions.', 'Okay. What would the load factor be?']);
     });
 });

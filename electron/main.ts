@@ -238,6 +238,10 @@ interface DetectionInput {
   liveTexts?: string[];
   /** The turn's own dispatch/supersede, arriving through actOnTurn — skips dispatchDetection's marking block. */
   turnDispatch?: true;
+  /** Version 2: a follower turn's dispatch (follower.ts): admitted without the similarity test. */
+  follower?: true;
+  /** Version 2: the queued follower whose place this one takes (its text holds that one's). */
+  replacesTurn?: number;
   /** Version 2: the answered turn this one is joined to (Spotter.joinsTurn), carried to the live-question payload. */
   joinsTurn?: number;
   /** Version 2: set by the spotter's mark alone; the first verified detection of the turn replaces it. */
@@ -274,6 +278,7 @@ import { reconcileLiveQuestion, reconcileWindowMs } from './services/questionRec
 import { createLiveHold } from './services/liveHold'
 import { isFragment, looksFragmentary } from './services/questionShape'
 import { isSmallTalk } from './services/smallTalk'
+import { followerDispatch } from './services/follower'
 import { resolveSttProvider } from './services/sttProviderOverride'
 import { createEnergyVad, EnergyVad } from './audio/energyVad'
 import { createInterviewerTurn, turnConstantsFromEnv, turnReviveEnabled, describeTurnReviveAtStartup, InterviewerTurn, TurnDecision } from './services/interviewerTurn'
@@ -1050,7 +1055,7 @@ export class AppState {
   // The interviewer turn (spec 2026-09-09 §3): decides WHEN a hands-free answer goes
   // out. Detections mark it; the energy VAD and the transcript finals clock it.
   private readonly turnRescueOn = turnRescueEnabled();
-  private readonly turn: InterviewerTurn = createInterviewerTurn(turnConstantsFromEnv(), undefined, { revive: turnReviveEnabled(), seal: turnSealEnabled(), rescue: this.turnRescueOn });
+  private readonly turn: InterviewerTurn = createInterviewerTurn(turnConstantsFromEnv(), undefined, { revive: turnReviveEnabled(), seal: turnSealEnabled(), rescue: this.turnRescueOn, split: () => this.spotter !== null });
   /** Bundle-2 R22: one hands-free answer streams at a time; null with NATIVELY_ANSWER_QUEUE=0 (today's direct path). */
   private readonly answerQueue: AnswerQueue | null = answerQueueEnabled()
     ? createAnswerQueue(this.spotQueueFailures({
@@ -1066,6 +1071,7 @@ export class AppState {
     : null;
   private turnTimer: NodeJS.Timeout | null = null;
   private turnDetection: DetectionInput | null = null;
+  private sentType: { turn: number; intent: DetectionInput['intent'] } | null = null;   // Version 2: the type a follower takes over
   private turnDedupId: number | undefined;
   /** D2: finals the turn machine absorbed as the tail of an answered turn; their own whisper chips are dropped for isLateFinalChip's window. */
   private absorbedFinals: { text: string; at: number }[] = [];
@@ -1287,9 +1293,17 @@ export class AppState {
         const gate = this.lastVoiceOffAt === null ? d.gateMs : Date.now() - this.lastVoiceOffAt;
         console.log(`[Main] turn: gate=${gate} finals=${d.finals} live=${d.live.length} finished=${d.finished}`);
         { const sealed = sealedLine(d, this.turn.snapshot().id); if (sealed) console.log(sealed); }
-        this.liveRouter?.noteInterviewerQuestion();   // the answered question is no longer the topic (an answer commit reopens the follow-up window)
-        if (d.live.length === 0) this.liveRouter?.noteDetectorOnlyQuestion();   // stuck-Live watchdog: Live did not claim this turn
         const input = turnDispatchInput(base, d, this.turn.snapshot().id);
+        // Version 2 step 2: keyed on the decision, not on the spotter (the version can be switched back while a follower is open).
+        if (d.follows && followerDispatch(d.follows, input, {
+          turn: this.turn, spotter: this.spotter, queue: this.answerQueue,
+          leaderIntent: this.sentType?.turn === d.follows.turn ? this.sentType.intent : undefined,
+          detected: this.turnDetection?.intent,
+          now: Date.now(), log: (line) => console.log(line),
+        }) === 'skip') return;
+        if (input.turnId != null) this.sentType = { turn: input.turnId, intent: input.intent };
+        this.liveRouter?.noteInterviewerQuestion();   // the answered question is no longer the topic (an answer commit reopens the follow-up window)
+        if (d.live.length === 0 && !d.follows) this.liveRouter?.noteDetectorOnlyQuestion();   // stuck-Live watchdog: Live did not claim this turn
         this.spotDispatched(input);
         this.dispatchDetection(input);
         return;
@@ -1309,6 +1323,8 @@ export class AppState {
           return;
         }
         const anchorLog = JSON.stringify(d.text.slice(0, 80));
+        // Version 2 never replaces; only a replacement already pending when it came on can still arrive here.
+        if (this.spotter) console.error(`[Spot] error supersede-in-v2 turn=${input.turnId ?? '-'}`);
         // R31/m4: a supersede only ever fires at the same quiet a dispatch does — log the
         // same `turn: gate=` line dispatch already does, so the flight log always carries
         // one turn line per action (spec §3.8), not only on the head.
@@ -1389,9 +1405,15 @@ export class AppState {
     this.spotTurnIs(prev, id);   // last: a kept call may mark the new turn inside it, and that detection must survive
   }
 
+  /** Version 2: the screen was emptied (Ctrl+R): a repeat of what was on it is answered again. */
+  public forgetShownAnswers(): void {
+    this.turn.forgetShown()
+  }
+
   private resetTurn(): void {
     if (this.turnTimer) { clearTimeout(this.turnTimer); this.turnTimer = null; }
     this.turn.reset();
+    this.sentType = null;
     // R22: queued answers die with the turn state (meeting end, Live mode off or away from auto all come through here); each un-marks its question.
     this.answerQueue?.clear('reset');
     this.turnDetection = null;
@@ -1569,6 +1591,7 @@ export class AppState {
             this.syncTurnIdentity();
             const id = this.turn.snapshot().id;
             if (id !== null) this.spotter?.final(id, segment.text, at);
+            if (this.turn.snapshot().follows) this.spotter?.marked(id!, 'follow', at);
           }
           this.turnTick();
         }
@@ -2614,7 +2637,8 @@ export class AppState {
       console.log(`[Main] dispatch: hold source=${d.source} anchor=${heldAnchorLog} verdict=${d.verdict} reason=fragmentary question=${JSON.stringify(d.question)}`);
       return;
     }
-    const verdict = this.chipDeduper.admit({ question: d.question, source: d.source, anchor: d.anchor });
+    const candidate = { question: d.question, source: d.source, anchor: d.anchor };
+    const verdict = d.follower ? this.chipDeduper.admitFollower(candidate) : this.chipDeduper.admit(candidate);
     const action = this.liveMode === 'off' && d.source === 'whisper' ? (verdict.admitted ? 'chip' : 'drop') : decideDispatch(this.liveMode, verdict);
     const anchorLog = JSON.stringify((d.anchor ?? d.question).slice(0, 80));
     if (action === 'drop') {
@@ -2652,7 +2676,7 @@ export class AppState {
       if (d.turnId != null) this.turn.answerFailed(d.turnId, Date.now());
       if (d.turnId != null) this.spotter?.answerFailed(d.turnId, Date.now());
       console.log(`[Main] answer queue: question un-marked answered turn=${d.turnId} (dropped before it started; a re-ask is answered)`);
-    });
+    }, d.replacesTurn);
   }
 
   /**
@@ -3124,6 +3148,7 @@ export class AppState {
     const send = (o: Outbound) => {
       const win = mainWindow()
       if (!win) return
+      if (o.ch !== 'source' && o.p.turnId !== undefined) this.turn.answerShown(o.p.turnId)   // Version 2 (R2''): its text is on screen
       if (o.ch === 'token') win.webContents.send('intelligence-suggested-answer-token', o.p)
       else if (o.ch === 'final') win.webContents.send('intelligence-suggested-answer', o.p)
       else if (o.turnId !== undefined) win.webContents.send('intelligence-suggested-answer-source', o.label, o.turnId)
@@ -3165,6 +3190,8 @@ export class AppState {
     })
 
     this.intelligenceManager.on('suggested_answer_end', (turnId: number | null, kind: 'completed' | 'aborted' | 'failed', generationId?: number | null) => {
+      // Version 2: before the arbiter, which may put a held failure text on screen (also when it has not decided yet).
+      if (turnId != null && isAnswerFailure(kind, generationId)) this.turn.answerNeverShown(turnId)
       this.routerWiring.onEnd(turnId, kind)
       // Version 2: a failure reaches the spotter before the queue starts the next turn below.
       if (this.spotter && turnId != null && isAnswerFailure(kind, generationId) && this.routerArbiter.pipelineDecided(turnId)) this.spotter?.answerFailed(turnId, Date.now());

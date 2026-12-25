@@ -249,3 +249,52 @@ describe('main.ts Version 2: the review points on the spotter (review-T47)', () 
         }
     });
 });
+
+describe('main.ts Version 2 step 2: follower turns', () => {
+    it('the machine splits exactly while there is a spotter', () => {
+        expect(src).toContain('seal: turnSealEnabled(), rescue: this.turnRescueOn, split: () => this.spotter !== null });');
+    });
+    it('a follower is prepared before anything commits, keyed on d.follows and never on the spotter', () => {
+        const dispatch = between("case 'dispatch': {", "case 'supersede': {");
+        before(dispatch, 'if (d.follows && followerDispatch(d.follows, input, {', "}) === 'skip') return;");
+        before(dispatch, "}) === 'skip') return;", 'this.liveRouter?.noteInterviewerQuestion();');
+        before(dispatch, "}) === 'skip') return;", 'this.spotDispatched(input);');
+        before(dispatch, 'this.spotDispatched(input);', 'this.dispatchDetection(input);');
+        expect(dispatch).not.toMatch(/if \([^\n]*this\.spotter/);
+        expect(dispatch).toContain("leaderIntent: this.sentType?.turn === d.follows.turn ? this.sentType.intent : undefined,");
+        expect(dispatch).toContain('detected: this.turnDetection?.intent,');
+        expect(dispatch).toContain('this.sentType = { turn: input.turnId, intent: input.intent };');
+        expect(dispatch).toContain('if (d.live.length === 0 && !d.follows) this.liveRouter?.noteDetectorOnlyQuestion();');
+    });
+    it('the deduper takes a follower as it is; the queue gets the turn it replaces', () => {
+        const d = method('private dispatchDetection(');
+        expect(d).toContain('const verdict = d.follower ? this.chipDeduper.admitFollower(candidate) : this.chipDeduper.admit(candidate);');
+        expect(d).toContain('}, d.replacesTurn);');
+    });
+    it('a follower is marked on its final, so Groq is not asked', () => {
+        const at = src.indexOf('this.turn.final(segment.text, at, prov)');
+        const block = src.slice(at, src.indexOf("speaker === 'user' && this.liveMode", at));
+        before(block, 'this.spotter?.final(id, segment.text, at);', "if (this.turn.snapshot().follows) this.spotter?.marked(id!, 'follow', at);");
+    });
+    it('a supersede while Version 2 runs is logged as an error, then runs', () => {
+        const sup = between("case 'supersede': {", "case 'close':");
+        before(sup, "if (this.spotter) console.error(`[Spot] error supersede-in-v2 turn=${input.turnId ?? '-'}`);", 'commitSupersede(');
+    });
+});
+
+describe('main.ts Version 2 step 2: the machine learns when an answer has text on screen', () => {
+    it('at the one place every token and final reaches the renderer, the pipeline\'s and 4 Live\'s', () => {
+        const fn = between('const send = (o: Outbound) => {', '\n    }\n');
+        before(fn, 'if (!win) return', "if (o.ch !== 'source' && o.p.turnId !== undefined) this.turn.answerShown(o.p.turnId)");
+    });
+});
+
+describe('main.ts Version 2 step 2: what is no longer on screen', () => {
+    it('a failed answer is never shown: before the arbiter hears of the end and whether or not it has decided', () => {
+        const end = between("this.intelligenceManager.on('suggested_answer_end'", "this.intelligenceManager.on('refined_answer_token'");
+        before(end, 'if (turnId != null && isAnswerFailure(kind, generationId)) this.turn.answerNeverShown(turnId)', 'this.routerWiring.onEnd(turnId, kind)');
+    });
+    it('the screen reset reaches the machine', () => {
+        expect(method('public forgetShownAnswers(')).toContain('this.turn.forgetShown()');
+    });
+});

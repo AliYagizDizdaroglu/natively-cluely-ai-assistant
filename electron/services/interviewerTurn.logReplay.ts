@@ -211,6 +211,8 @@ export interface ReplayResult {
     unrecorded: number;
     unrecordedAt: number[];
     drops: number;
+    /** followers that send nothing (follow-empty, follow-repeat): not in `decisions` */
+    silent: number;
     /** the open turn's id at every classify and dispatch decision (the router arbiter pairs a dispatch with the id it was opened under) */
     turnIds: { at: number; kind: 'classify' | 'dispatch'; id: number | null }[];
 }
@@ -233,13 +235,18 @@ export interface ReplayOptions {
     constants?: typeof DEFAULT_TURN_CONSTANTS;
     /** Another build of the turn machine (old source against new). */
     create?: typeof createInterviewerTurn;
+    /** Feed the VAD-off instant behind each recorded `turn: gate=` line as a voice stop too (without them some replacements are not replayed). */
+    gateOffs?: boolean;
+    /** Version 2 step 2: the machine's split option on, and a follower admitted as main admits it. */
+    split?: boolean;
 }
 
 export function replayLogEvents(ev: LogEvents, opts: ReplayOptions): ReplayResult {
     const c = DEFAULT_TURN_CONSTANTS;
-    const turn = (opts.create ?? createInterviewerTurn)(opts.constants ?? c, undefined, { revive: opts.revive, seal: opts.seal, rescue: opts.rescue });
+    const turn = (opts.create ?? createInterviewerTurn)(opts.constants ?? c, undefined, { revive: opts.revive, seal: opts.seal, rescue: opts.rescue, ...(opts.split ? { split: () => true } : {}) });
     const statics: Static[] = [];
     for (const k of ev.classifies) statics.push({ at: k.at - c.gateMs, order: 0, type: 'stop' });
+    if (opts.gateOffs) for (const at of ev.gateOffs ?? []) statics.push({ at, order: 0, type: 'stop' });
     for (const v of ev.voice) statics.push({ at: v.at, order: 0, type: 'voice', on: v.on });
     for (const f of ev.finals) statics.push({ at: f.at, order: 1, type: 'final', text: f.text });
     for (const m of ev.marks) statics.push({ at: m.at, order: 2, type: 'mark', source: m.source, text: m.text });
@@ -248,7 +255,7 @@ export function replayLogEvents(ev: LogEvents, opts: ReplayOptions): ReplayResul
 
     const decisions: ReplayResult['decisions'] = [];
     const outcomes: ReplayResult['outcomes'] = [];
-    let unrecorded = 0, drops = 0;
+    let unrecorded = 0, drops = 0, silent = 0;
     const unrecordedAt: number[] = [];
     const turnIds: ReplayResult['turnIds'] = [];
     let clock = statics[0]?.at ?? 0;
@@ -269,8 +276,11 @@ export function replayLogEvents(ev: LogEvents, opts: ReplayOptions): ReplayResul
                 continue;
             }
             if (d.kind === 'dispatch') {
-                const r = dedup.admit({ question: d.text, source: d.fromLive ? 'live' : 'whisper' });
-                if (r.admitted) { dedup.markAnswered(r.id); decisions.push({ at: clock, d }); } else drops++;
+                const id = turn.snapshot().id!;
+                if (d.follows && d.follows.why !== 'sent') { turn.answerDue(id, clock); silent++; continue; }
+                const candidate = { question: d.text, source: d.fromLive ? 'live' as const : 'whisper' as const };
+                const r = d.follows ? dedup.admitFollower(candidate) : dedup.admit(candidate);
+                if (r.admitted) { dedup.markAnswered(r.id); turn.answerDue(id, clock); decisions.push({ at: clock, d }); } else drops++;
                 continue;
             }
             decisions.push({ at: clock, d });
@@ -306,5 +316,5 @@ export function replayLogEvents(ev: LogEvents, opts: ReplayOptions): ReplayResul
         settle();
     }
     runTimers(clock + 60_000);
-    return { decisions, outcomes, unrecorded, unrecordedAt, drops, turnIds };
+    return { decisions, outcomes, unrecorded, unrecordedAt, drops, silent, turnIds };
 }

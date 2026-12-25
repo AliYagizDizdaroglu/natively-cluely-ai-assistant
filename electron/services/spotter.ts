@@ -35,7 +35,12 @@ export interface Spotter {
     final(turnId: number, text: string, at: number): void;
     turnIs(prev: number | null, next: number | null, at: number): void;
     ruleNo(turnId: number, at: number): void;
-    marked(turnId: number, by: 'rule' | '3.1', at: number): void;
+    /** 'follow': a follower turn needs no mark (the machine's own), so it counts as the first one and as a "yes" against 4 Live's "no". */
+    marked(turnId: number, by: 'rule' | '3.1' | 'follow', at: number): void;
+    /** A queued follower `turnId` gave its place to `next`: `next` is joined where it was, and it is passed over from now on. */
+    takesPlace(turnId: number, next: number): void;
+    /** A follower that sends nothing: dispatched, and passed over by joinsTurn. */
+    skipped(turnId: number, at: number): void;
     dispatched(turnId: number, at: number): void;
     answered(turnId: number, at: number): void;
     answerFailed(turnId: number, at: number): void;
@@ -89,8 +94,10 @@ interface Turn {
     closedAt: number | null;
     answered: boolean;
     failedAt: number | null;
-    first: 'rule' | '4l' | 'groq' | '3.1' | null;
+    first: 'rule' | '4l' | 'groq' | '3.1' | 'follow' | null;
     ruleYes: boolean;
+    follower: boolean;
+    skipped: boolean;
     disagreed: boolean;
     groqAsked: boolean;
     groqNoFinals: number | null;     // Groq said "no" to this many finals
@@ -133,7 +140,7 @@ export function createSpotter(deps: SpotterDeps): Spotter {
     const record = (id: number, at: number): Turn => {
         let t = turns.get(id);
         if (!t) {
-            t = { id, from: boundary, at, finals: [], wordsAt: null, wordsFrom: null, finalAt: null, declined: false, declinedAt: null, dispatchedAt: null, closedAt: null, answered: false, failedAt: null, first: null, ruleYes: false, disagreed: false, groqAsked: false, groqNoFinals: null, live31: 0, deafJudged: false, joins: null };
+            t = { id, from: boundary, at, finals: [], wordsAt: null, wordsFrom: null, finalAt: null, declined: false, declinedAt: null, dispatchedAt: null, closedAt: null, answered: false, failedAt: null, first: null, ruleYes: false, follower: false, skipped: false, disagreed: false, groqAsked: false, groqNoFinals: null, live31: 0, deafJudged: false, joins: null };
             turns.set(id, t);
         }
         t.at = at;
@@ -170,9 +177,9 @@ export function createSpotter(deps: SpotterDeps): Spotter {
     // ---------------------------------------------------------------- marks
 
     const disagree = (t: Turn): void => {
-        if (!t.ruleYes || t.disagreed || !validNo(t, lastStopOf(t))) return;
+        if (!(t.ruleYes || t.follower) || t.disagreed || !validNo(t, lastStopOf(t))) return;
         t.disagreed = true;
-        log(`disagree turn=${t.id} rule=yes 4l=no n=${++disagreeCount}`);
+        if (t.ruleYes) log(`disagree turn=${t.id} rule=yes 4l=no n=${++disagreeCount}`);   // a follower's "no" is not the rule's
         deps.noEasyAnswer(t.id);
     };
 
@@ -345,6 +352,16 @@ export function createSpotter(deps: SpotterDeps): Spotter {
     /** Every input: change the state, then pump. */
     const input = (fn: () => void): void => safely(() => { fn(); pump(); }, undefined);
 
+    const dispatch = (t: Turn, at: number): void => {
+        if (t.dispatchedAt === null) log(`turn=${t.id} first=${t.first ?? '-'} live31=${t.live31}`);
+        t.dispatchedAt = at;
+        t.at = at;
+        if (assumed?.turnId === t.id) assumed.done = true;
+        boundary = Math.max(boundary, at);
+        newWordsAt = null;
+        kept = kept.filter((k) => (k.stop ?? k.at) > at);
+    };
+
     /** Why rule 5 does not apply to a 3.1 report about turn `t`, or null when it would. */
     const keep31 = (t: Turn, verdict: ReconcileVerdict, at: number): string | null => {
         if (verdict !== 'replaced' && verdict !== 'unverifiable') return 'supported';
@@ -424,19 +441,25 @@ export function createSpotter(deps: SpotterDeps): Spotter {
             const t = turns.get(turnId);
             if (!t) return;
             t.first ??= by;
-            if (by === 'rule') { t.ruleYes = true; disagree(t); }
+            if (by === 'rule') t.ruleYes = true;
+            if (by === 'follow') t.follower = true;
+            if (by !== '3.1') disagree(t);
         }),
 
-        dispatched: (turnId, at) => input(() => {
+        dispatched: (turnId, at) => input(() => { const t = turns.get(turnId); if (t) dispatch(t, at); }),
+
+        takesPlace: (turnId, next) => input(() => {
+            const t = turns.get(turnId), n = turns.get(next);
+            if (!t || !n) return;
+            t.skipped = true;
+            n.joins = t.joins;
+        }),
+
+        skipped: (turnId, at) => input(() => {
             const t = turns.get(turnId);
             if (!t) return;
-            if (t.dispatchedAt === null) log(`turn=${t.id} first=${t.first ?? '-'} live31=${t.live31}`);
-            t.dispatchedAt = at;
-            t.at = at;
-            if (assumed?.turnId === t.id) assumed.done = true;
-            boundary = Math.max(boundary, at);
-            newWordsAt = null;
-            kept = kept.filter((k) => (k.stop ?? k.at) > at);
+            t.skipped = true;
+            dispatch(t, at);
         }),
 
         answered: (turnId, _at) => input(() => { const t = turns.get(turnId); if (t) t.answered = true; }),
@@ -482,7 +505,7 @@ export function createSpotter(deps: SpotterDeps): Spotter {
             const t = turns.get(turnId);
             if (!t) return undefined;
             if (t.joins) return t.joins.turn;
-            const prev = [...turns.values()].filter((x) => x.id < turnId && (x.finals.length > 0 || x.answered)).reduce<Turn | null>((a, b) => (a && a.id > b.id ? a : b), null);
+            const prev = [...turns.values()].filter((x) => x.id < turnId && !x.skipped && (x.finals.length > 0 || x.answered)).reduce<Turn | null>((a, b) => (a && a.id > b.id ? a : b), null);
             const from = prev?.answered ? lastStopOf(prev)?.stop : undefined;
             const to = lastStopOf(t)?.stop;
             let gap: number | null = null;

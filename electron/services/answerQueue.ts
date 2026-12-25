@@ -45,6 +45,11 @@ export interface AnswerQueue {
      * Unknown (its answer already ended): `inPlace` is submitted.
      */
     supersede(turnId: number, starts: { inPlace: () => void; fresh: () => void }): 'running' | 'merged' | 'submitted';
+    /**
+     * Version 2 (R4): the queued turn `turnId` gives its place to `next`, whose text holds its own. Both drop handlers stay.
+     * False: `turnId` is not queued (started, done or unknown) and nothing changes.
+     */
+    replaceQueued(turnId: number, next: number, start: () => void, onDrop?: () => void): boolean;
     /** A `suggested_answer_token` for the turn. */
     token(turnId: number): void;
     /** A `suggested_answer_end` for the turn. */
@@ -133,6 +138,17 @@ export function createAnswerQueue(deps: AnswerQueueDeps): AnswerQueue {
             const startsNow = !inFlight && typedHolds === 0 && queue.length === 0;
             this.submit(turnId, startsNow ? starts.inPlace : starts.fresh);
             return 'submitted';
+        },
+
+        replaceQueued(turnId, nextId, start, onDrop) {
+            const e = queue.find((q) => q.turnId === turnId);
+            if (!e) return false;
+            const dropped = e.onDrop;
+            e.turnId = nextId;
+            e.start = start;
+            e.onDrop = () => { dropped?.(); onDrop?.(); };
+            deps.log(`[Main] answer queue: merged turn=${turnId} into=${nextId}`);
+            return true;
         },
 
         token(turnId) {

@@ -30,3 +30,14 @@ describe('pipeline:get / pipeline:set', () => {
         expect(setPipelineVersion).not.toHaveBeenCalled();
     });
 });
+
+describe('reset-intelligence', () => {
+    it('empties the session and tells AppState that nothing is on screen', async () => {
+        handlers.clear();
+        const reset = vi.fn(), forgetShownAnswers = vi.fn();
+        initializeIpcHandlers({ getIntelligenceManager: () => ({ reset }), forgetShownAnswers, getFadeManager: () => ({ onStateChange: () => {} }) } as any);
+        expect(await handlers.get('reset-intelligence')!({})).toEqual({ success: true });
+        expect(reset).toHaveBeenCalledOnce();
+        expect(forgetShownAnswers).toHaveBeenCalledOnce();
+    });
+});
