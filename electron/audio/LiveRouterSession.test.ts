@@ -1051,3 +1051,36 @@ describe('LiveRouterSession tool mode (gemini-4-live)', () => {
     h.s.stop();
   });
 });
+
+describe('LiveRouterSession: what 4 Live heard (the Deepgram backup)', () => {
+  const heardOf = async (model: string | undefined) => {
+    const h = harness({ model });
+    const order: string[] = [];
+    h.s.on('heard', (e: { text: string }) => order.push(`heard:${e.text}`));
+    h.s.on('turn', (e: RouterTurnEvent) => order.push(`turn:${e.text}`));
+    await h.s.start();
+    h.up(0);
+    return { h, order };
+  };
+  const msg = { serverContent: { inputTranscription: { text: 'the raw words' } }, toolCall: { functionCalls: [{ id: '1', name: 'hand_off' }] } };
+
+  it('tool mode: the raw words go out before the turn of the same message, and are not logged', async () => {
+    const { h, order } = await heardOf(ROUTER4_MODEL);
+    h.cb(0).onmessage(msg);
+    expect(order).toEqual(['heard:the raw words', 'turn:hard']);
+    expect(h.logs.join('\n')).not.toContain('the raw words');
+  });
+
+  it('3.8 (fragments, unmeasured) emits none', async () => {
+    const { h, order } = await heardOf(undefined);
+    h.cb(0).onmessage({ serverContent: { inputTranscription: { text: 'frag' } } });
+    expect(order).toEqual([]);
+  });
+
+  it('a stopped session emits none', async () => {
+    const { h, order } = await heardOf(ROUTER4_MODEL);
+    h.s.stop();
+    h.cb(0).onmessage(msg);
+    expect(order).toEqual([]);
+  });
+});

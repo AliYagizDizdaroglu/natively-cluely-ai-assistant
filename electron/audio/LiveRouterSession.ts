@@ -282,6 +282,9 @@ export class LiveRouterSession extends EventEmitter {
     }
     if (msg?.goAway) { this.dropSession('goAway'); return; }
     for (const p of sc?.modelTurn?.parts ?? []) if (p?.inlineData) this.audioChunksOut++; // counted, discarded
+    // The raw words of what 4 Live heard, for the Deepgram backup (tool mode: one whole text per utterance; 3.8 sends
+    // fragments, unmeasured). Emitted before any turn of this message, so a listener can put the words in first.
+    if (this.toolMode && sc?.inputTranscription?.text) this.emit('heard', { text: String(sc.inputTranscription.text) });
     if (this.toolMode) { this.handleToolMessage(msg); return; }
     const text = sc?.outputTranscription?.text;
     if (text) this.onText(String(text));

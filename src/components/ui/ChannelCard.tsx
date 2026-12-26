@@ -12,6 +12,8 @@ interface ChannelCardProps {
     error?: string;
     /** Categorized error info (title + body) */
     errorCategory?: SttErrorCategory | null;
+    /** The Deepgram backup's line, when it has one. */
+    note?: string;
     /** SVG icon for each status */
     iconConnected: React.ReactNode;
     iconReconnecting: React.ReactNode;
@@ -36,7 +38,7 @@ const providerLabel = (provider?: string): string => {
 };
 
 const ChannelCard: React.FC<ChannelCardProps> = ({
-    name, status, provider, error, errorCategory,
+    name, status, provider, error, errorCategory, note,
     iconConnected, iconReconnecting, iconFailed,
 }) => {
     const [copied, setCopied] = useState(false);
@@ -55,6 +57,10 @@ const ChannelCard: React.FC<ChannelCardProps> = ({
 
     const statusLabel = status === 'connected' ? 'Operational' : status === 'reconnecting' ? 'Reconnecting...' : 'Error';
     const label = providerLabel(provider);
+    // A refusal may be the key or the credit: the generic "API key is invalid" would claim too much.
+    const refusal = status !== 'failed' ? null
+        : note?.includes('Deepgram refused') ? note
+        : error?.includes('Deepgram refused') ? 'Deepgram refused: check key or credit' : null;
 
     return (
         <div className={`relative rounded-xl transition-all duration-300 ${
@@ -107,7 +113,9 @@ const ChannelCard: React.FC<ChannelCardProps> = ({
                 </div>
 
                 {/* Error details */}
-                {status === 'failed' && errorCategory && (
+                {refusal && <p className="text-[12px] font-medium overlay-text-primary leading-snug">{refusal}</p>}
+
+                {!refusal && status === 'failed' && errorCategory && (
                     <div className="space-y-1">
                         <p className="text-[12px] font-medium overlay-text-primary leading-snug">
                             {errorCategory.title}

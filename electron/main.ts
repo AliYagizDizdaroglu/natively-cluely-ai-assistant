@@ -167,11 +167,12 @@ import { createRouterWiring } from "./services/routerWiring"
 import { routerDiag } from "./services/routerDiag"
 import { shouldFailOver, shouldRestartEar, EAR_FAILOVER_MODEL } from "./services/earFailover"
 import { createEarSilenceWatch, EAR_SILENCE_GRACE_MS, earSilenceTailMsFromEnv, describeEarSilenceAtStartup, type EarSilenceWatch } from "./services/earSilence"
-import { parseDrill, muteChunk, armGeminiFailDrill, clearGeminiFailDrill, armGuardDrill, clearGuardDrill } from "./services/faultDrill"
+import { parseDrill, type SttDrillKind, muteChunk, armGeminiFailDrill, clearGeminiFailDrill, armGuardDrill, clearGuardDrill } from "./services/faultDrill"
 import { ChipDeduper } from "./services/ChipDeduper"
 import { AnswerOutcomeTracker } from "./services/answerOutcome"
 import { SttChannel } from "./audio/SttChannel"
 import { DeepgramStreamingSTT } from "./audio/DeepgramStreamingSTT"
+import { SttBackup } from "./audio/sttBackup"
 import { SonioxStreamingSTT } from "./audio/SonioxStreamingSTT"
 import { ElevenLabsStreamingSTT } from "./audio/ElevenLabsStreamingSTT"
 import { OpenAIStreamingSTT } from "./audio/OpenAIStreamingSTT"
@@ -199,6 +200,8 @@ interface SttStatusPayload {
   error?: string;
   channel: 'user' | 'interviewer';
   reconnectAttempts?: number;
+  note?: string;   // the backup's line for the System Audio card (electron/audio/sttBackup.ts)
+  standIn?: boolean;   // failed, but 4 Live still supplies the words
 }
 type ScreenshotCaptureKind = 'full' | 'selective';
 
@@ -994,6 +997,9 @@ export class AppState {
   private audioTestCapture: MicrophoneCapture | null = null; // For audio settings test
   private _audioTestStarting = false;               // P2-12: in-flight guard against concurrent calls
   private googleSTT: STTProvider | null = null; // Interviewer
+  // Deepgram backup: 4 Live's words when Deepgram misses an utterance. Null off Deepgram or with NATIVELY_STT_BACKUP=0.
+  private sttBackup: SttBackup | null = null;
+  private sttBackupLiveUp = false;   // the 4 Live session is up
   private googleSTT_User: STTProvider | null = null; // User
 
   // Live Mode (optional): Gemini Live listener on the interviewer channel.
@@ -1100,6 +1106,7 @@ export class AppState {
     if (u.changed) {
       if (!u.speaking) this.lastVoiceOffAt = u.at;
       this.googleSTT?.notifyVoice?.(u.speaking);   // Deepgram: a stop flushes its buffer (Finalize, once per segment)
+      this.sttBackup?.voice(u.speaking, u.at);
       this.turn.speech(u.speaking, u.at);
       this.turnTick();
     }
@@ -1300,6 +1307,9 @@ export class AppState {
   );
   private liveChipSeq = 0;
 
+  /** Whether 4 Live's words can stand in for Deepgram's in this meeting. */
+  private backupExpected(): boolean { return this.liveMode !== 'off' && this.routerEnabled && this.routerModel.model === ROUTER4_MODEL; }
+
   private createSTTProvider(speaker: 'interviewer' | 'user'): STTProvider | null {
     const { CredentialsManager } = require('./services/CredentialsManager');
     const savedSttProvider = CredentialsManager.getInstance().getSttProvider();
@@ -1399,8 +1409,26 @@ export class AppState {
 
     stt.setRecognitionLanguage(sttLanguage);
 
-    // Wire Transcript Events
-    stt.on('transcript', (segment: { text: string, isFinal: boolean, confidence: number, speechEndedAt?: number, onsetAt?: number, textSinceAt?: number }) => {
+    // Attached before the listeners below, so the line is already cleared when a first final reports 'connected'.
+    const backup = speaker === 'interviewer' && stt instanceof DeepgramStreamingSTT && process.env.NATIVELY_STT_BACKUP !== '0'
+      ? new SttBackup({
+        now: Date.now,
+        setTimer: (fn, ms) => { const t = setTimeout(fn, ms); return () => clearTimeout(t); },
+        deliver: (segment) => onTranscript(segment),
+        onTakeover: (t) => console.log(`[SttBackup] takeover reason=${t.reason} dg_words=${t.dgWords} live_words=${t.liveWords} added_words=${t.addedWords}`),
+        onStatus: (s) => this.broadcast('stt-status', { state: s?.state ?? 'connected', provider: sttProvider, channel: speaker, note: s?.note, standIn: s?.standIn } as SttStatusPayload),
+      })
+      : null;
+    if (speaker === 'interviewer') { this.sttBackup?.reset(); this.sttBackup = backup; }
+    if (backup) { backup.attach(stt as NodeJS.EventEmitter); backup.expect(this.backupExpected()); backup.liveUp(this.sttBackupLiveUp); }
+    // While the backup has a line to show, every status of this channel carries it.
+    const sttStatus = (payload: SttStatusPayload) => {
+      const b = speaker === 'interviewer' ? backup?.status() : null;
+      this.broadcast('stt-status', b ? { ...payload, state: b.state, note: b.note, standIn: b.standIn } : payload);
+    };
+
+    // Wire Transcript Events. One handler for every final: Deepgram's, and the backup's.
+    const onTranscript = (segment: { text: string, isFinal: boolean, confidence: number, speechEndedAt?: number, onsetAt?: number, textSinceAt?: number, continues?: boolean }) => {
       if (!this.isMeetingActive) {
         return;
       }
@@ -1447,7 +1475,7 @@ export class AppState {
           const at = Date.now();
           // D2: onset provenance (Deepgram only); missing fields -> the machine never absorbs.
           const prov = segment.onsetAt !== undefined && segment.textSinceAt !== undefined ? { onsetAt: segment.onsetAt, textSinceAt: segment.textSinceAt } : undefined;
-          if (this.turn.final(segment.text, at, prov) === 'absorbed') {
+          if (this.turn.final(segment.text, at, prov, segment.continues) === 'absorbed') {
             this.absorbedFinals = [...this.absorbedFinals.filter((a) => at - a.at <= 60_000), { text: segment.text, at }];
             console.log(`[Main] turn: late-final absorbed words=${segment.text.trim().split(/\s+/).length} onsetAgeMs=${at - (prov?.onsetAt ?? at)}`);
           }
@@ -1456,6 +1484,10 @@ export class AppState {
         }
       }
       if (segment.isFinal && speaker === 'user' && this.liveMode === 'auto') { this.turn.candidateSpoke(Date.now()); this.turnTick(); }
+    };
+    stt.on('transcript', (segment: { text: string, isFinal: boolean, confidence: number }) => {
+      if (segment.isFinal && backup?.final(segment)) return;   // the utterance is 4 Live's: held, or already in
+      onTranscript(segment);
     });
 
     // Consecutive failure counter — reset on any successful final transcript
@@ -1499,6 +1531,7 @@ export class AppState {
 
       // Immediately fatal: auth/account problems — no amount of retrying helps
       const isAuthError = httpStatus === 401
+        || (err as any).refused === true   // Deepgram 401/402/403: shown at once
         || err.message.toLowerCase().includes('auth_timeout')
         || err.message.toLowerCase().includes('invalid_key')
         || err.message.toLowerCase().includes('invalid api')
@@ -1510,7 +1543,7 @@ export class AppState {
       if (isAuthError) {
         _consecutiveErrors = 0;
         _lastState = 'failed';
-        this.broadcast('stt-status', {
+        sttStatus({
           state: 'failed',
           provider: sttProvider,
           error: errorMessage,
@@ -1525,7 +1558,7 @@ export class AppState {
 
       if (_consecutiveErrors >= maxErrors || isQuotaError) {
         _lastState = 'failed';
-        this.broadcast('stt-status', {
+        sttStatus({
           state: 'failed',
           provider: sttProvider,
           error: isQuotaError
@@ -1536,7 +1569,7 @@ export class AppState {
         } as SttStatusPayload);
       } else {
         _lastState = 'reconnecting';
-        this.broadcast('stt-status', {
+        sttStatus({
           state: 'reconnecting',
           provider: sttProvider,
           error: errorMessage,
@@ -1546,6 +1579,13 @@ export class AppState {
       }
     });
 
+    // Deepgram reports a close it is retrying, so a dropped socket no longer leaves the card on 'connected'.
+    (stt as NodeJS.EventEmitter).on('reconnecting', () => {
+      if (_lastState === 'failed') return;   // refused or given up stays red until words arrive
+      _lastState = 'reconnecting';
+      sttStatus({ state: 'reconnecting', provider: sttProvider, channel: speaker } as SttStatusPayload);
+    });
+
     // Track successful transcripts — resets consecutive error counter
     // Broadcasts 'connected' whenever we recover from reconnecting/failed
     stt.on('transcript', (segment: { text: string, isFinal: boolean, confidence: number }) => {
@@ -1553,7 +1593,7 @@ export class AppState {
         _consecutiveErrors = 0; // Success — reset counter
         if (_lastState !== 'connected') {
           _lastState = 'connected';
-          this.broadcast('stt-status', {
+          sttStatus({
             state: 'connected',
             provider: sttProvider,
             channel: speaker,
@@ -1902,6 +1942,8 @@ export class AppState {
       this.googleSTT.stop();
       this.googleSTT.removeAllListeners();
       this.googleSTT = null;
+      this.sttBackup?.reset();   // the next provider may have none ('none', or not Deepgram)
+      this.sttBackup = null;
     }
     if (this.googleSTT_User) {
       this.googleSTT_User.stop();
@@ -2000,6 +2042,7 @@ export class AppState {
       const at = Date.now();
       this.lastVoiceOffAt = at;
       this.googleSTT?.notifyVoice?.(false);
+      this.sttBackup?.voice(false, at);
       this.turn.speech(false, at);
       this.turnTick();
     }
@@ -2355,6 +2398,10 @@ export class AppState {
     // the mode isn't 'auto', but an already-armed timer would otherwise still
     // fire into a mode that no longer wants the answer.
     if (next !== 'auto') this.resetTurn();
+    this.sttBackup?.expect(this.backupExpected());
+    if (next !== 'auto') this.sttBackup?.flush();   // held Deepgram words are not lost with the detector
+    // The detector stops with the mode; a voice segment left open would read to Deepgram as silence.
+    if (next !== 'auto') this.googleSTT?.notifyVoice?.(false);
     if (next === 'off') {
       this.stopLiveRouter();
       this.stopRouterSession();
@@ -2628,7 +2675,7 @@ export class AppState {
   /**
    * Fault drill (bundle-1 SPEC 7), armed at meeting start. parseDrill refuses unless unpackaged + harness start + router flag;
    * a refusal arms nothing and says why. router-drop closes the router session's socket; ear-mute feeds the current ear zeros;
-   * mic-stall silences the current microphone capture.
+   * mic-stall silences the current microphone capture; stt-* break the interviewer's Deepgram.
    */
   private armFaultDrill(): void {
     const spec = process.env.NATIVELY_FAULT_DRILL;
@@ -2643,7 +2690,10 @@ export class AppState {
     for (const f of r.faults) {
       const t = setTimeout(() => {
         if (!this.isMeetingActive) return;
-        if (f.kind === 'router-drop') {
+        if (f.kind.startsWith('stt-')) {
+          if (this.googleSTT instanceof DeepgramStreamingSTT) this.googleSTT.drill(f.kind as SttDrillKind);
+          else console.log(`[Drill] ${f.kind} skipped: the interviewer STT is not Deepgram`);
+        } else if (f.kind === 'router-drop') {
           if (this.routerSession) this.routerSession.drillDrop();
           else console.log('[Drill] router-drop skipped: no router session');
         } else if (f.kind === 'mic-stall') {
@@ -2678,7 +2728,13 @@ export class AppState {
       model: this.routerModel.model,
       log: routerDiag,
     });
-    s.on('state', (e: { up: boolean; at: number }) => this.routerWiring.onRouterState(e.up, e.at));
+    s.on('state', (e: { up: boolean; at: number }) => {
+      this.routerWiring.onRouterState(e.up, e.at);
+      this.sttBackupLiveUp = e.up && this.routerModel.model === ROUTER4_MODEL;
+      this.sttBackup?.liveUp(this.sttBackupLiveUp);
+    });
+    // Before 'turn' below in the same message: 4 Live's words reach the transcript ahead of its call.
+    s.on('heard', (e: { text: string }) => { if (this.isMeetingActive && this.sttChannel.isEnabled()) this.sttBackup?.heard(e.text); });
     s.on('turn', (ev) => this.routerWiring.onRouterTurn(ev));
     s.on('failed', (e: { reason: string }) => this.routerWiring.onRouterFailed(e.reason));
     this.routerSession = s;
@@ -2829,6 +2885,8 @@ export class AppState {
     this.systemAudioCapture?.stop();
     this.microphoneCapture?.stop();
     this.stopLiveRouter();
+    this.sttBackup?.flush();   // Deepgram words still held are the last words of the meeting
+    this.sttBackup?.reset();   // before the router stops: a meeting's end is not '4 Live down'
     this.stopRouterSession();
     this.clearFaultDrill();
     this.earFailedOver = false;
