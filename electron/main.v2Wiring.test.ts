@@ -57,7 +57,7 @@ describe('main.ts Version 2: each hook', () => {
     it('a joined final: the turn id is synced first, then final, then the tick', () => {
         const at = src.indexOf('this.turn.final(segment.text, at, prov)');
         const block = src.slice(at, src.indexOf("speaker === 'user' && this.liveMode", at));
-        before(block, '} else if (this.spotter) {', 'this.syncTurnIdentity();');
+        before(block, 'if (this.spotter) {', 'this.syncTurnIdentity();');
         before(block, 'this.syncTurnIdentity();', 'this.spotter?.final(id, segment.text, at);');
         before(block, 'this.spotter?.final(id, segment.text, at);', 'this.turnTick();');
     });
