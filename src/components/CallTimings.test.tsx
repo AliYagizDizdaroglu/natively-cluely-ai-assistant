@@ -23,7 +23,7 @@ describe('CallTimings', () => {
         expect(rows).toEqual([
             ['Step', 'Answers', 'Typical', 'Slowest 10%'],
             ['Noticing and deciding', '4', '1.2 s', '2.4 s'],
-            ['Sending to the model (main and backup models)', '3', '0.3 s', '0.8 s'],
+            ['Getting the question ready (main and backup models)', '3', '0.3 s', '0.8 s'],
             ['Waiting for the model (main and backup models)', '0', '-', '-'],
             ['First word after deciding (4 Live, or not split)', '1', '5.7 s', '5.7 s'],
             ['Total', '4', '3.1 s', '7.2 s'],

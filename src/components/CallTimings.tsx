@@ -14,8 +14,8 @@ interface Summary {
 }
 
 // The row says which answers it covers (callTimings.ts stepsOf): a 4 Live answer is never "asked"; SHORT is for the slow list.
-const STEPS = { deciding: 'Noticing and deciding', asking: 'Sending to the model (main and backup models)', waiting: 'Waiting for the model (main and backup models)', firstWord: 'First word after deciding (4 Live, or not split)', total: 'Total' } as const;
-const SHORT: Record<keyof typeof STEPS, string> = { deciding: 'noticing and deciding', asking: 'sending to the model', waiting: 'waiting for the model', firstWord: 'first word after deciding', total: 'total' };
+const STEPS = { deciding: 'Noticing and deciding', asking: 'Getting the question ready (main and backup models)', waiting: 'Waiting for the model (main and backup models)', firstWord: 'First word after deciding (4 Live, or not split)', total: 'Total' } as const;
+const SHORT: Record<keyof typeof STEPS, string> = { deciding: 'noticing and deciding', asking: 'getting the question ready', waiting: 'waiting for the model', firstWord: 'first word after deciding', total: 'total' };
 const secs = (ms: number | null) => ms === null ? '-' : ms < 50 ? 'under 0.1 s' : `${(ms / 1000).toFixed(1)} s`;
 const into = (ms: number) => `${String(Math.floor(ms / 60_000)).padStart(2, '0')}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}`;
 
