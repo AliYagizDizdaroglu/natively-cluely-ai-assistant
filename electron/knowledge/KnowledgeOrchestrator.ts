@@ -301,6 +301,12 @@ export class KnowledgeOrchestrator {
     // Chat Integration
     // ============================================
 
+    /** True when processQuestion would embed the question (embedding prefetch, main.ts). */
+    wouldEmbedQuestion(): boolean {
+        return this.isKnowledgeMode() && this.embedFn !== null
+            && this.cachedNodes.some((n) => n.source_type === DocType.RESUME || n.source_type === DocType.JD);
+    }
+
     async processQuestion(question: string): Promise<PromptAssemblyResult | null> {
         if (!this.isKnowledgeMode() || !this.activeResume) {
             return null;
