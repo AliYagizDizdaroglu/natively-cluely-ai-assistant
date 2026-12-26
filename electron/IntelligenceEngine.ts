@@ -3,6 +3,7 @@
 // Extracted from IntelligenceManager to decouple LLM logic from state management.
 
 import { answerContext } from './llm/promptCapture';
+import { activeCallTimings } from './services/callTimings';
 import { EventEmitter } from 'events';
 import { LLMHelper } from './LLMHelper';
 import { SessionTracker, TranscriptSegment, SuggestionTrigger, ContextItem } from './SessionTracker';
@@ -626,6 +627,8 @@ export class IntelligenceEngine extends EventEmitter {
                 ...(options.turnId != null ? { turn: options.turnId } : {}),
                 shown: true,   // the router says otherwise through SessionTracker.markTurnShown
             });
+            activeCallTimings()?.writtenBy(options.turnId, answeredBy);
+            if (placeholderFailure) activeCallTimings()?.failed(options.turnId);
             unrecorded = '';
 
             endKind = placeholderFailure ? 'failed' : 'completed';
