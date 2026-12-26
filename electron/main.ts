@@ -304,6 +304,7 @@ import { resolveArchiveMode, describeArchiveAtStartup } from './archive/archiveM
 import { readBuildInfo } from './archive/appInfo'
 import { readSwitches } from './archive/setupInfo'
 import { resolvePipelineVersion, describePipeline, type PipelineChoice, type PipelineStatus, type PipelineVersion } from './services/pipelineVersion'
+import { createCallTimings, callTimingsEnabled, describeCallTimingsAtStartup, setActiveCallTimings, fanOut, readCallTimings, deleteCallTimings, type CallTimings, type TimingSummary } from './services/callTimings'
 import { AudioDevices } from './audio/AudioDevices'
 import { waitAtMost } from './archive/waitAtMost'
 import { OutputFollow } from './audio/outputFollow'
@@ -322,6 +323,10 @@ function readPipelineChoice(routerModel: string): PipelineChoice {
   });
 }
 
+// Per-meeting timing files (services/callTimings.ts): local only, beside the interview archive; userData off Windows.
+const callTimingsDir = (): string =>
+  path.join(process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'natively') : app.getPath('userData'), 'call-timings')
+
 export class AppState {
   private static instance: AppState | null = null
 
@@ -334,6 +339,7 @@ export class AppState {
 
   private intelligenceManager: IntelligenceManager
   private interviewArchive: InterviewArchive | null = null
+  private callTimings: CallTimings | null = null
   private themeManager: ThemeManager
   private ragManager: RAGManager | null = null
   private knowledgeOrchestrator: any = null
@@ -585,6 +591,12 @@ export class AppState {
     // Initialize IntelligenceManager with LLMHelper
     this.intelligenceManager = new IntelligenceManager(this.processingHelper.getLLMHelper())
 
+    // Per-call timings: times only, never text. Built only with the switch on.
+    if (callTimingsEnabled()) {
+      this.callTimings = createCallTimings({ dir: callTimingsDir(), now: Date.now, setup: () => readSwitches(process.env) })
+      setActiveCallTimings(this.callTimings)
+    }
+
     // Interview archive: records every meeting the user starts (unless off) and sweeps crashed ones at startup.
     // AppState is built after the log rotation in whenReady, so getLogFile() holds THIS session's header.
     const archiveDir = archiveRoot()
@@ -604,8 +616,9 @@ export class AppState {
         setup: () => this.archiveSetup(),
         onStatus: status => this.broadcast('archive-status', status),
       })
-      if (mode.on) this.intelligenceManager.setMeetingLifecycleListener(this.interviewArchive)
-    }
+      if (this.callTimings) this.intelligenceManager.setMeetingLifecycleListener(fanOut(mode.on ? [this.interviewArchive, this.callTimings] : [this.callTimings]))
+      else if (mode.on) this.intelligenceManager.setMeetingLifecycleListener(this.interviewArchive)
+    } else if (this.callTimings) this.intelligenceManager.setMeetingLifecycleListener(this.callTimings)
 
     // Initialize ThemeManager
     this.themeManager = ThemeManager.getInstance()
@@ -1356,6 +1369,7 @@ export class AppState {
         const deps = this.commitDeps();
         if (input.turnId != null) this.turn.answerDue(input.turnId, Date.now());
         if (input.turnId != null) this.spotter?.answered(input.turnId, Date.now());
+        if (input.turnId != null) this.noteDecided(input.turnId);
         commitSupersede(this.answerQueue, input.turnId, {
           inPlace: answerStart(deps, input, this.turnDedupId, 'inPlace'),   // the old generation is aborted, the answer on screen replaced
           fresh: answerStart(deps, input, this.turnDedupId, 'fresh'),       // QB3: a queued turn's merged question is an ordinary commit, never a rewrite of the previous bubble
@@ -1374,6 +1388,22 @@ export class AppState {
     }
   }
 
+  /** Call timings: the app decided to answer turn `turnId`. A time the turn machine does not hold stays null. */
+  private noteDecided(turnId: number): void {
+    if (!this.callTimings) return;
+    const snap = this.turn.snapshot();
+    const end = snap.id === turnId && !snap.speaking ? this.turn.speechEnd() : null;
+    this.callTimings.decided(turnId, { voiceStoppedAt: end?.src === 'vad' ? end.at : null, finalAt: snap.id === turnId ? this.turn.finalAt() : null });
+  }
+
+  public getCallTimings(meetingId: string): TimingSummary | null {
+    return this.callTimings ? readCallTimings(callTimingsDir(), meetingId) : null
+  }
+
+  public deleteCallTimings(meetingId: string): void {
+    deleteCallTimings(callTimingsDir(), meetingId)
+  }
+
   /** The side effects of an answer commit, for turnFeed.answerStart (bundle-2 R23): they run when the answer QUEUE starts the turn. */
   private commitDeps(): CommitDeps {
     return {
@@ -1382,7 +1412,7 @@ export class AppState {
       noteAnswered: () => this.liveRouter?.noteAnswered(),   // opens the ear's short-follow-up window (open until the next interviewer question is dispatched, 180 s cap: GeminiLiveRouter FOLLOWUP_CAP_MS)
       routerAnswered: (turnId, question) => this.routerWiring.answered(turnId, question),   // the arbiter's Q: before the pipeline request, so the engine's events find the turn dispatched
       outcomeDispatched: (turnId, dedupId) => this.answerOutcome.dispatched(turnId, dedupId),
-      answerDetection: (d, opts) => this.answerDetection(d as DetectionInput, opts),
+      answerDetection: (d, opts) => { this.callTimings?.answerStarted(d.turnId); return this.answerDetection(d as DetectionInput, opts); },
       now: Date.now,
       logError: (message) => console.error(message),
     };
@@ -2736,6 +2766,7 @@ export class AppState {
     // D1: only a committed answer makes the ear's next report of this question a late one.
     if (d.turnId != null) this.turn.answerDue(d.turnId, Date.now());
     if (d.turnId != null) this.spotter?.answered(d.turnId, Date.now());
+    if (d.turnId != null) this.noteDecided(d.turnId);
     commitAnswer(this.answerQueue, d.turnId, answerStart(this.commitDeps(), d, dedupId, 'fresh'), () => {
       this.chipDeduper.unmarkAnswered(dedupId);
       if (d.turnId != null) this.turn.answerFailed(d.turnId, Date.now());
@@ -3225,6 +3256,7 @@ export class AppState {
       const win = mainWindow()
       if (!win) return
       if (o.ch !== 'source' && o.p.turnId !== undefined) this.turn.answerShown(o.p.turnId)   // Version 2 (R2''): its text is on screen
+      if (o.ch !== 'source' && o.p.turnId !== undefined) this.callTimings?.shown(o.p.turnId, o.p.origin, this.routerModel.model, o.ch === 'final')
       if (o.ch === 'token') win.webContents.send('intelligence-suggested-answer-token', o.p)
       else if (o.ch === 'final') win.webContents.send('intelligence-suggested-answer', o.p)
       else if (o.turnId !== undefined) win.webContents.send('intelligence-suggested-answer-source', o.label, o.turnId)
@@ -4314,6 +4346,7 @@ async function initializeApp() {
     console.log(describeAnswerStartStallAtStartup())
     console.log(describeEarSilenceAtStartup())
     console.log(describeArchiveAtStartup(process.env, app.isPackaged, archiveRoot()))
+    console.log(describeCallTimingsAtStartup())
     const router = readRouterModel(process.env.NATIVELY_LIVE_ROUTER_MODEL);   // refuses a bad value here; unset logs nothing
     console.log(describePipeline(readPipelineChoice(router.model)))   // after the router and revive checks above, so a bad value there is named as itself
   } catch (e) {
