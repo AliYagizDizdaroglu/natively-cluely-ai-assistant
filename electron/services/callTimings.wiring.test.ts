@@ -32,11 +32,16 @@ describe('wiring', () => {
         expect(main).toContain('fanOut(mode.on ? [this.interviewArchive, this.callTimings] : [this.callTimings])');
     });
     it('both commits (dispatch and supersede) record the decision, beside answerDue', () => {
-        expect(count(/this\.turn\.answerDue\([^\n]*\n\s*(if \([^)]*\) )?this\.noteDecided\(/g) + count(/this\.turn\.answerDue\([^\n]*this\.noteDecided\(/g)).toBe(2);
+        // Version 2's spotter line may stand between (pinned there by main.v2Wiring.test.ts)
+        expect(count(/this\.turn\.answerDue\([^\n]*\n(\s*if \([^)]*\) this\.spotter\?\.answered\([^\n]*\n)?\s*if \([^)]*\) this\.noteDecided\(/g)).toBe(2);
     });
-    it('the voice stop is taken only from the VAD, only when the voice has stopped', () => {
-        expect(main).toContain("voiceStoppedAt: end?.src === 'vad' ? end.at : null");
-        expect(main).toContain('!snap.speaking');
+    it('the times come from the turn machine, with the assumed stop left out (callTimings.v2.test.ts)', () => {
+        expect(main).toContain('this.callTimings.decided(turnId, decisionTimes(this.turn, turnId, this.assumedStopAt));');
+    });
+    it('Version 2: the assumed stop is remembered, and a merged queued follower is attached to its successor', () => {
+        const stop = main.slice(main.indexOf('private onAssumedStop('), main.indexOf('private onSpotterResume('));
+        expect(stop).toContain('this.assumedStopAt = at;');
+        expect(main).toContain('if (d.turnId != null && d.replacesTurn !== undefined) this.callTimings?.mergedInto(d.replacesTurn, d.turnId);');
     });
     it('the queue start and the text on screen are recorded', () => {
         expect(main).toContain('this.callTimings?.answerStarted(');

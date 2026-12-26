@@ -6,6 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { MeetingLifecycleListener } from '../MeetingPersistence';
+import type { InterviewerTurn } from './interviewerTurn';
 import { answerContext } from '../llm/promptCapture';
 import { switchOn } from './turnFeed';
 
@@ -37,6 +38,8 @@ export interface TimingRow {
     qwen: QwenWhy | null;
     /** The pipeline's answer was a failure and 4 Live was not what the user saw. */
     failed: boolean;
+    /** Version 2: this turn's queued answer was merged into turn `into`; that row is the answer's, and this one counts in nothing. */
+    into?: number;
 }
 
 export interface Stat { count: number; p50: number | null; p90: number | null }
@@ -52,6 +55,17 @@ export interface TimingSummary {
     writers: Record<string, number>;
     /** `atMs`: into the meeting, when the interviewer's voice stopped. */
     slow: Array<{ atMs: number; totalMs: number; step: Step | null; stepMs: number | null }>;
+}
+
+/**
+ * The times the turn machine holds for turn `turnId`. A voice stop counts only if the VAD measured it: the voice is off, and it is
+ * not `assumedStopAt`, the stop Version 2's spotter gives the machine under noise (a follower can inherit that one too).
+ */
+export function decisionTimes(turn: Pick<InterviewerTurn, 'snapshot' | 'speechEnd' | 'finalAt'>, turnId: number, assumedStopAt: number | null): { voiceStoppedAt: number | null; finalAt: number | null } {
+    const snap = turn.snapshot();
+    if (snap.id !== turnId) return { voiceStoppedAt: null, finalAt: null };
+    const end = snap.speaking ? null : turn.speechEnd();
+    return { voiceStoppedAt: end?.src === 'vad' && end.at !== assumedStopAt ? end.at : null, finalAt: turn.finalAt() };
 }
 
 /** null when either end is missing or the difference is impossible (negative): never guessed. */
@@ -79,7 +93,8 @@ function stat(values: Array<number | null>): Stat {
     return { count: v.length, p50: at(0.5), p90: at(0.9) };
 }
 
-export function summarizeTimings(rows: TimingRow[], startMs: number): TimingSummary {
+export function summarizeTimings(all: TimingRow[], startMs: number): TimingSummary {
+    const rows = all.filter((r) => r.into === undefined);
     const steps = rows.map(stepsOf);
     const writers: Record<string, number> = {};
     const shown = rows.filter((r) => !r.failed && r.firstShownAt !== null);
@@ -213,6 +228,8 @@ export function createCallTimings(deps: CallTimingsDeps) {
                 rows.set(turn, { id: turn, voiceStoppedAt: t.voiceStoppedAt, finalAt: t.finalAt, decidedAt: deps.now(), startedAt: null, queueWaitMs: null, askedAt: null, firstShownAt: null, finishedAt: null, writer: null, backup: null, qwen: null, failed: false });
             });
         },
+        /** Version 2 (R4): turn `turn`'s answer, still waiting in the queue, was merged into turn `into`. */
+        mergedInto(turn: number, into: number): void { edit(turn, (r) => { if (r.startedAt === null) r.into = into; }); },
         answerStarted(turn: number | null | undefined): void {
             edit(turn, (r) => { if (r.startedAt === null) { r.startedAt = deps.now(); r.queueWaitMs = r.startedAt - r.decidedAt; } });
         },

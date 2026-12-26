@@ -304,7 +304,7 @@ import { resolveArchiveMode, describeArchiveAtStartup } from './archive/archiveM
 import { readBuildInfo } from './archive/appInfo'
 import { readSwitches } from './archive/setupInfo'
 import { resolvePipelineVersion, describePipeline, type PipelineChoice, type PipelineStatus, type PipelineVersion } from './services/pipelineVersion'
-import { createCallTimings, callTimingsEnabled, describeCallTimingsAtStartup, setActiveCallTimings, fanOut, readCallTimings, deleteCallTimings, clearCallTimings, type CallTimings, type TimingSummary } from './services/callTimings'
+import { createCallTimings, decisionTimes, callTimingsEnabled, describeCallTimingsAtStartup, setActiveCallTimings, fanOut, readCallTimings, deleteCallTimings, clearCallTimings, type CallTimings, type TimingSummary } from './services/callTimings'
 import { AudioDevices } from './audio/AudioDevices'
 import { waitAtMost } from './archive/waitAtMost'
 import { OutputFollow } from './audio/outputFollow'
@@ -1108,6 +1108,7 @@ export class AppState {
   private interviewerVad: EnergyVad | null = null;
   /** R22: the moment the VAD last saw the voice stop, for the `gate=` log's measured silence. */
   private lastVoiceOffAt: number | null = null;
+  private assumedStopAt: number | null = null;   // Version 2: the last voice stop the spotter assumed
 
   // Version 2 (DESIGN-v2): the spotter holds every Version 2 decision; main only passes events to it and acts on its answer.
   // null = Version 1, or not hands-free; then none of the hooks below does anything.
@@ -1227,6 +1228,7 @@ export class AppState {
   /** Noise holds our detector at "speaking" and 4 Live heard the end: a voice stop's Finalize and a stop for the turn. */
   private onAssumedStop(at: number): void {
     this.lastVoiceOffAt = at;
+    this.assumedStopAt = at;   // call timings: not a measured stop
     this.googleSTT?.notifyVoice?.(false);
     this.sttBackup?.voice(false, at);   // else 4 Live's words wait for a stop a stuck detector never reports
     this.turn.speech(false, at);
@@ -1391,9 +1393,7 @@ export class AppState {
   /** Call timings: the app decided to answer turn `turnId`. A time the turn machine does not hold stays null. */
   private noteDecided(turnId: number): void {
     if (!this.callTimings) return;
-    const snap = this.turn.snapshot();
-    const end = snap.id === turnId && !snap.speaking ? this.turn.speechEnd() : null;
-    this.callTimings.decided(turnId, { voiceStoppedAt: end?.src === 'vad' ? end.at : null, finalAt: snap.id === turnId ? this.turn.finalAt() : null });
+    this.callTimings.decided(turnId, decisionTimes(this.turn, turnId, this.assumedStopAt));
   }
 
   public getCallTimings(meetingId: string): TimingSummary | null {
@@ -2771,6 +2771,7 @@ export class AppState {
     if (d.turnId != null) this.turn.answerDue(d.turnId, Date.now());
     if (d.turnId != null) this.spotter?.answered(d.turnId, Date.now());
     if (d.turnId != null) this.noteDecided(d.turnId);
+    if (d.turnId != null && d.replacesTurn !== undefined) this.callTimings?.mergedInto(d.replacesTurn, d.turnId);
     commitAnswer(this.answerQueue, d.turnId, answerStart(this.commitDeps(), d, dedupId, 'fresh'), () => {
       this.chipDeduper.unmarkAnswered(dedupId);
       if (d.turnId != null) this.turn.answerFailed(d.turnId, Date.now());
