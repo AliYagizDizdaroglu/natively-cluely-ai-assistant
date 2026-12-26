@@ -295,7 +295,7 @@ import { InterviewArchive, preserveCrashLogs, ArchiveStatus } from './archive/In
 import { resolveArchiveMode, describeArchiveAtStartup } from './archive/archiveMode'
 import { readBuildInfo } from './archive/appInfo'
 import { readSwitches } from './archive/setupInfo'
-import { createCallTimings, callTimingsEnabled, describeCallTimingsAtStartup, setActiveCallTimings, fanOut, readCallTimings, deleteCallTimings, type CallTimings, type TimingSummary } from './services/callTimings'
+import { createCallTimings, callTimingsEnabled, describeCallTimingsAtStartup, setActiveCallTimings, fanOut, readCallTimings, deleteCallTimings, clearCallTimings, type CallTimings, type TimingSummary } from './services/callTimings'
 import { AudioDevices } from './audio/AudioDevices'
 import { waitAtMost } from './archive/waitAtMost'
 import { OutputFollow } from './audio/outputFollow'
@@ -1215,6 +1215,10 @@ export class AppState {
 
   public deleteCallTimings(meetingId: string): void {
     deleteCallTimings(callTimingsDir(), meetingId)
+  }
+
+  public clearCallTimings(): void {
+    clearCallTimings(callTimingsDir())
   }
 
   /** The side effects of an answer commit, for turnFeed.answerStart (bundle-2 R23): they run when the answer QUEUE starts the turn. */

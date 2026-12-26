@@ -628,6 +628,7 @@ export class IntelligenceEngine extends EventEmitter {
                 shown: true,   // the router says otherwise through SessionTracker.markTurnShown
             });
             activeCallTimings()?.writtenBy(options.turnId, answeredBy);
+            if (placeholderFailure) activeCallTimings()?.failed(options.turnId);
             unrecorded = '';
 
             endKind = placeholderFailure ? 'failed' : 'completed';
