@@ -163,8 +163,14 @@ function app(o: { follow?: boolean; queue?: boolean } = {}) {
         turn.answerFailed(id, Date.now());
         await wait(0);
     };
+    /** A typed question cuts the answer: main's end handler gets 'aborted' with a generation id. */
+    const cut = async (id: number) => {
+        turn.answerNeverShown(id);
+        queue?.ended(id, 'aborted');
+        await wait(0);
+    };
     return {
-        say, final, wait, report31, chip, token, done, fail, committed, logs,
+        say, final, wait, report31, chip, token, done, fail, cut, committed, logs,
         classifies: () => classifies,
         texts: () => committed.map((c) => c.question),
         rows: () => rows.map((r) => ({ role: r.role, text: r.text })),
@@ -238,6 +244,50 @@ describe('a follow-up on an answered turn', () => {
         await a.say(T1);
         await a.wait(6000);
         expect(a.texts()).toEqual([T1, `${T1} ${T1}`]);   // joined, as today's replacement sends it
+    });
+
+    it('the same words in the other direction: a new question, answered', async () => {
+        const a = await answeredT1({}, 'Explain how you would migrate from Oracle to Postgres.');
+        await a.say('Explain how you would migrate from Postgres to Oracle.');
+        await a.wait(6000);
+        expect(a.committed).toHaveLength(2);
+    });
+
+    for (const own of ['Okay.', 'How are you doing today?']) {
+        it(`the first answer failed, then "${own}": retried, as today`, async () => {
+            const a = app();
+            await a.say(T1);
+            await a.wait(4000);
+            await a.fail(1);
+            await a.say(own);
+            await a.wait(6000);
+            expect(a.texts()).toEqual([T1, `${T1} ${own}`]);
+        });
+    }
+
+    it('a failed answer two turns back is still remembered after a silent follower', async () => {
+        const a = app();
+        await a.say(T1);
+        await a.wait(4000);
+        await a.token(1, 'PARTIAL');
+        await a.say('Okay.');        // pending answer with text on screen: nothing
+        await a.wait(4000);
+        expect(a.committed).toHaveLength(1);
+        await a.fail(1);
+        await a.say('Okay.');
+        await a.wait(6000);
+        expect(a.committed).toHaveLength(2);
+    });
+
+    it('the first answer was cut after a few words, the question repeated: answered', async () => {
+        const a = app();
+        await a.say(T1);
+        await a.wait(4000);
+        await a.token(1, 'PARTIAL');
+        await a.cut(1);
+        await a.say(T1);
+        await a.wait(6000);
+        expect(a.committed).toHaveLength(2);
     });
 
     it("the leader's type is kept", async () => {
@@ -429,7 +479,7 @@ describe('main.ts wiring', () => {
     it('the machine learns what is on screen', () => {
         before(between('const send = (o: Outbound) => {', '\n    }\n'), 'if (!win) return', "if (o.ch !== 'source' && o.p.turnId !== undefined) this.turn.answerShown(o.p.turnId)");
         before(between("this.intelligenceManager.on('suggested_answer_end'", "this.intelligenceManager.on('refined_answer_token'"),
-            'if (turnId != null && isAnswerFailure(kind, generationId)) this.turn.answerNeverShown(turnId)', 'this.routerWiring.onEnd(turnId, kind)');
+            "if (turnId != null && kind !== 'completed') this.turn.answerNeverShown(turnId)", 'this.routerWiring.onEnd(turnId, kind)');
         expect(between('public forgetShownAnswers(', '\n  }\n')).toContain('this.turn.forgetShown()');
         expect(read('../ipcHandlers.ts')).toMatch(/intelligenceManager\.reset\(\);\n\s+appState\.forgetShownAnswers\(\);/);
     });

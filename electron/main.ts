@@ -274,7 +274,6 @@ import { createLiveHold } from './services/liveHold'
 import { isFragment, looksFragmentary } from './services/questionShape'
 import { isSmallTalk } from './services/smallTalk'
 import { followerDispatch } from './services/follower'
-import { isAnswerFailure } from './services/answerOutcome'
 import { resolveSttProvider } from './services/sttProviderOverride'
 import { createEnergyVad, EnergyVad } from './audio/energyVad'
 import { createInterviewerTurn, turnConstantsFromEnv, turnReviveEnabled, describeTurnReviveAtStartup, InterviewerTurn, TurnDecision } from './services/interviewerTurn'
@@ -2958,8 +2957,8 @@ export class AppState {
     })
 
     this.intelligenceManager.on('suggested_answer_end', (turnId: number | null, kind: 'completed' | 'aborted' | 'failed', generationId?: number | null) => {
-      // Before the arbiter, which may put a held failure text on screen: a failed answer is never "shown".
-      if (turnId != null && isAnswerFailure(kind, generationId)) this.turn.answerNeverShown(turnId)
+      // Before the arbiter, which may put a held failure text on screen: an answer that failed or was cut is never "shown".
+      if (turnId != null && kind !== 'completed') this.turn.answerNeverShown(turnId)
       this.routerWiring.onEnd(turnId, kind)
       if (turnId != null) this.answerQueue?.ended(turnId, kind)   // R22: the next queued turn starts when the last generation of this one ends
       // S2: a FAILED answer (error, empty, all legs failed, no stream) must not leave its question marked answered.

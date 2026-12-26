@@ -432,3 +432,26 @@ describe('three holes before the smoke', () => {
         expect(repeatAfter((r) => { r.turn.forgetShown(); r.turn.answerShown(1); })).toBe('follow-repeat');
     });
 });
+
+describe('review of 8668a699: words that ask nothing after a lost answer send it again', () => {
+    const okay = (t1: (r: ReturnType<typeof rig>) => void, answered = true) => {
+        const r = rig();
+        r.ask(T1, answered);
+        t1(r);
+        r.say('Okay.');
+        r.wait(4000);
+        return r.sent[1];
+    };
+    it('its answer was dropped before it started (answerFailed alone)', () => {
+        const d = okay((r) => r.turn.answerFailed(1, r.now()));
+        expect(d.follows!.why).toBe('sent');
+        expect(d.text).toBe(`${T1} Okay.`);
+    });
+    it('no answer was ever started for it', () => {
+        expect(okay(() => {}, false).follows!.why).toBe('sent');
+    });
+    it('a pending or completed answer is not lost', () => {
+        expect(okay(() => {}).follows!.why).toBe('follow-empty');
+        expect(okay((r) => r.turn.forgetShown()).follows!.why).toBe('follow-empty');
+    });
+});

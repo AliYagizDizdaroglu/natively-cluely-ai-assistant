@@ -3,7 +3,6 @@
  * replaces an answer. These are the rules for what a follower sends, and main's steps for one. Pure but for the deps passed in.
  */
 import { jaccardSimilarity } from './jaccardSimilarity';
-import { normalizeForContainment } from './containment';
 import { DEDUP_THRESHOLD } from './ChipDeduper';
 import { isSmallTalk } from './smallTalk';
 import { looksLikeCodingRequest } from './questionShape';
@@ -24,40 +23,45 @@ const FILLER = /^(?:(?:okay|ok|alright|all right|right|yeah|yes|yep|sure|so|well
 /** True when every sentence of `own` is filler, small talk or an encouragement, or there is none. */
 export function followerAsksNothing(own: string): boolean {
     return own.toLowerCase().replace(/[’‘]/g, "'").split(/[.!?？,;]+/)
-        .map((s) => s.replace(/[^a-z0-9']+/g, ' ').trim())
+        .map((s) => s.replace(/[^\p{L}\p{N}']+/gu, ' ').trim())
         .filter(Boolean)
         .every((s) => FILLER.test(s) || ENCOURAGEMENTS.has(s) || isSmallTalk(s));
 }
 
 const ENDS_ASKING = /\?["'”’)\]]*$/;
 
-/** Words that ask for nothing new by themselves. Question words, negations and "go" are not here: swapping or adding one changes the question. */
-const GRAMMAR = new Set(('a an the and or but so to of in on at for with from by as is are was were be been do does did you your we our i me my ' +
-    'it its this that these those they them their there then can could would will should have has had if about just also please um uh').split(' '));
+/** Words that change nothing wherever they stand. Every other word counts, "was", "should", "not" and "to" among them. */
+const PURE_FILLER = new Set('a an the and so just also please um uh this that these those'.split(' '));
+/** Letters and digits of any script; "+" and "#" kept, so "C++" and "C#" differ. */
+const wordsOf = (s: string): string[] => s.toLowerCase().replace(/[’‘]/g, "'").split(/[^\p{L}\p{N}'+#]+/u).filter((w) => w && !PURE_FILLER.has(w));
 
 /**
  * R2'': all of these, else it goes out (a second answer costs a line, a lost question the interview): own words of 4+; near-equal to the
- * sent text or, when that is joined, to its last part; and no content word it lacks. `heard`: the sent text is the ear's words alone, spelled
- * differently from the transcript, so near-equal is enough. That the answer is on screen is the caller's condition.
+ * sent text or, when that is joined, to its last part; and its words, pure filler aside, stand in the sent text in the same order with
+ * nothing between them. `heard`: the sent text is the ear's words alone, so a different split of the same letters ("hashmap") counts too.
+ * That the answer is on screen is the caller's condition.
  */
 function repeats(own: string, sent: string, part: string | undefined, heard: boolean): boolean {
     if (own.split(/\s+/).length < 4) return false;
     if (![sent, part].some((t) => t !== undefined && jaccardSimilarity(own, t) >= DEDUP_THRESHOLD)) return false;
-    if (heard) return true;
-    const have = new Set(normalizeForContainment(sent).split(' '));
-    return normalizeForContainment(own).split(' ').every((w) => GRAMMAR.has(w) || have.has(w));
+    const said = wordsOf(own);
+    if (said.length === 0) return false;
+    if (` ${wordsOf(sent).join(' ')} `.includes(` ${said.join(' ')} `)) return true;
+    return heard && [sent, part].some((t) => t !== undefined && wordsOf(t).join('') === said.join(''));
 }
 
 /**
  * What a follower of `leaderText` sends for its own words. R1: they go alone only if they are a question by themselves; else after the
  * leader's text, and so too when that mentions the screen, so the screenshot is taken again. `leaderShown`: its answer has text on
- * screen and has not failed. `leaderHeard`: the leader went out on the ear's words alone. `lastPart`: see repeats().
+ * screen and has not failed. `leaderHeard`: the leader went out on the ear's words alone. `lastPart`: see repeats(). `leaderLost`: the
+ * leader's answer failed, was cut, or was never started: words that ask nothing then send the leader's text again, as a retry.
  */
-export function followerPlan(own: string, leaderText: string, leaderShown: boolean, leaderHeard: boolean, lastPart?: string): { text: string; joined: boolean; why: FollowWhy } {
+export function followerPlan(own: string, leaderText: string, leaderShown: boolean, leaderHeard: boolean, lastPart?: string, leaderLost = false): { text: string; joined: boolean; why: FollowWhy } {
     const t = own.trim();
     const asks = ENDS_ASKING.test(t);
-    const alone = ((asks && t.split(/\s+/).length >= 4) || looksLikeCodingRequest(t)) && !mentionsScreen(leaderText);
-    const why: FollowWhy = followerAsksNothing(t) ? 'follow-empty'
+    const nothing = followerAsksNothing(t);
+    const alone = !nothing && ((asks && t.split(/\s+/).length >= 4) || looksLikeCodingRequest(t)) && !mentionsScreen(leaderText);
+    const why: FollowWhy = nothing && !leaderLost ? 'follow-empty'
         : leaderShown && repeats(t, leaderText, lastPart, leaderHeard) ? 'follow-repeat'
         : 'sent';
     return { text: alone ? t : `${leaderText} ${t}`, joined: !alone, why };
