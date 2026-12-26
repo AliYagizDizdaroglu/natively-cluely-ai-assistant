@@ -1,7 +1,7 @@
 import { EventEmitter } from 'events';
 import { createHash } from 'crypto';
 import { resampleTo16kMono, type LiveConnectFn, type LiveSessionLike } from './GeminiLiveRouter';
-import { ROUTER_INSTRUCTION, ROUTER_BLOCK_B, ROUTER4_INSTRUCTION, ROUTER4_V2_INSTRUCTION } from './routerInstruction';
+import { ROUTER_INSTRUCTION, ROUTER_BLOCK_B, ROUTER4_INSTRUCTION, ROUTER4_V2_INSTRUCTION, ROUTER4_V2_WIDE_INSTRUCTION } from './routerInstruction';
 import { createEnergyVad, type EnergyVad } from './energyVad';
 import { captureArchivePrompt } from '../llm/promptCapture';
 
@@ -23,9 +23,12 @@ const ROUTER4_TOOLS = [{ functionDeclarations: [
   { name: 'hand_off', description: 'Gives the question to the expert. Use it for every question that is not easy.' },
 ] }];
 
-// Version 2 (the `spot` option): lab arm b's three tools, plus two optional notes on each that nothing acts on.
+// Version 2 (the `spot` option). Default: lab arm b's instruction and three tools, plus two optional notes on each that
+// nothing acts on. NATIVELY_LIVE4_WIDE=1 = the wide instruction with the lab's lean tools: faster on medium questions, weaker answers there.
 export const ROUTER4_V2_INSTRUCTION_SHA256 = '053cf6a6ba6c2390a725fe392c48df3a3a4078969ede1bd0be524be6c4ae18c6';
-export const ROUTER4_V2_SHA_OK = sha256(ROUTER4_V2_INSTRUCTION) === ROUTER4_V2_INSTRUCTION_SHA256;
+export const ROUTER4_V2_WIDE_INSTRUCTION_SHA256 = 'bf1a4e4cd43542498a74829f23bb0e64d3c27b7dab974306d3d0d48871c03aed';
+export const ROUTER4_V2_SHA_OK = sha256(ROUTER4_V2_INSTRUCTION) === ROUTER4_V2_INSTRUCTION_SHA256
+  && sha256(ROUTER4_V2_WIDE_INSTRUCTION) === ROUTER4_V2_WIDE_INSTRUCTION_SHA256;
 const SPOT_TYPES = ['behavioral', 'verbal_technical', 'coding_heavy'] as const;
 const STATUSES = ['finished', 'unfinished'] as const, RELATIONS = ['new', 'continues'] as const;
 const QUESTION_PARAMS = { question: { type: 'STRING' }, category: { type: 'STRING', enum: [...SPOT_TYPES] } };
@@ -34,6 +37,13 @@ const ROUTER4_V2_TOOLS = [{ functionDeclarations: [
   { name: 'show_answer', description: 'Shows the text on the screen. The only way to reply.', parameters: { type: 'OBJECT', properties: { ...QUESTION_PARAMS, text: { type: 'STRING' }, ...NOTE_PARAMS }, required: ['question', 'category', 'text'] } },
   { name: 'hand_off', description: 'Gives the question to the expert. Use it for every question that is not easy.', parameters: { type: 'OBJECT', properties: { ...QUESTION_PARAMS, ...NOTE_PARAMS }, required: ['question', 'category'] } },
   { name: 'not_a_question', description: 'Use it when what you heard is not a question or a task for the candidate.', parameters: { type: 'OBJECT', properties: NOTE_PARAMS } },
+] }];
+
+// The same schema bytes as the lab (variants.mjs leanTools): no question, no notes, a category on hand_off only.
+const ROUTER4_V2_WIDE_TOOLS = [{ functionDeclarations: [
+  { name: 'show_answer', description: 'Shows the text on the screen. The only way to reply.', parameters: { type: 'OBJECT', properties: { text: { type: 'STRING' } }, required: ['text'] } },
+  { name: 'hand_off', description: 'Gives the question to the expert. Use it for every question that is not easy.', parameters: { type: 'OBJECT', properties: { category: { type: 'STRING', enum: [...SPOT_TYPES] } }, required: ['category'] } },
+  { name: 'not_a_question', description: 'Use it when what you heard is not a question or a task for the candidate.' },
 ] }];
 
 /** One per tool call of a Version 2 session, and one (`spoken-<seq>`, a question) when it speaks instead. `gen` = the session that heard it (see RouterSessionEvent). */
@@ -142,6 +152,7 @@ export class LiveRouterSession extends EventEmitter {
   private rotateDue: RotateReason | null = null; // stays set until a swap succeeds, so a failed standby is retried
   // Version 2 only (opts.spot).
   private liveV2 = false;                        // the live session was opened with the Version 2 instruction
+  private wide = false;                          // NATIVELY_LIVE4_WIDE, read by start()
   private upGen = 0;                             // the generation last reported up, for the `closed` event
   private vad: EnergyVad | null = null;          // our own detector, on the audio as it arrives
   private lastStopAt = -Infinity;
@@ -182,6 +193,7 @@ export class LiveRouterSession extends EventEmitter {
     if (this.model !== ROUTER_MODEL && !this.toolMode) { this.log('[Router] session refused reason=model-mismatch'); return; }
     if (!this.shasOk) { this.log('[Router] session refused reason=sha-mismatch'); return; }
     if (this.opts.spot && !this.toolMode) { this.log('[Router] session refused reason=spot-needs-tool-mode'); return; }
+    this.wide = process.env.NATIVELY_LIVE4_WIDE === '1';
     this.stopping = false; this.reconnectAttempts = 0; this.inSlowRetry = false; this.quotaCloses = 0;
     // I7: the summary is read ONCE per meeting, before the first connect. The knowledge cache may not be filled yet at
     // meeting start, so an empty read is retried up to 3 times, 1 s apart, BEFORE connecting. The sha then stays fixed
@@ -336,11 +348,12 @@ export class LiveRouterSession extends EventEmitter {
   /** One socket. Its callbacks belong to generation `gen`: the live session's, the standby's, or stale. */
   private openSession(apiKey: string, gen: number, v2: boolean): Promise<LiveSessionLike> {
     const ctx = this.context ?? '';
+    const v2Sha = this.wide ? ROUTER4_V2_WIDE_INSTRUCTION_SHA256 : ROUTER4_V2_INSTRUCTION_SHA256;
     const shas = this.toolMode
-      ? `block_sha12=- instruction_sha12=${(v2 ? ROUTER4_V2_INSTRUCTION_SHA256 : ROUTER4_INSTRUCTION_SHA256).slice(0, 12)}`
+      ? `block_sha12=- instruction_sha12=${(v2 ? v2Sha : ROUTER4_INSTRUCTION_SHA256).slice(0, 12)}`
       : `block_sha12=${BLOCK_B_SHA256.slice(0, 12)} instruction_sha12=${INSTRUCTION_SHA256.slice(0, 12)}`;
     this.log(`[Router] session connect model=${this.model} ${shas} context_sha12=${sha256(ctx).slice(0, 12)} context_chars=${ctx.length}`);
-    const system = v2 ? ROUTER4_V2_INSTRUCTION : this.toolMode ? ROUTER4_INSTRUCTION : buildRouterSystem(ctx);
+    const system = v2 ? (this.wide ? ROUTER4_V2_WIDE_INSTRUCTION : ROUTER4_V2_INSTRUCTION) : this.toolMode ? ROUTER4_INSTRUCTION : buildRouterSystem(ctx);
     if (system !== this.capturedSystem) {
       this.capturedSystem = system;
       captureArchivePrompt({ model: this.model, system, user: '', leg: 'router-system' });
@@ -353,7 +366,7 @@ export class LiveRouterSession extends EventEmitter {
         inputAudioTranscription: {},
         outputAudioTranscription: {},
         contextWindowCompression: { slidingWindow: {} },
-        ...(this.toolMode ? { tools: v2 ? ROUTER4_V2_TOOLS : ROUTER4_TOOLS, realtimeInputConfig: { automaticActivityDetection: { silenceDurationMs: 800 } } } : {}),
+        ...(this.toolMode ? { tools: v2 ? (this.wide ? ROUTER4_V2_WIDE_TOOLS : ROUTER4_V2_TOOLS) : ROUTER4_TOOLS, realtimeInputConfig: { automaticActivityDetection: { silenceDurationMs: 800 } } } : {}),
       },
       callbacks: {
         onopen: () => { /* up comes at setupComplete only */ },

@@ -2,10 +2,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createHash } from 'crypto';
 import {
-  LiveRouterSession, ROUTER4_MODEL, ROUTER_MODEL, ROUTER4_V2_INSTRUCTION_SHA256,
+  LiveRouterSession, ROUTER4_MODEL, ROUTER_MODEL, ROUTER4_V2_INSTRUCTION_SHA256, ROUTER4_V2_WIDE_INSTRUCTION_SHA256, INSTRUCTION_SHA256,
   type RouterSessionEvent, type SpotAdvice, type SpotEvent, type SpotVoidEvent, type RouterTurnEvent,
 } from './LiveRouterSession';
-import { ROUTER4_INSTRUCTION, ROUTER4_V2_INSTRUCTION } from './routerInstruction';
+import { ROUTER4_INSTRUCTION, ROUTER4_V2_INSTRUCTION, ROUTER4_V2_WIDE_INSTRUCTION } from './routerInstruction';
 
 // Arm b of the lab (night-1224/e4/e4.mjs), word for word, then the two-notes paragraph of design section 3.
 const ARM_B = '\n\nBoth tools also take two fields. Fill them for both show_answer and hand_off:\n'
@@ -14,8 +14,8 @@ const ARM_B = '\n\nBoth tools also take two fields. Fill them for both show_answ
   + '\n\nYou are also the only one who spots the questions. If what you heard is not a question or a task for the candidate (a greeting, thanks, a remark, an instruction about the call, or a set-up sentence with the question still to come), call not_a_question instead of the other two.';
 const NOTES = '\n\nEach call may also carry two short notes. status: "finished" if what you heard can be answered as it stands, "unfinished" if the speaker is clearly still in the middle of it. relation: "continues" if the speaker is still on the same request as your previous call, "new" if this is a request of its own. These notes change nothing else: call the tools exactly as described above.';
 
-beforeEach(() => { vi.useFakeTimers(); });
-afterEach(() => { vi.useRealTimers(); });
+beforeEach(() => { vi.useFakeTimers(); delete process.env.NATIVELY_LIVE4_WIDE; });
+afterEach(() => { vi.useRealTimers(); delete process.env.NATIVELY_LIVE4_WIDE; });
 
 const flush = () => vi.advanceTimersByTimeAsync(0);
 // 100 ms of "speech": 20 ms silent, 80 ms at amplitude 10000. Without the gaps the detector reads 5 s of it as steady noise.
@@ -72,7 +72,7 @@ describe('Version 2 instruction and tools', () => {
     expect(createHash('sha256').update(ROUTER4_V2_INSTRUCTION).digest('hex')).toBe(ROUTER4_V2_INSTRUCTION_SHA256);
   });
 
-  it('sends it with three tools; status and relation are optional on all of them', async () => {
+  it('the default sends it with three tools; status and relation are optional on all of them', async () => {
     const h = await started();
     expect(h.system(0)).toBe(ROUTER4_V2_INSTRUCTION);
     const config = h.conns[0].params.config;
@@ -99,6 +99,88 @@ describe('Version 2 instruction and tools', () => {
     await b.s.start();
     expect(b.conns.length).toBe(0);
     expect(b.logs).toContain('[Router] session refused reason=sha-mismatch');
+  });
+});
+
+// Variant "wide3" of the lab (night-1226/variants.mjs), word for word: the lean tools and a wider easy rule.
+const EASY_T10 = /- If the interviewer names ONE concept[^\n]*\n- Otherwise call hand_off\.[^\n]*/;
+const W3 = '- Call hand_off for: anything with that / this / it / those / your answer / earlier / why that, or that only makes sense after an earlier question; the candidate\'s own past, experience or opinion (tell me about, have you, your); code or an algorithm; the design of a whole system; an incident, a scenario or numbers to work through; a question with several separate parts that each need depth.\n'
+  + '- Every other question is yours, also when it asks how, why, when to use something, or for trade-offs between technologies: show_answer. text = a complete, correct answer, 40 to 80 words, first person, plain spoken English. Give the direct answer first, then the concrete mechanism, tool or step, and one trade-off if there is one.';
+const NO_PARA = ARM_B.slice(ARM_B.indexOf('\n\nYou are also the only one'));
+const CATTXT = '\n\nhand_off takes category: "coding_heavy" if answering well requires writing code, an algorithm or data structure, complexity analysis, or detailed system design; otherwise "behavioral" for experience, situational or personal questions; otherwise "verbal_technical".';
+const WIDE_TOOLS = [{ functionDeclarations: [
+  { name: 'show_answer', description: 'Shows the text on the screen. The only way to reply.', parameters: { type: 'OBJECT', properties: { text: { type: 'STRING' } }, required: ['text'] } },
+  { name: 'hand_off', description: 'Gives the question to the expert. Use it for every question that is not easy.', parameters: { type: 'OBJECT', properties: { category: { type: 'STRING', enum: ['behavioral', 'verbal_technical', 'coding_heavy'] } }, required: ['category'] } },
+  { name: 'not_a_question', description: 'Use it when what you heard is not a question or a task for the candidate.' },
+] }];
+
+describe('Version 2 wide instruction (NATIVELY_LIVE4_WIDE=1)', () => {
+  const connect = (h: { logs: string[] }) => h.logs.filter((l) => l.startsWith('[Router] session connect'));
+
+  it('is the lab bytes, with its own checksum', () => {
+    expect(EASY_T10.test(ROUTER4_INSTRUCTION)).toBe(true);
+    expect(ROUTER4_V2_WIDE_INSTRUCTION).toBe(ROUTER4_INSTRUCTION.replace(EASY_T10, () => W3) + NO_PARA + CATTXT);
+    expect(createHash('sha256').update(ROUTER4_V2_WIDE_INSTRUCTION).digest('hex')).toBe(ROUTER4_V2_WIDE_INSTRUCTION_SHA256);
+  });
+
+  it('is what a Version 2 session sends, with the lab tools byte for byte', async () => {
+    process.env.NATIVELY_LIVE4_WIDE = '1';
+    const h = await started();
+    expect(h.system(0)).toBe(ROUTER4_V2_WIDE_INSTRUCTION);
+    expect(JSON.stringify(h.conns[0].params.config.tools)).toBe(JSON.stringify(WIDE_TOOLS));
+    expect(connect(h)[0]).toContain(`instruction_sha12=${ROUTER4_V2_WIDE_INSTRUCTION_SHA256.slice(0, 12)}`);
+    h.s.stop();
+  });
+
+  it.each(['0', '1', undefined])('a Version 1 session is untouched with NATIVELY_LIVE4_WIDE=%s', async (v) => {
+    if (v !== undefined) process.env.NATIVELY_LIVE4_WIDE = v;
+    const h = await started({ enabled: () => false });
+    expect(h.system(0)).toBe(ROUTER4_INSTRUCTION);
+    expect(h.conns[0].params.config.tools[0].functionDeclarations.map((f: any) => f.name)).toEqual(['show_answer', 'hand_off']);
+    h.s.stop();
+  });
+
+  it('the variable is read at the start of the session, not on each new socket', async () => {
+    const h = await started();
+    process.env.NATIVELY_LIVE4_WIDE = '1';
+    h.s.refresh('silent'); await flush();
+    expect(h.system(1)).toBe(ROUTER4_V2_INSTRUCTION);
+    h.s.stop();
+    await h.s.start();
+    expect(h.system(2)).toBe(ROUTER4_V2_WIDE_INSTRUCTION);
+    h.s.stop();
+  });
+
+  it('its calls: show_answer has no type, hand_off keeps its category, a bare "no" is a no; advice is "-"', async () => {
+    process.env.NATIVELY_LIVE4_WIDE = '1';
+    const h = await started();
+    const answer = Array.from({ length: 80 }, (_, i) => `w${i}`).join(' ');
+    h.clock.t = 2000; h.call(0, { id: 'a', name: 'show_answer', args: { text: answer } });
+    h.clock.t = 3000; h.call(0, { id: 'b', name: 'hand_off', args: { category: 'behavioral' } });
+    h.clock.t = 4000; h.call(0, { id: 'c', name: 'not_a_question' });
+    expect(h.spots).toEqual([
+      { gen: 1, id: 'a', kind: 'question', easy: true, at: 2000 },
+      { gen: 1, id: 'b', kind: 'question', type: 'behavioral', easy: false, at: 3000 },
+      { gen: 1, id: 'c', kind: 'no', at: 4000 },
+    ]);
+    expect(h.turns.map((t) => t.text)).toEqual([answer, 'hard']);
+    expect(h.advice.map((a) => `${a.status}${a.relation}`)).toEqual(['--', '--', '--']);
+    h.s.stop();
+  });
+
+  it.each(['ROUTER4_V2_WIDE_INSTRUCTION', 'ROUTER4_V2_INSTRUCTION'])('a changed %s refuses the session', async (name) => {
+    const real = await vi.importActual<Record<string, string>>('./routerInstruction');
+    vi.resetModules();
+    vi.doMock('./routerInstruction', () => ({ ...real, [name]: `${real[name]} ` }));
+    try {
+      const mod = await import('./LiveRouterSession');
+      expect(mod.ROUTER4_V2_SHA_OK).toBe(false);
+      expect([mod.ROUTER4_SHA_OK, mod.INSTRUCTION_SHA256]).toEqual([true, INSTRUCTION_SHA256]);
+      const logs: string[] = [];
+      const s = new mod.LiveRouterSession({ getApiKey: () => 'k', getContext: () => '', model: ROUTER4_MODEL, spot: { logAdvice: () => {} }, log: (l) => logs.push(l), connectFn: (async () => { throw new Error('must not connect'); }) as any });
+      await s.start();
+      expect(logs).toEqual(['[Router] session refused reason=sha-mismatch']);
+    } finally { vi.doUnmock('./routerInstruction'); vi.resetModules(); }
   });
 });
 

@@ -20,6 +20,12 @@ describe('readSwitches', () => {
     });
 });
 
+describe('the wide-instruction switch in the setup info', () => {
+    it('NATIVELY_LIVE4_WIDE is listed', () => {
+        expect(readSwitches({ NATIVELY_LIVE4_WIDE: '0' })).toEqual({ NATIVELY_LIVE4_WIDE: '0' });
+    });
+});
+
 describe('the pipeline switch in the setup info', () => {
     it('NATIVELY_PIPELINE is listed, and a secret-like name is still refused', () => {
         expect(readSwitches({ NATIVELY_PIPELINE: '2', GEMINI_API_KEY: 'k' })).toEqual({ NATIVELY_PIPELINE: '2' });

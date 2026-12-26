@@ -4,6 +4,7 @@
  */
 import { completeFirstWord, routeFirstWord, isHardWord, checkCompleted, decisionRoute, showablePrefix, tokensOf } from './routeReader';
 import { createUnknownMarkerStripper } from '../llm/unknownMarkerFilter';
+import { mentionsScreen } from './screenReference';
 
 export type QSrc = 'vad' | 'final';
 export type Origin = 'live' | 'pipeline';
@@ -30,6 +31,7 @@ export interface ArbiterDeps {
   liveAnswer?(turnId: number, text: string, question?: string): void;   // a Live answer as it was on screen
   liveLabel?: string;                              // the answer source label of a Live answer; LIVE_LABEL when absent
   toolMode?: boolean;                              // gemini-4-live: a router turn that began before the question ended never decides
+  wideGuards?(): boolean;                          // Version 2: the two guards in tryDecide
 }
 export const LIVE_LABEL = 'gemini-3.8-live';
 
@@ -255,6 +257,14 @@ export class RouterArbiter {
     if (fw !== null && isHardWord(fw)) return this.decide(t, 3, 'pipeline', routeFirstWord(fw).reason);
     // G1: a long question is a hard one whatever Live's first word is; decided at once, without waiting for Live.
     if (t.question !== null && tokensOf(t.question).length >= ROUTER_LONG_QUESTION_WORDS) return this.decide(t, 3, 'pipeline', 'long-question');
+    // Wide instruction: 4 Live answers how/why questions too, so its answer must not hide the main one in two states. Only an
+    // undecided turn gets here: an answer already on screen is never withdrawn.
+    if (this.deps.wideGuards?.()) {
+      // An earlier call of this turn was rejected or not shown: the decider answers only a later part of what was asked.
+      if (d && t.rts.some((r) => r !== d && r.firstTextAt <= d.firstTextAt)) return this.decide(t, 3, 'pipeline', 'two-calls');
+      // Only the main path gets the screenshot (main.ts answerDetection).
+      if (t.question !== null && mentionsScreen(t.question)) return this.decide(t, 3, 'pipeline', 'screen');
+    }
     if (fw === null) {
       if (now >= deadline) this.decide(t, 2, 'pipeline', '');       // reason resolved at line time: late / no-router-turn
       return;
