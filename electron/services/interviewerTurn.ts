@@ -202,6 +202,8 @@ export interface InterviewerTurn {
     reset(): void;
     /** When the open turn's voice last stopped; src 'vad' iff VAD was seen on the turn, else the last final stood in. null: no turn open, or no stop yet. */
     speechEnd(): { at: number; src: 'vad' | 'final' } | null;
+    /** When the open turn's latest final arrived; null: no turn open, or no final. */
+    finalAt(): number | null;
     /** `follows`: present (true) only while the open turn is a follower. */
     snapshot(): { open: boolean; finals: number; live: number; detected: boolean; dispatched: boolean; speaking: boolean; id: number | null; follows?: true };
     /** The open turn's joined finals — the text a dispatch would send now; '' when it has none. */
@@ -846,6 +848,10 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
         speechEnd() {
             if (!turn || turn.lastSpeechAt === -Infinity) return null;
             return { at: turn.lastSpeechAt, src: turn.vadSeen ? 'vad' : 'final' };
+        },
+
+        finalAt() {
+            return turn && turn.finals.length > 0 ? turn.lastFinalAt : null;
         },
 
         currentText() {

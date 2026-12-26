@@ -26,6 +26,8 @@ export interface MeetingLifecycleListener {
     discarded(meetingId: string): void;
     saved(meetingId: string): void;
     quitting(meetingId: string): void;
+    /** The 60 s autosave moment (and the one at quit), for what saves beside the meeting row (services/callTimings.ts). */
+    autosaved?(meetingId: string): void;
 }
 
 export class MeetingPersistence {
@@ -99,6 +101,8 @@ export class MeetingPersistence {
      */
     public autosaveNow(): number | null {
         if (!this.activeMeetingId) return null;
+        const id: string = this.activeMeetingId;
+        this.notifyLifecycle('autosaved', l => l.autosaved?.(id));
         try {
             const durationMs = Date.now() - this.session.getSessionStartTime();
             const transcript = [...this.session.getArchiveTranscript()];

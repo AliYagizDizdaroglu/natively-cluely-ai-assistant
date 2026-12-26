@@ -186,3 +186,20 @@ describe('MeetingPersistence lifecycle events (R6)', () => {
         }
     });
 });
+
+describe('autosave moment (call timings)', () => {
+    it('tells the listener at every autosave and at quit, with the meeting id', () => {
+        const session = new SessionTracker();
+        const persistence = new MeetingPersistence(session, llm);
+        const seen: string[] = [];
+        persistence.setLifecycleListener({ ...recorder().listener, autosaved: (id) => { seen.push(id); } });
+        persistence.autosaveNow();
+        expect(seen).toEqual([]);
+        persistence.startAutosave();
+        persistence.autosaveNow();
+        persistence.saveActiveMeetingOnQuit();
+        expect(seen).toHaveLength(2);
+        expect(seen[0]).toMatch(/^[0-9a-f-]{36}$/);
+        persistence.stopAutosave();
+    });
+});
