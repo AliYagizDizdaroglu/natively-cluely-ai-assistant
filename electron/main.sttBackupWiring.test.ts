@@ -25,3 +25,31 @@ describe('main.ts: Deepgram repairs', () => {
         expect(between('public setLiveMode', 'if (next === \'off\')')).toContain("if (next !== 'auto') this.googleSTT?.notifyVoice?.(false);");
     });
 });
+
+describe('main.ts: the backup (4 Live\'s words when Deepgram misses)', () => {
+    const create = between('private createSTTProvider', 'private setupSystemAudioPipeline');
+
+    it('exists only for the interviewer on Deepgram, and NATIVELY_STT_BACKUP=0 removes it', () => {
+        expect(create).toContain("speaker === 'interviewer' && stt instanceof DeepgramStreamingSTT && process.env.NATIVELY_STT_BACKUP !== '0'");
+        expect(create).toContain('if (speaker === \'interviewer\') { this.sttBackup?.reset(); this.sttBackup = backup; }');
+    });
+    it('4 Live\'s words and held finals enter through the handler Deepgram\'s finals use', () => {
+        expect(create).toContain('deliver: (segment) => onTranscript(segment),');
+        expect(create).toContain('if (segment.isFinal && backup?.final(segment)) return;');
+        expect(create).toContain('onTranscript(segment);');
+    });
+    it('listens to 4 Live\'s raw words, only while the interviewer STT channel is on', () => {
+        const start = between('private startRouterSession', 'private stopRouterSession');
+        expect(start).toContain("s.on('heard', (e: { text: string }) => { if (this.isMeetingActive && this.sttChannel.isEnabled()) this.sttBackup?.heard(e.text); });");
+        expect(start).toContain('this.sttBackup?.liveUp(this.sttBackupLiveUp);');
+        expect(start).toContain('e.up && this.routerModel.model === ROUTER4_MODEL');
+    });
+    it('gets the detector\'s voice edges, both where they happen', () => {
+        expect(between('private onInterviewerAudio', 'private turnTick')).toContain('this.sttBackup?.voice(u.speaking, u.at);');
+        expect(between('private restartSystemCapture(', '\n  }')).toContain('this.sttBackup?.voice(false, at);');
+    });
+    it('releases held finals on a mode change and drops everything at meeting end, before the router stops', () => {
+        expect(between('public setLiveMode', "if (next === 'off')")).toContain("if (next !== 'auto') this.sttBackup?.flush();");
+        expect(between('public async endMeeting', 'this.stopRouterSession();')).toContain('this.sttBackup?.reset();');
+    });
+});
