@@ -6,7 +6,8 @@
 
 import type { EventEmitter } from 'events';
 
-export interface BackupSegment { text: string; isFinal: boolean; confidence: number }
+/** `continues`: these words finish a question Deepgram had the start of. */
+export interface BackupSegment { text: string; isFinal: boolean; confidence: number; continues?: boolean }
 export type BackupReason = 'socket-down' | 'socket-broke' | 'silent';
 export interface Takeover { reason: BackupReason; dgWords: number; liveWords: number; addedWords: number }
 export interface BackupStatus { state: 'reconnecting' | 'failed'; note: string }
@@ -24,7 +25,9 @@ const UTTERANCE_GAP_MS = 800;   // 4 Live's own silenceDurationMs: a shorter pau
 const TEXT_MIN_AFTER_STOP_MS = 500;   // its text cannot belong to an utterance that stopped more recently (typical 1.1 s)
 const HELD_FOR_MS = 3000;       // held Deepgram finals are used if 4 Live delivers nothing by then
 const FORGET_MS = 4000;         // an utterance 4 Live never wrote down (noise, or it missed it)
-const WAIT_CAP_MS = 8000;       // a text waiting for a reply or the silence rule that never come
+const WAIT_CAP_MS = 12000;      // a text waiting for a final or a failure that never comes; past the 10 s handshake limit
+const UNANSWERED_AGE_MS = 2500; // a stop this old was covered by the unanswered one (3 s after the detector's edge)
+const LATE_FLUSH_MS = 10000;    // after a takeover, Deepgram's own late copy of the same words is dropped this long
 const AFTER_TAKEOVER_MS = 3000; // Deepgram's late finals of a taken utterance are dropped this long
 
 const WORD = /[\p{L}\p{N}']+/gu;
@@ -50,7 +53,7 @@ interface Utterance {
     from: number;
     to: number | null;               // null while the voice is on
     broke: BackupReason | null;      // set: Deepgram did not hear it whole, the utterance is 4 Live's
-    replied: boolean;                // Deepgram answered after the voice stopped
+    replied: boolean;                // a Deepgram final came after the voice stopped
     taken: boolean;                  // 4 Live's words are in; Deepgram's late ones are not wanted
     pending: string | null;          // 4 Live's text, waiting for Deepgram's reply or the silence rule
     finals: string[];                // Deepgram's finals that already entered
@@ -61,10 +64,15 @@ interface Utterance {
 export class SttBackup {
     private open = false;
     private up = false;              // the 4 Live session
-    private dg: 'ok' | 'reconnecting' | 'refused' = 'ok';
+    private expected = false;        // 4 Live is part of this meeting (Live mode on)
+    private dg: 'ok' | 'reconnecting' | 'gave-up' | 'refused' = 'ok';
+    private failed = false;          // the socket failed and none has opened since
     private list: Utterance[] = [];
-    private lastAliveAt = -1;
+    private lastFinalAt = -1;
     private downAt = -1;
+    private answeredFrom = 0;        // the onset of the last utterance Deepgram answered
+    private taken: { words: string[]; at: number }[] = [];
+    private dropBacklog: () => void = () => { };
     private lastHeardAt = 0;
     private loose: string[] = [];    // finals outside any utterance (no app detector: suggest mode)
     private shown = '';
@@ -73,20 +81,35 @@ export class SttBackup {
 
     /** Listens to a DeepgramStreamingSTT's health events. Finals go through final(), from the app's handler. */
     attach(stt: EventEmitter): void {
+        this.dropBacklog = () => (stt as { dropBacklog?: () => void }).dropBacklog?.();
         stt.on('socket', (s: { open: boolean }) => this.socket(s.open));
-        stt.on('alive', () => this.alive());
+        stt.on('lost', () => { this.failed = true; this.down('socket-broke'); });
+        stt.on('alive', (a: { final?: boolean }) => { if (a.final) this.answered(); });
+        stt.on('unanswered', () => this.unanswered());
         stt.on('silent', () => { this.down('silent'); this.health('reconnecting'); });
         stt.on('reconnecting', () => this.health('reconnecting'));
+        stt.on('gave-up', () => this.health('gave-up'));
         stt.on('error', (e: Error & { refused?: boolean }) => { if (e?.refused) this.health('refused'); });
         stt.on('transcript', (s: { text: string }) => { if (this.open && s.text.trim()) this.health('ok'); });
     }
 
+    /** Amber while Deepgram is merely away; red when nothing will come back by itself and nothing stands in. */
     status(): BackupStatus | null {
         if (this.dg === 'ok') return null;
-        if (!this.up) return { state: 'failed', note: 'No transcript' };
-        return this.dg === 'refused'
-            ? { state: 'failed', note: 'Deepgram refused: check key or credit. 4 Live is supplying the words' }
-            : { state: 'reconnecting', note: 'Deepgram reconnecting, 4 Live is supplying the words' };
+        const red = (note: string): BackupStatus => ({ state: 'failed', note });
+        const amber = (note: string): BackupStatus => ({ state: 'reconnecting', note });
+        if (this.dg === 'refused') {
+            if (this.up) return red('Deepgram refused: check key or credit. 4 Live is supplying the words');
+            return red(this.expected ? 'No transcript' : 'Deepgram refused: check key or credit');
+        }
+        if (this.up) return amber('Deepgram reconnecting, 4 Live is supplying the words');
+        return this.dg === 'gave-up' && this.expected ? red('No transcript') : amber('Deepgram reconnecting');
+    }
+
+    /** Whether 4 Live is part of this meeting at all. */
+    expect(expected: boolean): void {
+        this.expected = expected;
+        this.announce();
     }
 
     liveUp(up: boolean): void {
@@ -102,21 +125,22 @@ export class SttBackup {
         if (speaking) {
             if (u && !u.taken && (u.to === null || at - u.to < UTTERANCE_GAP_MS)) {
                 u.cancel?.(); u.to = null; u.replied = false;
-                if (!this.open) u.broke ??= 'socket-down';   // it may have dropped in the pause, after an answered stop
+                if (this.failed) u.broke ??= 'socket-down';   // it may have dropped in the pause, after an answered stop
                 return;
             }
-            this.list.push({ from: at, to: null, broke: this.open ? null : 'socket-down', replied: false, taken: false, pending: null, finals: [], held: [] });
+            this.list.push({ from: at, to: null, broke: this.failed ? 'socket-down' : null, replied: false, taken: false, pending: null, finals: [], held: [] });
             return;
         }
         if (!u || u.to !== null) return;
         u.to = at;
-        if (!u.broke && this.lastAliveAt > at) u.replied = true;
-        if (u.replied) u.pending = null;
+        if (!u.broke && this.lastFinalAt > at) { u.replied = true; u.pending = null; this.answeredFrom = u.from; }
         this.expire(u, u.pending !== null ? WAIT_CAP_MS : u.held.length ? HELD_FOR_MS : FORGET_MS);
     }
 
     /** A Deepgram final about to enter. True: held (or dropped), the caller must not process it now. */
     final(segment: BackupSegment): boolean {
+        this.answered();
+        if (this.isLateCopy(segment.text)) return true;
         const u = this.list[this.list.length - 1];
         if (!u) { this.loose.push(segment.text); return false; }
         if (u.taken) return true;
@@ -137,8 +161,9 @@ export class SttBackup {
         const loose = this.loose.splice(0);
         this.lastHeardAt = now;
         if (!this.list.length) {
-            if (this.open && this.downAt < since) return;
-            this.send(loose.join(' '), text, this.open ? 'socket-broke' : 'socket-down');
+            // Nothing failed since the last text, or Deepgram answered a whole utterance after it did.
+            if (!this.failed && this.downAt < Math.max(since, this.answeredFrom)) return;
+            this.send(loose.join(' '), text, this.failed ? 'socket-down' : 'socket-broke');
             return;
         }
         let i = this.list.length - 1;
@@ -166,6 +191,7 @@ export class SttBackup {
     /** Meeting end: all of it goes, the line too. */
     reset(): void {
         this.clear();
+        this.failed = false;
         this.dg = 'ok';
         this.announce();
     }
@@ -174,24 +200,48 @@ export class SttBackup {
         for (const u of this.list) u.cancel?.();
         this.list = [];
         this.loose = [];
+        this.taken = [];
         this.lastHeardAt = this.o.now();
     }
 
     private socket(open: boolean): void {
         this.open = open;
-        // A refused key that opens again is no longer refused: a later drop is an ordinary one.
-        if (open && this.dg === 'refused') this.dg = 'reconnecting';
-        if (!open) this.down('socket-broke');
+        if (!open) return;   // closed alone is no failure: 'lost' says so (a config restart loses nothing)
+        this.failed = false;
+        this.dg = 'ok';
+        this.announce();
     }
 
-    private alive(): void {
+    /** A final of Deepgram: every stopped utterance it still had whole is answered. */
+    private answered(): void {
         const now = this.o.now();
-        this.lastAliveAt = now;
+        this.lastFinalAt = now;
         for (const u of this.list) {
             if (u.broke || u.to === null || now <= u.to) continue;
             u.replied = true;
             u.pending = null;
+            this.answeredFrom = u.from;
         }
+    }
+
+    /** One voice stop got no message: 4 Live's text stands in for what had stopped by then. Nothing else changes. */
+    private unanswered(): void {
+        const now = this.o.now();
+        for (const u of [...this.list]) {
+            if (u.replied || u.taken || u.to === null || now - u.to < UNANSWERED_AGE_MS) continue;
+            u.broke ??= 'silent';
+            if (u.pending !== null) this.take(u, u.pending);
+        }
+    }
+
+    private isLateCopy(text: string): boolean {
+        const now = this.o.now();
+        this.taken = this.taken.filter((t) => now - t.at < LATE_FLUSH_MS);
+        const w = wordsOf(text);
+        if (w.length < 2) return false;
+        const run = w.join(' ');
+        // Flushed audio is the latest part of what was taken, so two words must end it; three may stand anywhere in it.
+        return this.taken.some((t) => ` ${t.words.join(' ')} `.endsWith(` ${run} `) || (w.length >= 3 && ` ${t.words.join(' ')} `.includes(` ${run} `)));
     }
 
     private down(reason: BackupReason): void {
@@ -203,15 +253,16 @@ export class SttBackup {
         }
     }
 
-    private health(dg: 'ok' | 'reconnecting' | 'refused'): void {
-        if (this.dg === 'refused' && dg === 'reconnecting') return;
+    private health(dg: 'ok' | 'reconnecting' | 'gave-up' | 'refused'): void {
+        // Refused and given up stay until a socket opens: their retries do not soften them.
+        if ((this.dg === 'refused' || this.dg === 'gave-up') && dg === 'reconnecting') return;
         this.dg = dg;
         this.announce();
     }
 
     private announce(): void {
         const s = this.status();
-        const key = s ? s.note : '';
+        const key = s ? `${s.state} ${s.note}` : '';
         if (key === this.shown) return;
         this.shown = key;
         this.o.onStatus(s);
@@ -219,6 +270,7 @@ export class SttBackup {
 
     private take(u: Utterance, text: string): void {
         this.send(u.finals.join(' '), text, u.broke!);
+        if (u.to !== null && u === this.list[this.list.length - 1]) this.dropBacklog();
         u.pending = null;
         u.held = [];
         if (u.to === null) { u.finals = []; return; }   // cut while the voice is on: the rest is still to come
@@ -230,7 +282,9 @@ export class SttBackup {
         const added = mergeHeard(dg, live);
         if (!added) return;
         this.o.onTakeover({ reason, dgWords: wordsOf(dg).length, liveWords: wordsOf(live).length, addedWords: wordsOf(added).length });
-        this.o.deliver({ text: added, isFinal: true, confidence: 1 });
+        this.taken.push({ words: wordsOf(live), at: this.o.now() });
+        // Deepgram had the start and 4 Live finishes it: one question, even if the start was already answered.
+        this.o.deliver({ text: added, isFinal: true, confidence: 1, ...(added !== live ? { continues: true } : {}) });
     }
 
     private release(u: Utterance): void {

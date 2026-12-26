@@ -5,8 +5,10 @@
  * Implements the same EventEmitter interface as GoogleSTT:
  *   Events: 'transcript' ({ text, isFinal, confidence }), 'error' (Error),
  *     'speech-started' ({ at }), 'utterance-end' ({ at })
- *   Health (for the backup and the status line): 'socket' ({ open }), 'alive' ({ at }) for any message of the
- *     current socket, 'silent' ({ at }) when the silence watch fires, 'reconnecting' () when a retry is planned
+ *   Health (for the backup and the status line): 'socket' ({ open }); 'alive' ({ at, final }) for any message of
+ *     the current socket; 'lost' () when the socket failed or audio was thrown away (not for an ordinary connect);
+ *     'unanswered' ({ at }) a voice stop got no message for 3 s; 'silent' ({ at }) the watch gave the socket up;
+ *     'reconnecting' () a retry is planned; 'gave-up' () the attempts are used up
  *   Methods: start(), stop(), write(chunk), setSampleRate(), setAudioChannelCount()
  */
 
@@ -24,10 +26,15 @@ const GAVE_UP_RETRY_MS = 30000;      // after RECONNECT_MAX_ATTEMPTS: slow, neve
 const REFUSED_RETRY_MS = 60000;      // 401/402/403: only a fixed key or new credit helps
 const HANDSHAKE_TIMEOUT_MS = 10000;  // slowest healthy handshake seen: 8.5 s
 // Silence watch. Provenance (14 flights, 2026-12-26): all 1,894 voice stops were answered, slowest 1.84 s;
-// longest gap to the next message during speech 1.95 s (3,776 gaps).
+// longest gap to the next message during speech 1.95 s (3,776 gaps). Real Deepgram answered every click and
+// cough (lab probe, 26 Dec: 20/20 and 20/20, within 0.31 s); still, one unanswered stop never restarts: it takes a
+// second one, or one and then speech with no message.
+// NATIVELY_STT_BACKUP=0 switches the watch off.
 const SILENT_AFTER_STOP_MS = 3000;
 const SILENT_IN_SPEECH_MS = 4000;
 const SILENT_RESTART_GAP_MS = 30000;
+// A strike needs this long between the detector's two edges (its 250 ms hang included): a click stays under.
+const STRIKE_MIN_SEGMENT_MS = 500;
 
 export class DeepgramStreamingSTT extends EventEmitter {
     private apiKey: string;
@@ -51,6 +58,11 @@ export class DeepgramStreamingSTT extends EventEmitter {
     private gaveUp = false;      // the attempts are used up; logged and reported once
     private voiceOn = false;
     private segmentChunks = -1;  // sockChunks at the voice onset: nothing sent since = silence proves nothing
+    private readonly watchOn = process.env.NATIVELY_STT_BACKUP !== '0';
+    private onsetAtMs = 0;
+    private strikes = 0;         // unanswered stops of real speech since the last message
+    private laterStop: { at: number; long: boolean } | null = null;   // a stop made while an earlier one is waited on
+    private overflowed = false;
     private stopWatch: NodeJS.Timeout | null = null;
     private voiceWatch: NodeJS.Timeout | null = null;
     private lastSilentRestartAt = -Infinity;
@@ -139,12 +151,13 @@ export class DeepgramStreamingSTT extends EventEmitter {
         this.isConnecting = false;
         this.setOpen(false);
         this.voiceOn = false;
+        this.strikes = 0;
         this.mutedSocket = null;
         this.hangNext = false;
         // The replaced socket's Close is ignored (stale), so its accounting must
         // not leak into the next socket's summary line.
         this.sockOpenedAt = 0;
-        this.buffer = [];
+        this.discardBuffered(true);
         console.log('[DeepgramStreaming] Stopped');
     }
 
@@ -171,7 +184,7 @@ export class DeepgramStreamingSTT extends EventEmitter {
     public notifyVoice(speaking: boolean): void {
         if (speaking) {
             this.segmentOpen = true;
-            if (!this.voiceOn) { this.voiceOn = true; this.segmentChunks = this.sockChunks; this.armVoiceWatch(); }
+            if (!this.voiceOn) { this.voiceOn = true; this.onsetAtMs = Date.now(); this.segmentChunks = this.sockChunks; this.armVoiceWatch(); }
             return;
         }
         this.voiceOn = false;
@@ -180,21 +193,35 @@ export class DeepgramStreamingSTT extends EventEmitter {
         if (!this.isActive || !this.isOpen || !this.live) return;
         this.segmentOpen = false;
         this.finalize();
-        // The Finalize is the heartbeat. The first unanswered stop keeps its deadline.
-        if (!this.stopWatch && this.sockChunks !== this.segmentChunks) {
-            this.stopWatch = setTimeout(() => { this.stopWatch = null; this.onSilent('stop'); }, SILENT_AFTER_STOP_MS);
-        }
+        // The Finalize is the heartbeat.
+        if (!this.watchOn || this.sockChunks === this.segmentChunks) return;
+        const stop = { at: Date.now(), long: Date.now() - this.onsetAtMs >= STRIKE_MIN_SEGMENT_MS };
+        if (this.stopWatch) this.laterStop = stop;
+        else this.armStopWatch(stop, SILENT_AFTER_STOP_MS);
+    }
+
+    private armStopWatch(stop: { at: number; long: boolean }, ms: number): void {
+        this.stopWatch = setTimeout(() => {
+            this.stopWatch = null;
+            if (!this.shouldReconnect || !this.isOpen) return;
+            const later = this.laterStop;
+            this.laterStop = null;
+            if (stop.long) this.strikes++;
+            this.emit('unanswered', { at: Date.now() });
+            if (this.strikes >= 2) this.onSilent('stop');
+            else if (later) this.armStopWatch(later, Math.max(0, later.at + SILENT_AFTER_STOP_MS - Date.now()));
+        }, ms);
     }
 
     /** (Re)starts the in-speech deadline: from the onset, the socket's opening, or its latest message. */
     private armVoiceWatch(): void {
         this.clearVoiceWatch();
-        if (!this.voiceOn || !this.isOpen) return;
+        if (!this.watchOn || !this.voiceOn || !this.isOpen) return;
         const mark = this.sockChunks;
         this.voiceWatch = setTimeout(() => {
             this.voiceWatch = null;
-            if (this.sockChunks === mark) this.armVoiceWatch();   // no audio went out: the channel is off, or capture stopped
-            else this.onSilent('speech');
+            if (this.sockChunks === mark) { this.armVoiceWatch(); return; }   // no audio went out: the channel is off, or capture stopped
+            if (this.strikes >= 1) this.onSilent('speech');
         }, SILENT_IN_SPEECH_MS);
     }
 
@@ -203,22 +230,36 @@ export class DeepgramStreamingSTT extends EventEmitter {
     }
 
     /** Any message of the current socket, empty ones too. */
-    private onAlive(): void {
+    private onAlive(final = false): void {
         if (this.stopWatch) { clearTimeout(this.stopWatch); this.stopWatch = null; }
+        this.laterStop = null;
+        this.strikes = 0;
         if (this.voiceOn) this.armVoiceWatch();
-        this.emit('alive', { at: Date.now() });
+        this.emit('alive', { at: Date.now(), final });
     }
 
     private onSilent(phase: 'stop' | 'speech'): void {
-        if (!this.shouldReconnect || !this.isOpen) return;
         const restart = Date.now() - this.lastSilentRestartAt >= SILENT_RESTART_GAP_MS;
         console.warn(`[DeepgramStreaming] silent socket gen=${this.sockSeq} phase=${phase} restart=${restart ? 'yes' : 'no'}`);
+        this.strikes = 0;
         this.emit('silent', { at: Date.now() });
         if (!restart) return;
         this.lastSilentRestartAt = Date.now();
         this.abandonSocket();
         this.emit('reconnecting');
         this.connect();
+    }
+
+    /** Audio waiting for a socket is thrown away (`tell`: and Deepgram will never hear it). */
+    private discardBuffered(tell: boolean): void {
+        const had = this.buffer.length > 0;
+        this.buffer = [];
+        if (had && tell) this.emit('lost');
+    }
+
+    /** The backup already put these words in: flushing them to a new socket would write them twice. */
+    public dropBacklog(): void {
+        this.discardBuffered(false);   // empty on an open socket
     }
 
     /** Lets go of the current socket: its later events are stale, so none can touch the next one. */
@@ -229,6 +270,7 @@ export class DeepgramStreamingSTT extends EventEmitter {
         this.clearTimers();
         this.sockOpenedAt = 0;
         this.setOpen(false);
+        this.emit('lost');
         try { old?.disconnect?.(); } catch { /* already closed */ }
     }
 
@@ -243,7 +285,10 @@ export class DeepgramStreamingSTT extends EventEmitter {
 
         if (!this.isOpen) {
             this.buffer.push(chunk);
-            if (this.buffer.length > 500) this.buffer.shift();
+            if (this.buffer.length > 500) {
+                this.buffer.shift();
+                if (!this.overflowed) { this.overflowed = true; this.emit('lost'); }
+            }
 
             if (!this.isConnecting && this.shouldReconnect && !this.reconnectTimer) {
                 this.connect();
@@ -371,6 +416,7 @@ export class DeepgramStreamingSTT extends EventEmitter {
                 this.sockChunks = 0; this.sockBytes = 0; this.sockKeepAlives = 0;
                 this.sockLastSendAt = this.sockOpenedAt; this.sockLastReadyState = 'n/a'; this.sockNotOpenWrites = 0;
                 this.segmentChunks = 0;
+                this.overflowed = false;
                 this.setOpen(true);
                 this.armVoiceWatch();
 
@@ -378,7 +424,7 @@ export class DeepgramStreamingSTT extends EventEmitter {
                 live.on(LiveTranscriptionEvents.Transcript, (data: any) => {
                     try {
                         if (deaf()) return;
-                        if (!stale()) this.onAlive();
+                        if (!stale()) this.onAlive(data?.is_final === true);
                         const alt = data.channel?.alternatives?.[0];
                         const transcript = alt?.transcript;
                         const isFinal = data.is_final ?? false;
@@ -490,8 +536,11 @@ export class DeepgramStreamingSTT extends EventEmitter {
                 }
 
                 this.isConnecting = false;
+                // A 1000 close in a quiet spell loses nothing: what follows is buffered for the next socket.
+                const inFlight = code !== 1000 || this.voiceOn || this.stopWatch !== null;
                 this.clearTimers();
                 this.setOpen(false);
+                if (this.shouldReconnect && inFlight) this.emit('lost');
 
                 if (this.shouldReconnect && code !== 1000) {
                     this.emit('reconnecting');
@@ -511,7 +560,7 @@ export class DeepgramStreamingSTT extends EventEmitter {
 
         // Discard stale buffered audio — replaying seconds-old audio on reconnect
         // overwhelms Deepgram's real-time endpoint and causes EPIPE storms.
-        this.buffer = [];
+        this.discardBuffered(true);
 
         let delay: number;
         if (this.refused) {
@@ -522,6 +571,7 @@ export class DeepgramStreamingSTT extends EventEmitter {
             if (!this.gaveUp) {
                 this.gaveUp = true;
                 console.error(`[DeepgramStreaming] Max reconnect attempts reached — giving up, retrying every ${delay}ms`);
+                this.emit('gave-up');
                 this.emit('error', new Error('DeepgramStreamingSTT: max reconnect attempts exceeded'));
             }
         } else {
@@ -535,7 +585,7 @@ export class DeepgramStreamingSTT extends EventEmitter {
 
         this.reconnectTimer = setTimeout(() => {
             this.reconnectTimer = null;
-            this.buffer = [];   // what piled up during the wait is as stale as what was dropped above
+            this.discardBuffered(true);   // what piled up during the wait is as stale as what was dropped above
             if (this.shouldReconnect) this.connect();
         }, delay);
     }
@@ -551,6 +601,7 @@ export class DeepgramStreamingSTT extends EventEmitter {
         }
         if (this.handshakeTimer) { clearTimeout(this.handshakeTimer); this.handshakeTimer = null; }
         if (this.stopWatch) { clearTimeout(this.stopWatch); this.stopWatch = null; }
+        this.laterStop = null;
         this.clearVoiceWatch();
     }
 }
