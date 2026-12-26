@@ -1599,13 +1599,15 @@ export class AppState {
           if (this.turn.final(segment.text, at, prov) === 'absorbed') {
             this.absorbedFinals = [...this.absorbedFinals.filter((a) => at - a.at <= 60_000), { text: segment.text, at }];
             console.log(`[Main] turn: late-final absorbed words=${segment.text.trim().split(/\s+/).length} onsetAgeMs=${at - (prov?.onsetAt ?? at)}`);
-          } else if (this.spotter) {
-            this.syncTurnIdentity();
-            const id = this.turn.snapshot().id;
-            if (id !== null) this.spotter?.final(id, segment.text, at);
-            if (this.turn.snapshot().follows) this.spotter?.marked(id!, 'follow', at);
+          } else {
+            if (this.spotter) {
+              this.syncTurnIdentity();
+              const id = this.turn.snapshot().id;
+              if (id !== null) this.spotter?.final(id, segment.text, at);
+              if (this.turn.snapshot().follows) this.spotter?.marked(id!, 'follow', at);
+            }
+            this.embedPrefetch.prefetch(this.turn.currentText());   // before turnTick, which may dispatch this text
           }
-          else this.embedPrefetch.prefetch(this.turn.currentText());   // before turnTick, which may dispatch this text
           this.turnTick();
         }
       }

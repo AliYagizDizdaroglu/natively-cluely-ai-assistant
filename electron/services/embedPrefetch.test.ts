@@ -170,8 +170,9 @@ describe('main.ts wiring', () => {
     expect(src).toMatch(/setEmbedFn\(\(text: string\) => this\.embedPrefetch\.get\(text\)\)/);
   });
 
-  it('an interviewer final prefetches before the turn can dispatch', () => {
-    expect(src).toMatch(/else this\.embedPrefetch\.prefetch\(this\.turn\.currentText\(\)\);[^\n]*\n(?:\s*\}\n)?\s*this\.turnTick\(\);/);
+  it('every kept interviewer final prefetches, with and without the spotter, before the turn can dispatch', () => {
+    // The call follows the CLOSED spotter block: as its `else` it never ran in Version 2 (merge slip, 2026-12-26).
+    expect(src).toMatch(/marked\(id!, 'follow', at\);\r?\n\s*\}\r?\n\s*this\.embedPrefetch\.prefetch\(this\.turn\.currentText\(\)\);[^\n]*\n\s*\}\r?\n\s*this\.turnTick\(\);/);
   });
 
     it('a hung prefetch never delays the answer: the real call runs beside it and decides', async () => {
