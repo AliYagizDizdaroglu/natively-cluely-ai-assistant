@@ -10,7 +10,7 @@ import type { EventEmitter } from 'events';
 export interface BackupSegment { text: string; isFinal: boolean; confidence: number; continues?: boolean }
 export type BackupReason = 'socket-down' | 'socket-broke' | 'silent';
 export interface Takeover { reason: BackupReason; dgWords: number; liveWords: number; addedWords: number }
-export interface BackupStatus { state: 'reconnecting' | 'failed'; note: string }
+export interface BackupStatus { state: 'reconnecting' | 'failed'; note: string; standIn?: boolean }   // standIn: red, but words still arrive
 export interface SttBackupOpts {
     /** Words that enter as an ordinary Deepgram final: 4 Live's, or a held final released. */
     deliver: (segment: BackupSegment) => void;
@@ -99,7 +99,7 @@ export class SttBackup {
         const red = (note: string): BackupStatus => ({ state: 'failed', note });
         const amber = (note: string): BackupStatus => ({ state: 'reconnecting', note });
         if (this.dg === 'refused') {
-            if (this.up) return red('Deepgram refused: check key or credit. 4 Live is supplying the words');
+            if (this.up) return { ...red('Deepgram refused: check key or credit. 4 Live is supplying the words'), standIn: true };
             return red(this.expected ? 'No transcript' : 'Deepgram refused: check key or credit');
         }
         if (this.up) return amber('Deepgram reconnecting, 4 Live is supplying the words');

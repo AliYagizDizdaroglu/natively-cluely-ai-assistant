@@ -358,6 +358,31 @@ body {
   transform: translate3d(0,0,0);
 }
 
+/* The status lines carry their own backing: the overlay is see-through, so the desktop must not decide the contrast. */
+:root {
+  --stt-amber-text: #fde68a;
+  --stt-amber-back: #3f2a06;
+  --stt-red-text: #fecaca;
+  --stt-red-back: #450a0a;
+}
+
+[data-theme='light'] {
+  --stt-amber-text: #78350f;
+  --stt-amber-back: #fef3c7;
+  --stt-red-text: #991b1b;
+  --stt-red-back: #fee2e2;
+}
+
+.stt-line-amber {
+  color: var(--stt-amber-text);
+  background: var(--stt-amber-back);
+}
+
+.stt-line-red {
+  color: var(--stt-red-text);
+  background: var(--stt-red-back);
+}
+
 .stt-pulse-amber {
   animation: stt-pulse-amber 2s ease-in-out infinite;
   will-change: opacity;
