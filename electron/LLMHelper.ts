@@ -20,6 +20,7 @@ import { capturePrompt, captureArchivePrompt, noteAnswerImages } from "./llm/pro
 import { geminiThinkingLevelFromEnv, firstTokenTimeoutMs, screenshotFirstTokenTimeoutMs, dropdownThinking, thinkingLevelForModel, type GeminiThinkingLevel } from "./llm/geminiThinking"
 import { verbalPrimaryModel } from "./llm/verbalPrimaryModel"
 import { verbalHedgeEnabled, verbalHedgeTriggerMs } from "./llm/verbalHedge"
+import { answerTimings } from "./services/callTimings"
 import { abortRace, throwIfTimeout } from "./llm/AnswerTimeoutError"
 import { ANSWER_RESTART } from "./llm/streamTaps"
 import { answerStallMs, DEFAULT_ANSWER_STALL_MS } from "./services/turnFeed"
@@ -3634,6 +3635,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     const triggerMs = verbalHedgeTriggerMs();
     const t0 = Date.now();
     const since = () => Date.now() - t0;
+    const timings = answerTimings();
     // NATIVELY_QWEN_FALLBACK (SPEC-qwen-fallback): with the flag '0', nothing below that mentions Qwen or the breaker runs, logs or fetches.
     const qwenOn = qwenFallbackEnabled();
     const QWEN_LEG = 'qwen-local';
@@ -3735,6 +3737,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       const gate = qwenGate();
       if (gate) { qwenNote(`skipped reason=${gate} want=${want}`); return null; }
       qwenTried.add(answerSignal!);
+      timings.qwen(want === 'breaker-back' ? 'breaker' : want);
       const llama = backupBackend() === 'llama';
       const llamaCfg = llama ? llamaConfig() : null;
       const qwenModel = llamaCfg ? (llamaCfg.model.split(/[\\/]/).pop() ?? llamaCfg.model) : qwenFallbackModel();   // llama: the gguf's file name
@@ -3802,6 +3805,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       for (const l of legs) abortLeg(l, 'answer-aborted');
       throwIfTimeout(answerSignal);   // the cap: AnswerTimeoutError. A newer generation superseded this one: its consumer is gone, return quietly
     };
+    timings.asked();
     const front = start(FRONT);
     let timer!: NodeJS.Timeout;
     const trigger = new Promise<'trigger'>((resolve) => { timer = setTimeout(() => resolve('trigger'), triggerMs); });
@@ -3828,6 +3832,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       backIsQwen = false;
       console.log(`[LLMHelper] verbal hedge: back declined late reason=${qwenGate() ?? 'declined'} back=${BACK}`);
     }
+    if (!backIsQwen) timings.backup(reason);
     back ??= start(BACK);
     const legs: Leg[] = reason === 'trigger' ? [front, back] : [back];
     let startTimer = undefined as NodeJS.Timeout | undefined;
@@ -3847,6 +3852,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
               // (final review 1). Not after the answer was stopped (its own abort rejects the leg too).
               if (leg === qwenLeg && backIsQwen && front.settled === null && !realBack && !answerSignal?.aborted) {
                 console.log(`[LLMHelper] verbal hedge: back started at ${since()}ms reason=qwen-back-dead`);
+                timings.backup('qwen-back-dead');
                 realBack = start(BACK);
                 watch(realBack);
               }
@@ -3973,6 +3979,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     const other = failedModel === GEMINI_FLASH_FALLBACK_MODEL ? GEMINI_FLASH_MODEL : GEMINI_FLASH_FALLBACK_MODEL;
     const why = (failure as Error)?.message ?? String(failure);
     const t0 = Date.now();
+    answerTimings().backup('mid-answer');
     const stop = new AbortController();
     const gen = this.streamWithGeminiModel(userMessage, other, imagePaths, systemInstruction, stop.signal, other === GEMINI_FLASH_FALLBACK_MODEL ? 'HIGH' : 'LOW');
     type Next = { kind: 'token'; value: string } | { kind: 'empty' } | { kind: 'error'; err: unknown };
