@@ -68,3 +68,12 @@ describe('renderer: the line reaches the card', () => {
         expect(ui).toContain('note: sttInterviewerNote,');
     });
 });
+
+describe('main.ts: the Deepgram fault drill', () => {
+    it('stt-* go to the interviewer\'s Deepgram, else say skipped', () => {
+        const arm = between('private armFaultDrill', 'private clearFaultDrill');
+        expect(arm).toContain("if (f.kind.startsWith('stt-')) {");
+        expect(arm).toContain('if (this.googleSTT instanceof DeepgramStreamingSTT) this.googleSTT.drill(f.kind as SttDrillKind);');
+        expect(arm).toContain('console.log(`[Drill] ${f.kind} skipped: the interviewer STT is not Deepgram`)');
+    });
+});

@@ -168,7 +168,7 @@ import { createRouterWiring } from "./services/routerWiring"
 import { routerDiag } from "./services/routerDiag"
 import { shouldFailOver, shouldRestartEar, EAR_FAILOVER_MODEL } from "./services/earFailover"
 import { createEarSilenceWatch, EAR_SILENCE_GRACE_MS, earSilenceTailMsFromEnv, describeEarSilenceAtStartup, type EarSilenceWatch } from "./services/earSilence"
-import { parseDrill, muteChunk, armGeminiFailDrill, clearGeminiFailDrill, armGuardDrill, clearGuardDrill } from "./services/faultDrill"
+import { parseDrill, type SttDrillKind, muteChunk, armGeminiFailDrill, clearGeminiFailDrill, armGuardDrill, clearGuardDrill } from "./services/faultDrill"
 import { ChipDeduper } from "./services/ChipDeduper"
 import { AnswerOutcomeTracker, isAnswerFailure } from "./services/answerOutcome"
 import { SttChannel } from "./audio/SttChannel"
@@ -2860,7 +2860,7 @@ export class AppState {
   /**
    * Fault drill (bundle-1 SPEC 7), armed at meeting start. parseDrill refuses unless unpackaged + harness start + router flag;
    * a refusal arms nothing and says why. router-drop closes the router session's socket; ear-mute feeds the current ear zeros;
-   * mic-stall silences the current microphone capture.
+   * mic-stall silences the current microphone capture; stt-* break the interviewer's Deepgram.
    */
   private armFaultDrill(): void {
     const spec = process.env.NATIVELY_FAULT_DRILL;
@@ -2875,7 +2875,10 @@ export class AppState {
     for (const f of r.faults) {
       const t = setTimeout(() => {
         if (!this.isMeetingActive) return;
-        if (f.kind === 'router-drop') {
+        if (f.kind.startsWith('stt-')) {
+          if (this.googleSTT instanceof DeepgramStreamingSTT) this.googleSTT.drill(f.kind as SttDrillKind);
+          else console.log(`[Drill] ${f.kind} skipped: the interviewer STT is not Deepgram`);
+        } else if (f.kind === 'router-drop') {
           if (this.routerSession) this.routerSession.drillDrop();
           else console.log('[Drill] router-drop skipped: no router session');
         } else if (f.kind === 'router-mute') {
