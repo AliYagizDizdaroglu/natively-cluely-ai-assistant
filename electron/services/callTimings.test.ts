@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-    createCallTimings, summarizeTimings, readCallTimings, deleteCallTimings, callTimingsEnabled, fanOut, setActiveCallTimings,
+    createCallTimings, summarizeTimings, readCallTimings, deleteCallTimings, clearCallTimings, callTimingsEnabled, fanOut, setActiveCallTimings,
     answerTimings,
 } from './callTimings';
 import { answerContext } from '../llm/promptCapture';
@@ -37,7 +37,7 @@ describe('rows', () => {
         at = 7000; t.stopped(ID, 7000);
         expect(read(ID).rows).toEqual([{
             id: 1, voiceStoppedAt: 1000, finalAt: 1100, decidedAt: 2200, startedAt: 2500, queueWaitMs: 300, askedAt: 2900,
-            firstShownAt: 4000, finishedAt: 6000, writer: 'gemini-3.5-flash-lite', backup: null, qwen: null,
+            firstShownAt: 4000, finishedAt: 6000, writer: 'gemini-3.5-flash-lite', backup: null, qwen: null, failed: false,
         }]);
     });
 
@@ -140,6 +140,13 @@ describe('writing', () => {
         deleteCallTimings(dir, ID);
         expect(fs.existsSync(file(ID))).toBe(false);
     });
+
+    it('clears every timing file and nothing else', () => {
+        for (const f of [`${ID}.json`, `${ID2}.json.tmp`, 'notes.txt']) fs.writeFileSync(path.join(dir, f), '{}');
+        clearCallTimings(dir);
+        expect(fs.readdirSync(dir)).toEqual(['notes.txt']);
+        expect(() => clearCallTimings(path.join(dir, 'absent'))).not.toThrow();
+    });
 });
 
 describe('summary', () => {
@@ -160,7 +167,9 @@ describe('summary', () => {
         expect(s.steps.answering).toEqual({ count: 10, p50: 500, p90: 500 });
         expect(s.over5s).toBe(5);   // 6000 .. 10000; 5000 is not over
         expect(s.writers).toEqual({ 'gemini-3.5-flash-lite': 10 });
-        expect(s.slow[0]).toEqual({ id: 6, totalMs: 6000, step: 'waiting', stepMs: 5800 });
+        expect(s.slow[0]).toEqual({ atMs: 600_000, totalMs: 6000, step: 'waiting', stepMs: 5800 });
+        expect(s.steps.firstWord).toEqual({ count: 0, p50: null, p90: null });
+        expect(s).toMatchObject({ failed: 0, neverShown: 0 });
         expect(s.slow).toHaveLength(5);
     });
 
@@ -170,7 +179,7 @@ describe('summary', () => {
             row({ voiceStoppedAt: 0, decidedAt: 100, askedAt: 9000, firstShownAt: 7000, writer: '4 Live' }),
             row({ id: 2 }),
             row({ id: 3, voiceStoppedAt: 500, decidedAt: 100 }),   // decided before the voice stopped: impossible, not counted
-        ] as any);
+        ] as any, 0);
         expect(s.answers).toBe(3);
         expect(s.steps.deciding).toEqual({ count: 1, p50: 100, p90: 100 });
         expect(s.shown).toBe(1);
@@ -178,7 +187,53 @@ describe('summary', () => {
         expect(s.steps.waiting.count).toBe(0);
         expect(s.steps.total).toEqual({ count: 1, p50: 7000, p90: 7000 });
         expect(s.writers).toEqual({ '4 Live': 1 });
-        expect(s.slow).toEqual([{ id: 1, totalMs: 7000, step: 'deciding', stepMs: 100 }]);
+        expect(s.steps.firstWord).toEqual({ count: 1, p50: 6900, p90: 6900 });
+        expect(s.slow).toEqual([{ atMs: 0, totalMs: 7000, step: 'firstWord', stepMs: 6900 }]);
+    });
+
+    it('with no asking time, the rest after the decision is one step, not blamed on noticing', () => {
+        const t = make(); t.started(ID, 1000);
+        answer(t, 1, { stop: 66_000, decided: 67_300, first: 73_000 });   // a screenshot or Gemma answer: nothing was noted as asked
+        t.stopped(ID, 1);
+        expect(read(ID).summary.slow).toEqual([{ atMs: 65_000, totalMs: 7000, step: 'firstWord', stepMs: 5700 }]);
+    });
+
+    it('names no step when the measured steps do not add up to the total', () => {
+        const row: any = { id: 1, voiceStoppedAt: 500, finalAt: null, decidedAt: 100, startedAt: null, queueWaitMs: null, askedAt: null, firstShownAt: 9000, finishedAt: null, writer: null, backup: null, qwen: null };
+        expect(summarizeTimings([row] as any, 0).slow).toEqual([{ atMs: 500, totalMs: 8500, step: null, stepMs: null }]);
+    });
+
+    it('counts the answers started and never shown', () => {
+        const t = make(); t.started(ID, 0);
+        answer(t, 1, { stop: 0, decided: 10, started: 10 });
+        answer(t, 2, { stop: 0, decided: 10 });   // dropped from the queue: never started
+        answer(t, 3, { stop: 0, decided: 10, started: 10, first: 20 });
+        t.stopped(ID, 1);
+        expect(read(ID).summary).toMatchObject({ answers: 3, shown: 1, neverShown: 1, failed: 0 });
+    });
+
+    it('a failed answer is counted as failed, not as a shown answer; unless 4 Live was what the user saw', () => {
+        const t = make(); t.started(ID, 0);
+        answer(t, 1, { stop: 0, decided: 10, started: 10, asked: 20, first: 9000, end: 9100 }); t.failed(1);
+        t.decided(2, { voiceStoppedAt: at, finalAt: null }); t.answerStarted(2); t.failed(2);
+        t.decided(3, { voiceStoppedAt: at, finalAt: null }); t.shown(3, 'live', 'gemini-4-live', false); t.failed(3);
+        t.decided(4, { voiceStoppedAt: at, finalAt: null }); t.failed(4); t.shown(4, 'live', 'gemini-4-live', false);   // the pipeline failed first, then Live was shown
+        t.failed(null); t.failed(99);
+        t.stopped(ID, 1);
+        const s = read(ID).summary;
+        expect(s).toMatchObject({ answers: 4, shown: 2, failed: 2, neverShown: 0, over5s: 0, writers: { '4 Live': 2 }, slow: [] });
+        expect(s.steps.total.count).toBe(2);
+        expect(s.steps.waiting.count).toBe(0);
+        expect(s.steps.answering.count).toBe(0);
+        expect(read(ID).rows.map((r: any) => r.failed)).toEqual([true, true, false, false]);
+    });
+
+    it('a replacement is not failed by what happened to the row before it', () => {
+        const t = make(); t.started(ID, 0);
+        answer(t, 1, { stop: 0, decided: 10 }); t.failed(1);
+        answer(t, 1, { stop: 0, decided: 20, first: 30 });
+        t.stopped(ID, 1);
+        expect(read(ID).summary).toMatchObject({ failed: 0, shown: 1 });
     });
 });
 

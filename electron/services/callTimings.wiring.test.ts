@@ -46,7 +46,8 @@ describe('wiring', () => {
         const ipc = read('ipcHandlers.ts');
         expect(ipc).toContain('safeHandle("get-call-timings"');
         expect(ipc).toContain('appState.getCallTimings(id)');
-        expect(ipc).toContain('appState.deleteCallTimings(id)');
+        expect(ipc).toMatch(/deleteMeeting\(id\);\s*if \(deleted\) appState\.deleteCallTimings\(id\);/);
+        expect(ipc).toMatch(/clearAllData\(\);\s*if \(result\) appState\.clearCallTimings\(\);/);
         expect(read('preload.ts')).toContain('getCallTimings: (id: string) => ipcRenderer.invoke("get-call-timings", id)');
         expect(main).toContain('return this.callTimings ? readCallTimings(callTimingsDir(), meetingId) : null');
     });

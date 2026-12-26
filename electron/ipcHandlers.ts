@@ -698,8 +698,9 @@ export function initializeIpcHandlers(appState: AppState): void {
   })
 
   safeHandle("delete-meeting", async (_, id: string) => {
-    appState.deleteCallTimings(id);
-    return DatabaseManager.getInstance().deleteMeeting(id);
+    const deleted = DatabaseManager.getInstance().deleteMeeting(id);
+    if (deleted) appState.deleteCallTimings(id);
+    return deleted;
   });
 
   safeHandle("check-for-updates", async () => {
@@ -2379,6 +2380,7 @@ export function initializeIpcHandlers(appState: AppState): void {
 
   safeHandle("flush-database", async () => {
     const result = DatabaseManager.getInstance().clearAllData();
+    if (result) appState.clearCallTimings();
     return { success: result };
   });
 

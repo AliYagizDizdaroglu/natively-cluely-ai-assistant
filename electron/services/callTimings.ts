@@ -18,7 +18,8 @@ const SLOW_MS = 5_000;
 export type Writer = '4 Live' | 'gemini-3.5-flash-lite' | 'gemini-3.1-flash-lite' | 'qwen-local' | 'other';
 export type BackupWhy = 'trigger' | 'front-error' | 'front-empty' | 'qwen-back-dead' | 'mid-answer';
 export type QwenWhy = 'stall' | 'both-failed' | 'breaker';
-export type Step = 'deciding' | 'asking' | 'waiting';
+/** `firstWord`: decision to first word, used when the asking time is not known and it cannot be split. */
+export type Step = 'deciding' | 'asking' | 'waiting' | 'firstWord';
 
 export interface TimingRow {
     id: number;
@@ -34,28 +35,42 @@ export interface TimingRow {
     writer: Writer | null;
     backup: BackupWhy | null;
     qwen: QwenWhy | null;
+    /** The pipeline's answer was a failure and 4 Live was not what the user saw. */
+    failed: boolean;
 }
 
 export interface Stat { count: number; p50: number | null; p90: number | null }
 export interface TimingSummary {
     answers: number;
+    /** Answers that reached the screen and did not fail. */
     shown: number;
+    failed: number;
+    /** Started, no text on screen, no failure. */
+    neverShown: number;
     over5s: number;
     steps: Record<Step | 'total' | 'wordsFinal' | 'queue' | 'answering', Stat>;
     writers: Record<string, number>;
-    slow: Array<{ id: number; totalMs: number; step: Step | null; stepMs: number | null }>;
+    /** `atMs`: into the meeting, when the interviewer's voice stopped. */
+    slow: Array<{ atMs: number; totalMs: number; step: Step | null; stepMs: number | null }>;
 }
 
 /** null when either end is missing or the difference is impossible (negative): never guessed. */
 const span = (from: number | null, to: number | null): number | null => from === null || to === null || to < from ? null : to - from;
 
 /** A 4 Live answer was not asked of the main model: what the pipeline did beside it says nothing about its wait. */
-const stepsOf = (r: TimingRow): Record<Step | 'total', number | null> => ({
-    deciding: span(r.voiceStoppedAt, r.decidedAt),
-    asking: r.writer === '4 Live' ? null : span(r.decidedAt, r.askedAt),
-    waiting: r.writer === '4 Live' ? null : span(r.askedAt, r.firstShownAt),
-    total: span(r.voiceStoppedAt, r.firstShownAt),
-});
+const stepsOf = (r: TimingRow): Record<Step | 'total', number | null> => {
+    const first = r.failed ? null : r.firstShownAt;   // a failure text is not the answer's first word
+    const asked = r.writer === '4 Live' ? null : r.askedAt;
+    const asking = span(r.decidedAt, asked);
+    const waiting = span(asked, first);
+    return {
+        deciding: span(r.voiceStoppedAt, r.decidedAt),
+        asking,
+        waiting,
+        firstWord: asking === null || waiting === null ? span(r.decidedAt, first) : null,
+        total: span(r.voiceStoppedAt, first),
+    };
+};
 
 /** Nearest rank. */
 function stat(values: Array<number | null>): Stat {
@@ -64,31 +79,36 @@ function stat(values: Array<number | null>): Stat {
     return { count: v.length, p50: at(0.5), p90: at(0.9) };
 }
 
-export function summarizeTimings(rows: TimingRow[]): TimingSummary {
+export function summarizeTimings(rows: TimingRow[], startMs: number): TimingSummary {
     const steps = rows.map(stepsOf);
     const writers: Record<string, number> = {};
-    const shown = rows.filter((r) => r.firstShownAt !== null);
+    const shown = rows.filter((r) => !r.failed && r.firstShownAt !== null);
     for (const r of shown) writers[r.writer ?? 'unknown'] = (writers[r.writer ?? 'unknown'] ?? 0) + 1;
     const slow: TimingSummary['slow'] = [];
     rows.forEach((r, i) => {
         const { total, ...parts } = steps[i];
         if (total === null || total <= SLOW_MS) return;
+        // The biggest step is named only when the measured ones add up to the total: else the unmeasured part may be the biggest.
+        const measured = (Object.keys(parts) as Step[]).filter((k) => parts[k] !== null);
         let step: Step | null = null;
-        for (const k of Object.keys(parts) as Step[]) if (parts[k] !== null && (step === null || parts[k]! > parts[step]!)) step = k;
-        slow.push({ id: r.id, totalMs: total, step, stepMs: step === null ? null : parts[step] });
+        if (measured.reduce((sum, k) => sum + parts[k]!, 0) === total) for (const k of measured) if (step === null || parts[k]! > parts[step]!) step = k;
+        slow.push({ atMs: r.voiceStoppedAt! - startMs, totalMs: total, step, stepMs: step === null ? null : parts[step] });
     });
     return {
         answers: rows.length,
         shown: shown.length,
+        failed: rows.filter((r) => r.failed).length,
+        neverShown: rows.filter((r) => !r.failed && r.firstShownAt === null && r.startedAt !== null).length,
         over5s: slow.length,
         steps: {
             deciding: stat(steps.map((s) => s.deciding)),
             asking: stat(steps.map((s) => s.asking)),
             waiting: stat(steps.map((s) => s.waiting)),
+            firstWord: stat(steps.map((s) => s.firstWord)),
             total: stat(steps.map((s) => s.total)),
             wordsFinal: stat(rows.map((r) => span(r.voiceStoppedAt, r.finalAt))),
             queue: stat(rows.map((r) => r.queueWaitMs)),
-            answering: stat(rows.map((r) => span(r.firstShownAt, r.finishedAt))),
+            answering: stat(rows.map((r) => r.failed ? null : span(r.firstShownAt, r.finishedAt))),
         },
         writers,
         slow,
@@ -114,6 +134,15 @@ export function deleteCallTimings(dir: string, meetingId: string): void {
     const file = fileOf(dir, meetingId);
     if (!file) return;
     try { fs.rmSync(file, { force: true }); } catch (err) { console.warn(`[CallTimings] delete failed: ${(err as Error)?.message}`); }
+}
+
+/** Every meeting's file (the database was flushed). Only this module's own files. */
+export function clearCallTimings(dir: string): void {
+    try {
+        for (const name of fs.readdirSync(dir)) if (/\.json(\.tmp)?$/.test(name)) fs.rmSync(path.join(dir, name), { force: true });
+    } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') console.warn(`[CallTimings] clear failed: ${(err as Error)?.message}`);
+    }
 }
 
 export interface CallTimingsDeps {
@@ -156,7 +185,7 @@ export function createCallTimings(deps: CallTimingsDeps) {
         if (!file) return;
         const all = [...rows.values()].map((r) => ({ ...r, writer: writerOf(r) }));
         fs.mkdirSync(deps.dir, { recursive: true });
-        fs.writeFileSync(file + '.tmp', JSON.stringify({ schema: 1, meetingId: meeting.id, startTimeMs: meeting.startMs, setup: deps.setup?.() ?? null, summary: summarizeTimings(all), rows: all }));
+        fs.writeFileSync(file + '.tmp', JSON.stringify({ schema: 1, meetingId: meeting.id, startTimeMs: meeting.startMs, setup: deps.setup?.() ?? null, summary: summarizeTimings(all, meeting.startMs), rows: all }));
         fs.renameSync(file + '.tmp', file);
     });
 
@@ -181,7 +210,7 @@ export function createCallTimings(deps: CallTimingsDeps) {
             guard(() => {
                 if (!meeting) return;
                 shownBy.delete(turn); models.delete(turn);
-                rows.set(turn, { id: turn, voiceStoppedAt: t.voiceStoppedAt, finalAt: t.finalAt, decidedAt: deps.now(), startedAt: null, queueWaitMs: null, askedAt: null, firstShownAt: null, finishedAt: null, writer: null, backup: null, qwen: null });
+                rows.set(turn, { id: turn, voiceStoppedAt: t.voiceStoppedAt, finalAt: t.finalAt, decidedAt: deps.now(), startedAt: null, queueWaitMs: null, askedAt: null, firstShownAt: null, finishedAt: null, writer: null, backup: null, qwen: null, failed: false });
             });
         },
         answerStarted(turn: number | null | undefined): void {
@@ -194,6 +223,8 @@ export function createCallTimings(deps: CallTimingsDeps) {
         writtenBy(turn: number | null | undefined, model: string | null | undefined): void {
             edit(turn, (r) => { if (model) models.set(r.id, model); });
         },
+        /** The pipeline's answer failed. When 4 Live was shown, the user saw an answer all the same. */
+        failed(turn: number | null | undefined): void { edit(turn, (r) => { r.failed = shownBy.get(r.id) !== 'live'; }); },
         /** Answer text reached the screen; `final` is the whole answer. A turn is named by whoever was shown first. */
         shown(turn: number, origin: 'live' | 'pipeline' | undefined, liveModel: string, final: boolean): void {
             edit(turn, (r) => {
@@ -201,6 +232,7 @@ export function createCallTimings(deps: CallTimingsDeps) {
                 if (r.firstShownAt === null) {
                     r.firstShownAt = at;
                     shownBy.set(r.id, origin === 'live' ? 'live' : 'pipeline');
+                    if (origin === 'live') r.failed = false;
                     if (origin === 'live') r.writer = liveModel === 'gemini-4-live' ? '4 Live' : 'other';
                 }
                 if (final) r.finishedAt = at;

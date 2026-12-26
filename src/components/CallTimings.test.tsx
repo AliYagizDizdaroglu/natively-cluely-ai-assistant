@@ -3,12 +3,12 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { render, screen, cleanup, waitFor } from '@testing-library/react';
 import { CallTimings } from './CallTimings';
 
-const stat = (p50: number | null, p90: number | null) => ({ count: p50 === null ? 0 : 1, p50, p90 });
+const stat = (p50: number | null, p90: number | null, count = 0) => ({ count, p50, p90 });
 const summary = {
-    answers: 3, shown: 3, over5s: 2,
-    steps: { deciding: stat(1200, 2400), asking: stat(300, 800), waiting: stat(null, null), total: stat(3100, 7200) },
+    answers: 9, shown: 5, over5s: 2, failed: 1, neverShown: 3,
+    steps: { deciding: stat(1200, 2400, 4), asking: stat(300, 800, 3), waiting: stat(null, null), firstWord: stat(5700, 5700, 1), total: stat(3100, 7200, 4) },
     writers: { '4 Live': 1, 'qwen-local': 2 },
-    slow: [{ id: 6, totalMs: 7200, step: 'waiting', stepMs: 6100 }, { id: 9, totalMs: 5400, step: null, stepMs: null }],
+    slow: [{ atMs: 65_400, totalMs: 7200, step: 'firstWord', stepMs: 6100 }, { atMs: 3_725_000, totalMs: 5400, step: null, stepMs: null }],
 };
 const stub = (value: unknown) => { (window as any).electronAPI = { getCallTimings: async () => value }; };
 
@@ -21,17 +21,20 @@ describe('CallTimings', () => {
         await waitFor(() => expect(screen.getByRole('table')).toBeTruthy());
         const rows = screen.getAllByRole('row').map((r) => Array.from(r.children).map((c) => c.textContent));
         expect(rows).toEqual([
-            ['Step', 'Typical', 'Slowest 10%'],
-            ['Noticing and deciding', '1.2 s', '2.4 s'],
-            ['Asking', '0.3 s', '0.8 s'],
-            ['Waiting for the model', '-', '-'],
-            ['Total', '3.1 s', '7.2 s'],
+            ['Step', 'Answers', 'Typical', 'Slowest 10%'],
+            ['Noticing and deciding', '4', '1.2 s', '2.4 s'],
+            ['Asking', '3', '0.3 s', '0.8 s'],
+            ['Waiting for the model', '0', '-', '-'],
+            ['Deciding to first word', '1', '5.7 s', '5.7 s'],
+            ['Total', '4', '3.1 s', '7.2 s'],
         ]);
-        expect(container.textContent).toContain('Over 5 s: 2 of 3');
+        expect(container.textContent).toContain('Over 5 s: 2 of 4 measured (1 not measured)');
+        expect(container.textContent).toContain('Failed: 1');
+        expect(container.textContent).toContain('Started but never shown: 3');
         expect(container.textContent).toContain('4 Live 1, qwen-local 2');
         expect(screen.getAllByRole('listitem').map((l) => l.textContent)).toEqual([
-            'Answer 6: 7.2 s, mostly waiting for the model (6.1 s)',
-            'Answer 9: 5.4 s',
+            'At 01:05: 7.2 s, mostly deciding to first word (6.1 s)',
+            'At 62:05: 5.4 s',
         ]);
     });
 
