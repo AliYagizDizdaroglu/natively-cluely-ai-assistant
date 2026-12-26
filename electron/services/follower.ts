@@ -55,12 +55,13 @@ function repeats(own: string, sent: string, part: string | undefined, heard: boo
  * leader's text, and so too when that mentions the screen, so the screenshot is taken again. `leaderShown`: its answer has text on
  * screen and has not failed. `leaderHeard`: the leader went out on the ear's words alone. `lastPart`: see repeats(). `leaderLost`: the
  * leader's answer failed, was cut, or was never started: words that ask nothing then send the leader's text again, as a retry.
+ * `continues`: the words are known to finish the leader's question (the Deepgram backup), so they never go alone.
  */
-export function followerPlan(own: string, leaderText: string, leaderShown: boolean, leaderHeard: boolean, lastPart?: string, leaderLost = false): { text: string; joined: boolean; why: FollowWhy } {
+export function followerPlan(own: string, leaderText: string, leaderShown: boolean, leaderHeard: boolean, lastPart?: string, leaderLost = false, continues = false): { text: string; joined: boolean; why: FollowWhy } {
     const t = own.trim();
     const asks = ENDS_ASKING.test(t);
     const nothing = followerAsksNothing(t);
-    const alone = !nothing && ((asks && t.split(/\s+/).length >= 4) || looksLikeCodingRequest(t)) && !mentionsScreen(leaderText);
+    const alone = !continues && !nothing && ((asks && t.split(/\s+/).length >= 4) || looksLikeCodingRequest(t)) && !mentionsScreen(leaderText);
     const why: FollowWhy = nothing && !leaderLost ? 'follow-empty'
         : leaderShown && repeats(t, leaderText, lastPart, leaderHeard) ? 'follow-repeat'
         : 'sent';

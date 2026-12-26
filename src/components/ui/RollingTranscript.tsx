@@ -8,6 +8,8 @@ interface ChannelStatus {
     status: 'connected' | 'reconnecting' | 'failed';
     error?: string;
     provider?: string;
+    /** The Deepgram backup's line: replaces the generic text, no click needed. */
+    note?: string;
 }
 
 interface RollingTranscriptProps {
@@ -35,11 +37,13 @@ const RollingTranscript: React.FC<RollingTranscriptProps> = ({
     const intError = interviewerChannel?.error;
     const micError = microphoneChannel?.error;
     const intProvider = interviewerChannel?.provider;
+    const intNote = interviewerChannel?.note;
     const micProvider = microphoneChannel?.provider;
 
     const anyFailed = intStatus === 'failed' || micStatus === 'failed';
     const anyReconnecting = intStatus === 'reconnecting' || micStatus === 'reconnecting';
-    const isNormal = !anyFailed && !anyReconnecting && micStatus === 'connected';
+    // A reconnecting system channel keeps the transcript: a one-second drop must not hide it.
+    const showText = !anyFailed && micStatus === 'connected';
 
     const intErrorCategory: SttErrorCategory | null = (intStatus === 'failed' && intError)
         ? categorizeSttError(intError)
@@ -55,10 +59,10 @@ const RollingTranscript: React.FC<RollingTranscriptProps> = ({
 
     useEffect(() => {
         // Only auto-scroll for normal transcript, not for error/reconnecting states
-        if (containerRef.current && isNormal && text) {
+        if (containerRef.current && showText && text) {
             containerRef.current.scrollLeft = containerRef.current.scrollWidth;
         }
-    }, [text, isNormal]);
+    }, [text, showText]);
 
     const handleCopy = () => {
         if (onCopyDiagnostics) {
@@ -97,7 +101,7 @@ const RollingTranscript: React.FC<RollingTranscriptProps> = ({
                             maskImage: 'linear-gradient(to right, transparent, black 10%, black 90%, transparent)',
                         }}
                     >
-                        {isNormal && (
+                        {showText && (
                             <span className="inline-flex items-center text-[13px] italic leading-7 text-[var(--overlay-text-muted)] transition-all duration-300">
                                 {text || 'Listening…'}
                                 {isActive && (
@@ -108,9 +112,9 @@ const RollingTranscript: React.FC<RollingTranscriptProps> = ({
                             </span>
                         )}
 
-                        {anyReconnecting && !anyFailed && (
+                        {anyReconnecting && !anyFailed && !showText && (
                             <span className="flex items-center justify-center w-full text-[12px] leading-7 stt-state-enter">
-                                <span className="text-amber-400/70 font-medium tracking-wide">
+                                <span className="text-amber-400/70 font-medium tracking-wide truncate">
                                     Reconnecting
                                 </span>
                             </span>
@@ -124,14 +128,20 @@ const RollingTranscript: React.FC<RollingTranscriptProps> = ({
                     <div className="relative w-[90%] mx-auto">
                         <span className="flex items-center justify-center w-full text-[12px] leading-7 pl-3 stt-state-enter gap-3">
                             {/* Interviewer chip */}
-                            {intStatus === 'failed' && intErrorCategory && (
-                                <span className="flex items-center gap-1.5 text-red-400 font-medium tracking-wide truncate max-w-[44%]">
+                            {intStatus === 'failed' && (intNote || intErrorCategory) && (
+                                <span title={intNote} className={`flex items-center gap-1.5 text-red-400 font-medium tracking-wide truncate ${intNote && micStatus !== 'failed' ? 'max-w-[90%]' : 'max-w-[44%]'}`}>
                                     <svg className="w-3 h-3 flex-shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                                         <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
                                         <line x1="23" y1="9" x2="17" y2="15"/>
                                         <line x1="17" y1="9" x2="23" y2="15"/>
                                     </svg>
-                                    System: {intErrorCategory.title}
+                                    {intNote || `System: ${intErrorCategory!.title}`}
+                                </span>
+                            )}
+
+                            {intStatus === 'reconnecting' && (
+                                <span title={intNote} className="text-amber-400/80 font-medium tracking-wide truncate max-w-[90%]">
+                                    {intNote || 'System: Reconnecting'}
                                 </span>
                             )}
 
