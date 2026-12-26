@@ -14,6 +14,7 @@ import { EventEmitter } from 'events';
 import { RECOGNITION_LANGUAGES } from '../config/languages';
 import { keytermsFor, isEnglishLanguage } from './deepgramKeyterms';
 import { createBoundaryRepair } from './deepgramBoundaryRepair';
+import type { SttDrillKind } from '../services/faultDrill';
 
 const RECONNECT_BASE_DELAY_MS = 1000;
 const RECONNECT_MAX_DELAY_MS = 30000;
@@ -53,6 +54,8 @@ export class DeepgramStreamingSTT extends EventEmitter {
     private stopWatch: NodeJS.Timeout | null = null;
     private voiceWatch: NodeJS.Timeout | null = null;
     private lastSilentRestartAt = -Infinity;
+    private mutedSocket: unknown = null;   // fault drill: every message of this socket is lost
+    private hangNext = false;              // fault drill: the next handshake gets no answer
 
     // Per-socket accounting for the close summary. The 2026-09-02 flight test
     // showed the server closing every socket ~10 s after open as idle even
@@ -136,6 +139,8 @@ export class DeepgramStreamingSTT extends EventEmitter {
         this.isConnecting = false;
         this.setOpen(false);
         this.voiceOn = false;
+        this.mutedSocket = null;
+        this.hangNext = false;
         // The replaced socket's Close is ignored (stale), so its accounting must
         // not leak into the next socket's summary line.
         this.sockOpenedAt = 0;
@@ -259,6 +264,28 @@ export class DeepgramStreamingSTT extends EventEmitter {
         }
     }
 
+    /**
+     * Fault drill (harness only; main.ts calls it only past the drill gate). Each fault goes down the path the real
+     * one takes: a closed socket, a socket that says nothing, a handshake with no answer, a refusal.
+     */
+    public drill(kind: SttDrillKind): void {
+        if (!this.live || !this.isOpen) { console.log(`[Drill] ${kind} skipped: socket not open`); return; }
+        console.log(`[Drill] ${kind}`);
+        if (kind === 'stt-mute') { this.mutedSocket = this.live; return; }
+        this.hangNext = kind === 'stt-hang';
+        this.abandonSocket();
+        if (kind === 'stt-refuse') {
+            this.refused = true;
+            this.emit('error', this.refusal('401', 'drill'));
+        }
+        this.emit('reconnecting');
+        this.scheduleReconnect();
+    }
+
+    private refusal(status: string, message: string): Error {
+        return Object.assign(new Error(`${status} Deepgram refused: check key or credit (${message})`), { refused: true });
+    }
+
     private connect(): void {
         if (this.isConnecting) return;
         this.isConnecting = true;
@@ -290,6 +317,9 @@ export class DeepgramStreamingSTT extends EventEmitter {
             });
             if (keyterm) console.log(`[DeepgramStreaming] keyterm prompting: ${keyterm.length} terms`);
             this.live = live;
+            const hung = this.hangNext;
+            this.hangNext = false;
+            const deaf = (): boolean => this.mutedSocket === live;
             if (this.handshakeTimer) clearTimeout(this.handshakeTimer);
             this.handshakeTimer = setTimeout(() => {
                 this.handshakeTimer = null;
@@ -327,6 +357,7 @@ export class DeepgramStreamingSTT extends EventEmitter {
             const wordsOf = (t: string): string => (t.toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? []).join(' ');
 
             live.on(LiveTranscriptionEvents.Open, () => {
+                if (hung) return;
                 if (stale()) {
                     console.log('[DeepgramStreaming] Stale socket opened after a restart — closing it');
                     try { live.requestClose(); } catch { }
@@ -346,6 +377,7 @@ export class DeepgramStreamingSTT extends EventEmitter {
                 // Register Transcript inside Open per SDK README pattern
                 live.on(LiveTranscriptionEvents.Transcript, (data: any) => {
                     try {
+                        if (deaf()) return;
                         if (!stale()) this.onAlive();
                         const alt = data.channel?.alternatives?.[0];
                         const transcript = alt?.transcript;
@@ -397,9 +429,9 @@ export class DeepgramStreamingSTT extends EventEmitter {
                 // vad_events / utterance_end_ms are requested in the connect options
                 // above; until 2026-09-09 nobody listened. The interviewer turn logs
                 // them beside its own VAD (a calibration signal, not a decision input).
-                live.on(LiveTranscriptionEvents.SpeechStarted, () => { if (!stale()) { this.onAlive(); this.emit('speech-started', { at: Date.now() }); } });
+                live.on(LiveTranscriptionEvents.SpeechStarted, () => { if (!stale() && !deaf()) { this.onAlive(); this.emit('speech-started', { at: Date.now() }); } });
                 // An UtteranceEnd is a pause for the boundary repair too (its state is this socket's own).
-                live.on(LiveTranscriptionEvents.UtteranceEnd, () => { boundaryRepair?.clear(); if (!stale()) { this.onAlive(); this.emit('utterance-end', { at: Date.now() }); } });
+                live.on(LiveTranscriptionEvents.UtteranceEnd, () => { boundaryRepair?.clear(); if (!stale() && !deaf()) { this.onAlive(); this.emit('utterance-end', { at: Date.now() }); } });
 
                 // Flush buffered audio
                 const buffered = this.buffer.splice(0);
@@ -412,7 +444,7 @@ export class DeepgramStreamingSTT extends EventEmitter {
 
                 // "Any kind" for the silence watch: the other message types too.
                 for (const ev of [LiveTranscriptionEvents.Metadata, LiveTranscriptionEvents.Unhandled]) {
-                    if (ev) live.on(ev, () => { if (!stale()) this.onAlive(); });
+                    if (ev) live.on(ev, () => { if (!stale() && !deaf()) this.onAlive(); });
                 }
 
                 // SDK keepAlive() every 8s prevents idle timeout (per Deepgram docs)
@@ -437,7 +469,7 @@ export class DeepgramStreamingSTT extends EventEmitter {
                 const status = /Unexpected server response: (40[123])\b/.exec(message)?.[1];
                 if (status) {
                     this.refused = true;
-                    this.emit('error', Object.assign(new Error(`${status} Deepgram refused: check key or credit (${message})`), { refused: true }));
+                    this.emit('error', this.refusal(status, message));
                     return;
                 }
                 this.emit('error', err instanceof Error ? err : new Error(message));

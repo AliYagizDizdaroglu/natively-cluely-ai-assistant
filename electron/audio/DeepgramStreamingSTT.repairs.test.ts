@@ -364,3 +364,67 @@ describe('5. silence watch', () => {
         expect(lives).toHaveLength(1);
     });
 });
+
+describe('fault drill (harness only): each fault drives the real recovery path', () => {
+    const speakAndStop = (stt: DeepgramStreamingSTT) => { stt.notifyVoice(true); feed(stt, 500); stt.notifyVoice(false); };
+
+    it('stt-drop: the socket goes, reconnecting is reported, a new one after 1 s', () => {
+        const { stt, seen } = open();
+        stt.drill('stt-drop');
+        expect(lives[0].disconnects).toBe(1);
+        expect(seen.socket).toEqual([true, false]);
+        expect(seen.reconnecting).toBe(1);
+        vi.advanceTimersByTime(1100);
+        lives[1].fire('open');
+        expect(seen.socket).toEqual([true, false, true]);
+        expect(lives).toHaveLength(2);
+    });
+
+    it('stt-mute: nothing of this socket gets through, the silence watch restarts it, the next one is heard', () => {
+        const { stt, seen } = open();
+        stt.drill('stt-mute');
+        speakAndStop(stt);
+        lives[0].fire('Results', result('unheard'));
+        lives[0].fire('SpeechStarted', {});
+        expect(seen.alive).toBe(0);
+        expect(seen.transcripts).toEqual([]);
+        expect(seen.socket).toEqual([true]);
+        vi.advanceTimersByTime(3100);
+        expect(seen.silent).toBe(1);
+        lives[1].fire('open');
+        lives[1].fire('Results', result('heard'));
+        expect(seen.transcripts.map((t) => t.text)).toEqual(['heard']);
+    });
+
+    it('stt-hang: the next handshake gets no answer and times out; the one after works', () => {
+        const { stt, seen } = open();
+        stt.drill('stt-hang');
+        vi.advanceTimersByTime(1100);
+        lives[1].fire('open');                       // swallowed
+        expect(seen.socket).toEqual([true, false]);
+        vi.advanceTimersByTime(10_000);
+        expect(seen.errors.map((e) => e.message)).toEqual(['Deepgram handshake timed out']);
+        vi.advanceTimersByTime(2100);
+        lives[2].fire('open');
+        expect(seen.socket).toEqual([true, false, true]);
+    });
+
+    it('stt-refuse: refused at once, retried at 60 s', () => {
+        const { stt, seen } = open();
+        stt.drill('stt-refuse');
+        expect(seen.errors).toHaveLength(1);
+        expect(seen.errors[0].refused).toBe(true);
+        expect(seen.errors[0].message.startsWith('401 ')).toBe(true);
+        feed(stt, 59_000);
+        expect(lives).toHaveLength(1);
+        vi.advanceTimersByTime(1100);
+        expect(lives).toHaveLength(2);
+    });
+
+    it('with the socket down the drill is skipped', () => {
+        const { stt, seen } = make();
+        stt.drill('stt-refuse');
+        expect(seen.errors).toEqual([]);
+        expect(log.some((l) => l.includes('[Drill] stt-refuse skipped'))).toBe(true);
+    });
+});
