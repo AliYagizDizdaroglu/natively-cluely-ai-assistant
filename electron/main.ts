@@ -1465,6 +1465,7 @@ export class AppState {
 
       // Immediately fatal: auth/account problems — no amount of retrying helps
       const isAuthError = httpStatus === 401
+        || (err as any).refused === true   // Deepgram 401/402/403: shown at once
         || err.message.toLowerCase().includes('auth_timeout')
         || err.message.toLowerCase().includes('invalid_key')
         || err.message.toLowerCase().includes('invalid api')
@@ -1510,6 +1511,13 @@ export class AppState {
           reconnectAttempts: _consecutiveErrors,
         } as SttStatusPayload);
       }
+    });
+
+    // Deepgram reports a close it is retrying, so a dropped socket no longer leaves the card on 'connected'.
+    (stt as NodeJS.EventEmitter).on('reconnecting', () => {
+      if (_lastState === 'failed') return;   // refused or given up stays red until words arrive
+      _lastState = 'reconnecting';
+      this.broadcast('stt-status', { state: 'reconnecting', provider: sttProvider, channel: speaker } as SttStatusPayload);
     });
 
     // Track successful transcripts — resets consecutive error counter
@@ -2321,6 +2329,8 @@ export class AppState {
     // the mode isn't 'auto', but an already-armed timer would otherwise still
     // fire into a mode that no longer wants the answer.
     if (next !== 'auto') this.resetTurn();
+    // The detector stops with the mode; a voice segment left open would read to Deepgram as silence.
+    if (next !== 'auto') this.googleSTT?.notifyVoice?.(false);
     if (next === 'off') {
       this.stopLiveRouter();
       this.stopRouterSession();
