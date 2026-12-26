@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import {
     turnSealEnabled, turnRescueEnabled, answerQueueEnabled, answerCapMs, answerStallMs, answerStartStallMs,
     describeAnswerStartStallAtStartup,
+    turnFollowEnabled, describeTurnFollowAtStartup,
     describeTurnSealAtStartup, describeTurnRescueAtStartup, describeAnswerQueueAtStartup, describeAnswerCapAtStartup, describeAnswerStallAtStartup,
     sealedLine, staleDrop, lateReportDrop, answerStart, commitAnswer, commitSupersede, type CommitDeps,
 } from './turnFeed';
@@ -12,6 +13,7 @@ describe('flags (R-1: switches use the verbal-hedge shape, constants the trigger
     it.each([
         ['NATIVELY_TURN_SEAL', turnSealEnabled, describeTurnSealAtStartup, '[Main] turn seal: '],
         ['NATIVELY_TURN_RESCUE', turnRescueEnabled, describeTurnRescueAtStartup, '[Main] turn rescue: '],
+        ['NATIVELY_TURN_FOLLOW', turnFollowEnabled, describeTurnFollowAtStartup, '[Main] turn follow: '],
         ['NATIVELY_ANSWER_QUEUE', answerQueueEnabled, describeAnswerQueueAtStartup, '[Main] answer queue: '],
     ] as const)('%s: unset, empty and "1" are on; "0" is off; anything else throws', (name, parse, describe_, prefix) => {
         expect(parse({})).toBe(true);

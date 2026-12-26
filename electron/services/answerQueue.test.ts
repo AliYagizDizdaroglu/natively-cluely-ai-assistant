@@ -379,3 +379,37 @@ describe('Q7 stream stall (QB1): after the first token, 10 s without a token rel
         expect(r.ran).toEqual(['t1']);
     });
 });
+
+describe('Version 2 (R4): a queued turn gives its place to a later one', () => {
+    it('the entry takes the new turn id and start; both drop handlers stay; its own end releases it', () => {
+        const r = rig();
+        const dropped: number[] = [];
+        r.q.submit(1, r.starter('a'));
+        r.q.submit(2, r.starter('b'), () => dropped.push(2));
+        r.q.submit(3, r.starter('c'));
+        expect(r.q.replaceQueued(2, 4, r.starter('d'), () => dropped.push(4))).toBe(true);
+        expect(r.q.snapshot().queued).toEqual([4, 3]);
+        expect(dropped).toEqual([]);
+        r.q.ended(1, 'completed');
+        expect(r.ran).toEqual(['a', 'd']);
+        r.q.ended(4, 'completed');
+        expect(r.ran).toEqual(['a', 'd', 'c']);
+    });
+    it('dropped later, both questions are un-marked', () => {
+        const r = rig();
+        const dropped: number[] = [];
+        r.q.submit(1, r.starter('a'));
+        r.q.submit(2, r.starter('b'), () => dropped.push(2));
+        r.q.replaceQueued(2, 3, r.starter('c'), () => dropped.push(3));
+        r.q.clear('reset');
+        expect(dropped).toEqual([2, 3]);
+    });
+    it('a turn already started, done or unknown: nothing changes', () => {
+        const r = rig();
+        r.q.submit(1, r.starter('a'));
+        expect(r.q.replaceQueued(1, 2, r.starter('b'))).toBe(false);
+        expect(r.q.replaceQueued(9, 2, r.starter('b'))).toBe(false);
+        expect(r.q.snapshot()).toMatchObject({ inFlight: 1, queued: [] });
+        expect(r.ran).toEqual(['a']);
+    });
+});

@@ -19,7 +19,7 @@ import { ChipDeduper } from './ChipDeduper';
 export interface LogEvents {
     finals: { at: number; text: string }[];
     marks: { at: number; source: 'live' | 'whisper'; text: string }[];
-    classifies: { at: number; finals: number; verdict: 'question' | 'not-a-question' | null; returnAt: number | null }[];
+    classifies: { at: number; finals: number; verdict: 'question' | 'not-a-question' | null; returnAt: number | null; rule?: { verdict: 'question' | 'not-a-question'; returnAt: number } }[];
     /** Deepgram's speech-started (VAD on at that moment) and utterance-end (VAD off) lines: the nearest thing the log has to the VAD. */
     voice: { at: number; on: boolean }[];
     /**
@@ -34,6 +34,16 @@ export interface LogEvents {
     gateOffs?: number[];
     raws?: RawDetection[];
     recorded?: RecordedDispatch[];
+    /**
+     * Version 2 replay (optional, same reason): the `turn: declined` lines, main's late-report drops, the times of the interviewer's
+     * interims, every answer Groq gave (a null one is not listed) and the time of its first 429. `classifies[].rule` is the text
+     * rule's own verdict, on a classify Groq answered with null.
+     */
+    declines?: { at: number; finals: number; turn: number }[];
+    lateReports?: { at: number; voiceMs: number; sinceAnswerMs: number }[];
+    interims?: number[];
+    groq?: { issuedAt: number; ms: number; detected: boolean; confidence: number; qLen: number }[];
+    rateLimitedAt?: number | null;
 }
 
 export interface RawDetection { at: number; kind: 'mark' | 'drop'; source: 'live' | 'whisper'; text: string; anchor?: string; reason?: 'fragment' | 'smalltalk' | 'late-final' | 'stale-mark' | 'late-echo' | 'late-echo-paraphrase' }
@@ -85,11 +95,12 @@ export function parseRunLog(log: string): LogEvents {
     }
     for (const c of rawClassifies) {
         // the classify's own call is the first "detect issued" at (or within 30 ms after) the classify line; its answer is the return whose elapsed time points back at that issue
-        const iss = issued.find((t) => t >= c.at - 2 && t <= c.at + 30);
+        const iss = issueOf(issued, c.at);
         const ret = iss === undefined ? undefined : returned.find((x) => Math.abs(x.at - x.ms - iss) <= 10);
         ev.classifies.push({ at: c.at, finals: c.finals, verdict: ret ? (ret.detected ? 'question' : 'not-a-question') : null, returnAt: ret ? ret.at : null });
     }
     parseBundle2Fields(lines, ev);
+    parseVersion2Fields(lines, ev);
     return ev;
 }
 
@@ -146,6 +157,41 @@ function parseBundle2Fields(lines: string[], ev: LogEvents): void {
     ev.recorded = recorded;
 }
 
+/** The classify's own detector call is the first "detect issued" at, or within 30 ms after, its line. */
+const issueOf = (issued: number[], classifyAt: number): number | undefined => issued.find((t) => t >= classifyAt - 2 && t <= classifyAt + 30);
+
+/** A third pass, see LogEvents. One detection is in flight at a time, so the rule's line after a null return belongs to that return. */
+function parseVersion2Fields(lines: string[], ev: LogEvents): void {
+    ev.declines = []; ev.lateReports = []; ev.interims = []; ev.groq = []; ev.rateLimitedAt = null;
+    const issued: number[] = [];
+    const ruled: { issuedAt: number; at: number; verdict: 'question' | 'not-a-question' }[] = [];
+    let nullAt: number | null = null;   // the issue time of a null return whose rule line has not come yet
+    for (const line of lines) {
+        const m = TS.exec(line);
+        if (!m) continue;
+        const at = Date.parse(m[1]);
+        let r: RegExpExecArray | null;
+        if (/\[QD-timing\] detect issued/.test(line)) issued.push(at);
+        else if ((r = /\[QD-timing\] detect returned \+(\d+)ms result=(?:null|detected=(true|false) conf=([\d.]+) q\.len=(\d+))/.exec(line))) {
+            const ms = Number(r[1]);
+            const iss = [...issued].reverse().find((t) => Math.abs(at - ms - t) <= 10) ?? at - ms;
+            if (r[2] === undefined) nullAt = iss;
+            else ev.groq.push({ issuedAt: iss, ms, detected: r[2] === 'true', confidence: Number(r[3]), qLen: Number(r[4]) });
+        } else if (nullAt !== null && (r = /\[QuestionDetector\] degraded: (no chip \(|rule=)/.exec(line))) {
+            ruled.push({ issuedAt: nullAt, at, verdict: r[1] === 'rule=' ? 'question' : 'not-a-question' });
+            nullAt = null;
+        } else if ((r = /\[Main\] turn: declined finals=(\d+) turn=(\d+)/.exec(line))) ev.declines.push({ at, finals: Number(r[1]), turn: Number(r[2]) });
+        else if ((r = /\[Main\] dispatch: drop .* reason=late-report voiceMs=(\d+) sinceAnswerMs=(\d+) /.exec(line))) ev.lateReports.push({ at, voiceMs: Number(r[1]), sinceAnswerMs: Number(r[2]) });
+        else if (/\[DeepgramStreaming\] Transcript event — isFinal=false, text=".*\S.*"$/.test(line)) ev.interims.push(at);
+        else if (/\[GroqDetectionClient\] Rate limited \(429/.test(line)) ev.rateLimitedAt ??= at;
+    }
+    for (const c of ev.classifies) {
+        const iss = issueOf(issued, c.at);
+        const rule = iss === undefined ? undefined : ruled.find((x) => x.issuedAt === iss);
+        if (rule && c.verdict === null) c.rule = { verdict: rule.verdict, returnAt: rule.at };
+    }
+}
+
 export function windowEvents(ev: LogEvents, from: number, to: number): LogEvents {
     const inW = (x: { at: number }) => x.at >= from && x.at < to;
     const out: LogEvents = { finals: ev.finals.filter(inW), marks: ev.marks.filter(inW), classifies: ev.classifies.filter(inW), voice: ev.voice.filter(inW) };
@@ -165,6 +211,8 @@ export interface ReplayResult {
     unrecorded: number;
     unrecordedAt: number[];
     drops: number;
+    /** followers that send nothing (follow-empty, follow-repeat): not in `decisions` */
+    silent: number;
     /** the open turn's id at every classify and dispatch decision (the router arbiter pairs a dispatch with the id it was opened under) */
     turnIds: { at: number; kind: 'classify' | 'dispatch'; id: number | null }[];
 }
@@ -173,27 +221,52 @@ type Static =
     | { at: number; order: 0; type: 'stop' }
     | { at: number; order: 0; type: 'voice'; on: boolean }
     | { at: number; order: 1; type: 'final'; text: string }
-    | { at: number; order: 2; type: 'mark'; source: 'live' | 'whisper'; text: string };
+    | { at: number; order: 2; type: 'mark'; source: 'live' | 'whisper'; text: string }
+    | { at: number; order: 2; type: 'stale'; source: 'live' | 'whisper'; text: string; anchor?: string };
 
-export function replayLogEvents(ev: LogEvents, opts: { revive: boolean }): ReplayResult {
+/** The defaults are the reader's first use (revive only, Groq's verdicts only). The app runs revive, seal and rescue. */
+export interface ReplayOptions {
+    revive: boolean;
+    seal?: boolean;
+    rescue?: boolean;
+    /** Where the recorded run's Groq gave no answer, use the text rule's recorded verdict. */
+    textRule?: boolean;
+    /** The machine's own constants. The synthetic voice stop stays at the default gate, so two machines see one event stream. */
+    constants?: typeof DEFAULT_TURN_CONSTANTS;
+    /** Another build of the turn machine (old source against new). */
+    create?: typeof createInterviewerTurn;
+    /** Feed the VAD-off instant behind each recorded `turn: gate=` line as a voice stop too (without them some replacements are not replayed). */
+    gateOffs?: boolean;
+    /** Version 2 step 2: the machine's split option on, and a follower admitted as main admits it. */
+    split?: boolean;
+    /** Feed ALL recorded detections (marks and dropped ones) through the duplicate check instead of the marks alone; counts what differs from the run. */
+    rawFeed?: { extraMarks: { at: number; source: string; was?: string }[]; extraDrops: unknown[]; late: number };
+}
+
+export function replayLogEvents(ev: LogEvents, opts: ReplayOptions): ReplayResult {
     const c = DEFAULT_TURN_CONSTANTS;
-    const turn = createInterviewerTurn(c, undefined, { revive: opts.revive });
+    const turn = (opts.create ?? createInterviewerTurn)(opts.constants ?? c, undefined, { revive: opts.revive, seal: opts.seal, rescue: opts.rescue, ...(opts.split ? { split: () => true } : {}) });
     const statics: Static[] = [];
     for (const k of ev.classifies) statics.push({ at: k.at - c.gateMs, order: 0, type: 'stop' });
+    if (opts.gateOffs) for (const at of ev.gateOffs ?? []) statics.push({ at, order: 0, type: 'stop' });
     for (const v of ev.voice) statics.push({ at: v.at, order: 0, type: 'voice', on: v.on });
     for (const f of ev.finals) statics.push({ at: f.at, order: 1, type: 'final', text: f.text });
-    for (const m of ev.marks) statics.push({ at: m.at, order: 2, type: 'mark', source: m.source, text: m.text });
+    if (opts.rawFeed) { for (const x of ev.raws ?? []) if (x.kind === 'mark' || /stale-mark|late-echo/.test(x.reason ?? '')) (statics as any[]).push({ at: x.at, order: 2, type: 'raw', raw: x }); }
+    else for (const m of ev.marks) statics.push({ at: m.at, order: 2, type: 'mark', source: m.source, text: m.text });
+    if (opts.rescue && !opts.rawFeed) for (const x of ev.raws ?? []) if (x.reason === 'stale-mark') statics.push({ at: x.at, order: 2, type: 'stale', source: x.source, text: x.text, anchor: x.anchor });
     statics.sort((a, b) => a.at - b.at || a.order - b.order);
 
     const decisions: ReplayResult['decisions'] = [];
     const outcomes: ReplayResult['outcomes'] = [];
-    let unrecorded = 0, drops = 0;
+    let unrecorded = 0, drops = 0, silent = 0;
     const unrecordedAt: number[] = [];
     const turnIds: ReplayResult['turnIds'] = [];
     let clock = statics[0]?.at ?? 0;
     const dedup = new ChipDeduper({ now: () => clock });
     const pending: { at: number; verdict: 'question' | 'not-a-question'; turn: number; finals: number; live: number }[] = [];
 
+    const ids = new Map<number, number | undefined>();
+    let answeredTurn: number | null = null;
     const settle = () => {
         for (let g = 0; g < 8; g++) {
             const d = turn.tick(clock);
@@ -201,16 +274,22 @@ export function replayLogEvents(ev: LogEvents, opts: { revive: boolean }): Repla
             if (d.kind === 'classify' || d.kind === 'dispatch') turnIds.push({ at: clock, kind: d.kind, id: turn.snapshot().id });
             if (d.kind === 'classify') {
                 const rec = ev.classifies.find((k) => Math.abs(k.at - clock) <= 300 && k.finals === d.finals);
-                if (rec) { if (rec.verdict && rec.returnAt !== null) pending.push({ at: rec.returnAt, verdict: rec.verdict, turn: d.turn, finals: d.finals, live: d.live }); }
+                const said = opts.textRule && rec && !rec.verdict && rec.rule ? rec.rule : rec;
+                if (said) { if (said.verdict && said.returnAt !== null) pending.push({ at: said.returnAt, verdict: said.verdict, turn: d.turn, finals: d.finals, live: d.live }); }
                 else { unrecorded++; unrecordedAt.push(clock); }
                 pending.sort((a, b) => a.at - b.at);
                 continue;
             }
             if (d.kind === 'dispatch') {
-                const r = dedup.admit({ question: d.text, source: d.fromLive ? 'live' : 'whisper' });
-                if (r.admitted) { dedup.markAnswered(r.id); decisions.push({ at: clock, d }); } else drops++;
+                const id = turn.snapshot().id!;
+                if (d.follows && d.follows.why !== 'sent') { turn.answerDue(id, clock); silent++; continue; }
+                const candidate = { question: d.text, source: d.fromLive ? 'live' as const : 'whisper' as const, ...(opts.rawFeed ? { anchor: d.text } : {}) };
+                // As main: a follower whose leader was never answered keeps the duplicate check.
+                const r = d.follows && answeredTurn === d.follows.turn ? dedup.admitFollower(candidate) : dedup.admit(candidate);
+                if (r.admitted) { answeredTurn = id; dedup.markAnswered(r.id); ids.set(id, r.id); turn.answerDue(id, clock); decisions.push({ at: clock, d }); } else drops++;
                 continue;
             }
+            if (opts.rawFeed && d.kind === 'supersede') { const id = turn.snapshot().id!; if (ids.has(id)) { dedup.extend(ids.get(id), d.text); turn.answerDue(id, clock); } }
             decisions.push({ at: clock, d });
         }
     };
@@ -235,6 +314,15 @@ export function replayLogEvents(ev: LogEvents, opts: { revive: boolean }): Repla
         if (e.type === 'stop') turn.speech(false, e.at);
         else if (e.type === 'voice') turn.speech(e.on, e.at);
         else if (e.type === 'final') turn.final(e.text, e.at);
+        else if ((e as any).type === 'raw') {
+            const x = (e as any).raw; const f = opts.rawFeed!;
+            const dup = dedup.answeredDuplicate({ question: x.text, source: x.source, anchor: x.anchor });
+            if (dup) { if (x.kind === 'mark') f.extraDrops.push({ at: x.at, source: x.source, reason: dup.reason }); if (dup.reason === 'stale-mark') { if (x.source === 'whisper') turn.rescue(x.at, x.text); else if (x.anchor) turn.rescueLive(x.at, x.anchor, x.text); } }
+            else { if (x.kind === 'drop') f.extraMarks.push({ at: x.at, source: x.source, was: x.reason });
+                if (x.source === 'live' && turn.lateReport(x.at)) f.late++;
+                else { if (x.source === 'live') turn.liveClaim(x.text, x.at); turn.detected(x.source, x.at, undefined, undefined, undefined, undefined, x.text); } }
+        }
+        else if (e.type === 'stale') { if (e.source === 'whisper') turn.rescue(e.at, e.text); else if (e.anchor) turn.rescueLive(e.at, e.anchor, e.text); }
         else {
             if (e.source === 'live') turn.liveClaim(e.text, e.at);
             const o = turn.detected(e.source, e.at, undefined, undefined, undefined, undefined, e.text);
@@ -243,5 +331,5 @@ export function replayLogEvents(ev: LogEvents, opts: { revive: boolean }): Repla
         settle();
     }
     runTimers(clock + 60_000);
-    return { decisions, outcomes, unrecorded, unrecordedAt, drops, turnIds };
+    return { decisions, outcomes, unrecorded, unrecordedAt, drops, silent, turnIds };
 }

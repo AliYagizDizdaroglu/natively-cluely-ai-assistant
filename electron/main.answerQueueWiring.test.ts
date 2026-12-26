@@ -61,7 +61,7 @@ describe('answer queue wiring in main.ts', () => {
     });
 
     it('the turn machine gets seal and rescue from the env readers; the queue is null when NATIVELY_ANSWER_QUEUE=0', () => {
-        expect(main).toMatch(/createInterviewerTurn\(turnConstantsFromEnv\(\), undefined, \{ revive: turnReviveEnabled\(\), seal: turnSealEnabled\(\), rescue: this\.turnRescueOn \}\)/);
+        expect(main).toMatch(/createInterviewerTurn\(turnConstantsFromEnv\(\), undefined, \{ revive: turnReviveEnabled\(\), seal: turnSealEnabled\(\), rescue: this\.turnRescueOn, split: \(\) => this\.turnFollowOn \}\)/);
         expect(main).toMatch(/answerQueue: AnswerQueue \| null = answerQueueEnabled\(\)/);
     });
 
@@ -112,7 +112,7 @@ describe('stuck-Live watchdog wiring in main.ts', () => {
         const supersedeAt = b.indexOf("case 'supersede'");
         expect(dispatchAt).toBeGreaterThan(-1);
         expect(supersedeAt).toBeGreaterThan(dispatchAt);
-        const call = 'if (d.live.length === 0) this.liveRouter?.noteDetectorOnlyQuestion()';
+        const call = 'if (d.live.length === 0 && !d.follows) this.liveRouter?.noteDetectorOnlyQuestion()';
         expect(b.slice(dispatchAt, supersedeAt)).toContain(call);
         expect(b.slice(supersedeAt)).not.toContain('noteDetectorOnlyQuestion');
     });

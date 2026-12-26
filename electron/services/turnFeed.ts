@@ -26,6 +26,8 @@ function constantMs(name: string, dflt: number, env: Env): number {
 
 export const TURN_SEAL_ENV = 'NATIVELY_TURN_SEAL';
 export const TURN_RESCUE_ENV = 'NATIVELY_TURN_RESCUE';
+/** A follow-up opens its own turn and row instead of replacing the answer (follower.ts). '0' = the old replacement. */
+export const TURN_FOLLOW_ENV = 'NATIVELY_TURN_FOLLOW';
 export const LATE_ECHO_PARAPHRASE_ENV = 'NATIVELY_LATE_ECHO_PARAPHRASE';
 export const ANSWER_QUEUE_ENV = 'NATIVELY_ANSWER_QUEUE';
 export const ANSWER_CAP_ENV = 'NATIVELY_ANSWER_CAP_MS';
@@ -45,6 +47,7 @@ export const DEFAULT_ANSWER_START_STALL_MS = DEFAULT_ANSWER_CAP_MS + 5_000;
 
 export const turnSealEnabled = (env: Env = process.env): boolean => switchOn(TURN_SEAL_ENV, env);
 export const turnRescueEnabled = (env: Env = process.env): boolean => switchOn(TURN_RESCUE_ENV, env);
+export const turnFollowEnabled = (env: Env = process.env): boolean => switchOn(TURN_FOLLOW_ENV, env);
 export const lateEchoParaphraseEnabled = (env: Env = process.env): boolean => switchOn(LATE_ECHO_PARAPHRASE_ENV, env);
 export const answerQueueEnabled = (env: Env = process.env): boolean => switchOn(ANSWER_QUEUE_ENV, env);
 export const answerCapMs = (env: Env = process.env): number => constantMs(ANSWER_CAP_ENV, DEFAULT_ANSWER_CAP_MS, env);
@@ -56,6 +59,7 @@ export const answerStartStallMs = (env: Env = process.env): number => {
 
 // Startup lines (throw, do not log, on a bad value so main can refuse to start).
 export const describeTurnSealAtStartup = (env: Env = process.env): string => `[Main] turn seal: ${turnSealEnabled(env) ? 'on' : 'off'}`;
+export const describeTurnFollowAtStartup = (env: Env = process.env): string => `[Main] turn follow: ${turnFollowEnabled(env) ? 'on' : 'off'}`;
 export const describeTurnRescueAtStartup = (env: Env = process.env): string => `[Main] turn rescue: ${turnRescueEnabled(env) ? 'on' : 'off'}`;
 export const describeLateEchoParaphraseAtStartup = (env: Env = process.env): string => `[Main] late-echo paraphrase: ${lateEchoParaphraseEnabled(env) ? 'on' : 'off'}`;
 export const describeAnswerQueueAtStartup = (env: Env = process.env): string => `[Main] answer queue: ${answerQueueEnabled(env) ? 'on' : 'off'}`;
@@ -145,7 +149,8 @@ export function answerStart(deps: CommitDeps, d: CommitDetection, dedupId: numbe
 }
 
 /** R22 + QI1: a turn-keyed answer enters the queue; an untagged one (non-auto Live modes, which emit no end) or a queue-off run starts at once. */
-export function commitAnswer(queue: AnswerQueue | null, turnId: number | null | undefined, start: () => void, onDrop?: () => void): void {
+export function commitAnswer(queue: AnswerQueue | null, turnId: number | null | undefined, start: () => void, onDrop?: () => void, replaces?: number): void {
+    if (queue && turnId != null && replaces !== undefined && queue.replaceQueued(replaces, turnId, start, onDrop)) return;   // Version 2 (R4)
     if (queue && turnId != null) queue.submit(turnId, start, onDrop);
     else start();
 }

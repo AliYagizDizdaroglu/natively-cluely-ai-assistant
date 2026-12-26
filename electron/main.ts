@@ -237,6 +237,10 @@ interface DetectionInput {
   liveTexts?: string[];
   /** The turn's own dispatch/supersede, arriving through actOnTurn — skips dispatchDetection's marking block. */
   turnDispatch?: true;
+  /** A follower turn's dispatch (follower.ts) whose leader was answered: admitted without the similarity test. */
+  follower?: true;
+  /** The queued follower whose place this one takes (its text holds that one's). */
+  replacesTurn?: number;
   /** Turn dispatch/supersede only: the turn's text came from Live (true) or from the STT finals (false). */
   textFromLive?: boolean;
   /** Set on a turn dispatch/supersede: the machine turn's id at dispatch (spec 2026-10-03 §3.1) — runWhatShouldISay's ledger key; absent on every other path, which then gets no EARLIER QUESTION block. */
@@ -269,13 +273,15 @@ import { reconcileLiveQuestion, reconcileWindowMs } from './services/questionRec
 import { createLiveHold } from './services/liveHold'
 import { isFragment, looksFragmentary } from './services/questionShape'
 import { isSmallTalk } from './services/smallTalk'
+import { followerDispatch } from './services/follower'
+import { isAnswerFailure } from './services/answerOutcome'
 import { resolveSttProvider } from './services/sttProviderOverride'
 import { createEnergyVad, EnergyVad } from './audio/energyVad'
 import { createInterviewerTurn, turnConstantsFromEnv, turnReviveEnabled, describeTurnReviveAtStartup, InterviewerTurn, TurnDecision } from './services/interviewerTurn'
 import { pickTurnDetection, turnDispatchInput, isLateFinalChip, dropsAsLiveFragment, isTurnFinalsExempt } from './services/turnDispatch'
 import { createAnswerQueue, type AnswerQueue } from './services/answerQueue'
 import {
-  turnSealEnabled, turnRescueEnabled, lateEchoParaphraseEnabled, describeLateEchoParaphraseAtStartup, answerQueueEnabled, answerStallMs, answerStartStallMs,
+  turnSealEnabled, turnRescueEnabled, turnFollowEnabled, describeTurnFollowAtStartup, lateEchoParaphraseEnabled, describeLateEchoParaphraseAtStartup, answerQueueEnabled, answerStallMs, answerStartStallMs,
   describeTurnSealAtStartup, describeTurnRescueAtStartup, describeAnswerQueueAtStartup, describeAnswerCapAtStartup, describeAnswerStallAtStartup, describeAnswerStartStallAtStartup,
   sealedLine, staleDrop, lateReportDrop, answerStart, commitAnswer, commitSupersede, type CommitDeps,
 } from './services/turnFeed'
@@ -1032,7 +1038,8 @@ export class AppState {
   // The interviewer turn (spec 2026-09-09 §3): decides WHEN a hands-free answer goes
   // out. Detections mark it; the energy VAD and the transcript finals clock it.
   private readonly turnRescueOn = turnRescueEnabled();
-  private readonly turn: InterviewerTurn = createInterviewerTurn(turnConstantsFromEnv(), undefined, { revive: turnReviveEnabled(), seal: turnSealEnabled(), rescue: this.turnRescueOn });
+  private readonly turnFollowOn = turnFollowEnabled();
+  private readonly turn: InterviewerTurn = createInterviewerTurn(turnConstantsFromEnv(), undefined, { revive: turnReviveEnabled(), seal: turnSealEnabled(), rescue: this.turnRescueOn, split: () => this.turnFollowOn });
   /** Bundle-2 R22: one hands-free answer streams at a time; null with NATIVELY_ANSWER_QUEUE=0 (today's direct path). */
   private readonly answerQueue: AnswerQueue | null = answerQueueEnabled()
     ? createAnswerQueue({
@@ -1048,6 +1055,7 @@ export class AppState {
     : null;
   private turnTimer: NodeJS.Timeout | null = null;
   private turnDetection: DetectionInput | null = null;
+  private sentType: { turn: number; intent: DetectionInput['intent'] } | null = null;   // the last answered turn and its type, for its follower
   private turnDedupId: number | undefined;
   /** D2: finals the turn machine absorbed as the tail of an answered turn; their own whisper chips are dropped for isLateFinalChip's window. */
   private absorbedFinals: { text: string; at: number }[] = [];
@@ -1114,9 +1122,20 @@ export class AppState {
         const gate = this.lastVoiceOffAt === null ? d.gateMs : Date.now() - this.lastVoiceOffAt;
         console.log(`[Main] turn: gate=${gate} finals=${d.finals} live=${d.live.length} finished=${d.finished}`);
         { const sealed = sealedLine(d, this.turn.snapshot().id); if (sealed) console.log(sealed); }
+        const input = turnDispatchInput(base, d, this.turn.snapshot().id);
+        if (d.follows) {
+          if (followerDispatch(d.follows, input, {
+            turn: this.turn, spotter: null, queue: this.answerQueue,
+            leaderIntent: this.sentType?.turn === d.follows.turn ? this.sentType.intent : undefined,
+            detected: this.turnDetection?.intent,
+            now: Date.now(), log: (line) => console.log(line),
+          }) === 'skip') return;
+          // The turn followed was never answered (dropped): the joined text faces the normal duplicate check, as it does without the split.
+          if (this.sentType?.turn !== d.follows.turn) delete input.follower;
+        }
         this.liveRouter?.noteInterviewerQuestion();   // the answered question is no longer the topic (an answer commit reopens the follow-up window)
-        if (d.live.length === 0) this.liveRouter?.noteDetectorOnlyQuestion();   // stuck-Live watchdog: Live did not claim this turn
-        this.dispatchDetection(turnDispatchInput(base, d, this.turn.snapshot().id));
+        if (d.live.length === 0 && !d.follows) this.liveRouter?.noteDetectorOnlyQuestion();   // stuck-Live watchdog: Live did not claim this turn
+        this.dispatchDetection(input);
         return;
       }
       case 'supersede': {
@@ -1133,6 +1152,8 @@ export class AppState {
         }
         const input = turnDispatchInput(base, d, this.turn.snapshot().id);
         const anchorLog = JSON.stringify(d.text.slice(0, 80));
+        // With the split on nothing replaces: reaching here is a fault worth seeing.
+        if (this.turnFollowOn) console.error(`[Spot] error supersede-in-v2 turn=${input.turnId ?? '-'}`);
         // R31/m4: a supersede only ever fires at the same quiet a dispatch does — log the
         // same `turn: gate=` line dispatch already does, so the flight log always carries
         // one turn line per action (spec §3.8), not only on the head.
@@ -1208,9 +1229,15 @@ export class AppState {
     this.turnDedupId = undefined;
   }
 
+  /** The screen was emptied (Ctrl+R): a repeat of what was on it is answered again. */
+  public forgetShownAnswers(): void {
+    this.turn.forgetShown();
+  }
+
   private resetTurn(): void {
     if (this.turnTimer) { clearTimeout(this.turnTimer); this.turnTimer = null; }
     this.turn.reset();
+    this.sentType = null;
     // R22: queued answers die with the turn state (meeting end, Live mode off or away from auto all come through here); each un-marks its question.
     this.answerQueue?.clear('reset');
     this.turnDetection = null;
@@ -2399,7 +2426,8 @@ export class AppState {
       console.log(`[Main] dispatch: hold source=${d.source} anchor=${heldAnchorLog} verdict=${d.verdict} reason=fragmentary question=${JSON.stringify(d.question)}`);
       return;
     }
-    const verdict = this.chipDeduper.admit({ question: d.question, source: d.source, anchor: d.anchor });
+    const candidate = { question: d.question, source: d.source, anchor: d.anchor };
+    const verdict = d.follower ? this.chipDeduper.admitFollower(candidate) : this.chipDeduper.admit(candidate);
     const action = this.liveMode === 'off' && d.source === 'whisper' ? (verdict.admitted ? 'chip' : 'drop') : decideDispatch(this.liveMode, verdict);
     const anchorLog = JSON.stringify((d.anchor ?? d.question).slice(0, 80));
     if (action === 'drop') {
@@ -2425,6 +2453,7 @@ export class AppState {
     // answer — mark first so a duplicate arriving during generation is dropped
     this.turnDedupId = verdict.id;
     this.chipDeduper.markAnswered(verdict.id);
+    if (d.turnDispatch && d.turnId != null) this.sentType = { turn: d.turnId, intent: d.intent };
     // Bundle-2 R22/R23: the commit (live-question broadcast, turn.answered, noteAnswered, routerWiring.answered, answerOutcome.dispatched,
     // answerDetection) runs when the answer queue starts this turn: at once when idle, else when the answer in front of it ends.
     // The mark above stays at submit, so a duplicate is still dropped while its turn waits; a dropped entry un-marks (clear()).
@@ -2435,7 +2464,7 @@ export class AppState {
       this.chipDeduper.unmarkAnswered(dedupId);
       if (d.turnId != null) this.turn.answerFailed(d.turnId, Date.now());
       console.log(`[Main] answer queue: question un-marked answered turn=${d.turnId} (dropped before it started; a re-ask is answered)`);
-    });
+    }, d.replacesTurn);
   }
 
   /**
@@ -2887,6 +2916,7 @@ export class AppState {
     const send = (o: Outbound) => {
       const win = mainWindow()
       if (!win) return
+      if (o.ch !== 'source' && o.p.turnId !== undefined) this.turn.answerShown(o.p.turnId)   // its text is on screen: a repeat of it may be dropped
       if (o.ch === 'token') win.webContents.send('intelligence-suggested-answer-token', o.p)
       else if (o.ch === 'final') win.webContents.send('intelligence-suggested-answer', o.p)
       else if (o.turnId !== undefined) win.webContents.send('intelligence-suggested-answer-source', o.label, o.turnId)
@@ -2928,6 +2958,8 @@ export class AppState {
     })
 
     this.intelligenceManager.on('suggested_answer_end', (turnId: number | null, kind: 'completed' | 'aborted' | 'failed', generationId?: number | null) => {
+      // Before the arbiter, which may put a held failure text on screen: a failed answer is never "shown".
+      if (turnId != null && isAnswerFailure(kind, generationId)) this.turn.answerNeverShown(turnId)
       this.routerWiring.onEnd(turnId, kind)
       if (turnId != null) this.answerQueue?.ended(turnId, kind)   // R22: the next queued turn starts when the last generation of this one ends
       // S2: a FAILED answer (error, empty, all legs failed, no stream) must not leave its question marked answered.
@@ -3964,6 +3996,7 @@ async function initializeApp() {
     console.log(describeTurnReviveAtStartup())
     console.log(describeTurnSealAtStartup())
     console.log(describeTurnRescueAtStartup())
+    console.log(describeTurnFollowAtStartup())
     console.log(describeLateEchoParaphraseAtStartup())
     console.log(describeAnswerQueueAtStartup())
     console.log(describeAnswerCapAtStartup())

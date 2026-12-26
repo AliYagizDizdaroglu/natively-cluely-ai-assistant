@@ -2698,6 +2698,7 @@ export function initializeIpcHandlers(appState: AppState): void {
     try {
       const intelligenceManager = appState.getIntelligenceManager();
       intelligenceManager.reset();
+      appState.forgetShownAnswers();
       return { success: true };
     } catch (error: any) {
       return { success: false, error: error.message };
