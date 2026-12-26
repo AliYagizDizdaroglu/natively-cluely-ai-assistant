@@ -8,7 +8,7 @@ import { createUnknownMarkerStripper } from '../llm/unknownMarkerFilter';
 export type QSrc = 'vad' | 'final';
 export type Origin = 'live' | 'pipeline';
 export type RouterEndKind = 'generationComplete' | 'turnComplete' | 'interrupted' | 'closed' | 'cap';
-export interface RouterTurnIn { seq: number; text: string; firstTextAt: number; completed: boolean; endKind?: RouterEndKind; endedAt?: number; afterComplete?: boolean }
+export interface RouterTurnIn { seq: number; text: string; firstTextAt: number; completed: boolean; endKind?: RouterEndKind; endedAt?: number; afterComplete?: boolean; call?: true }
 export interface TokenPayload { token: string; question: string; confidence: number; replace: boolean; cues?: string[]; turnId?: number; origin?: Origin; append?: true; label?: '(full answer)'; restart?: true }
 export interface FinalPayload { answer: string; question: string; confidence: number; replace: boolean; turnId?: number; origin?: Origin; append?: true }
 export type Outbound = { ch: 'token'; p: TokenPayload } | { ch: 'final'; p: FinalPayload } | { ch: 'source'; label: string; turnId?: number };
@@ -48,6 +48,7 @@ interface RT {
   turn: Turn | null; role: 'pending' | 'decider' | 'dup' | 'unpaired';
   lineWritten: boolean; capped: boolean;
   frozen: boolean;                  // the Live display is over: later text no longer changes what the line reads
+  call?: true;                      // a tool call (gemini-4-live), not speech
   hiddenWritten?: boolean;
 }
 interface Decision { row: 1 | 2 | 3 | 4 | 5; shown: 'pipeline' | 'live'; reason: string }
@@ -73,6 +74,7 @@ export class RouterArbiter {
   private undispatchedLogged = new Set<number>();
   private rts = new Map<number, RT>();
   private dispatched = new Set<number>();
+  private lastDispatchAt = -Infinity;
   // Spec 4.1: down until setupComplete, so a router that never connects reads router-down (row 1) at once.
   private routerStates: { at: number; up: boolean }[] = [];
   private earStates: { at: number; model: '3.1' | '2.5' }[] = [];
@@ -112,6 +114,7 @@ export class RouterArbiter {
     if (!this.deps.enabled || this.dispatched.has(id)) return;     // item 19: idempotent per id
     this.dispatched.add(id);
     const t = this.turn(id);
+    this.lastDispatchAt = at;
     t.dispatchedAt = at; t.q = q; t.qSrc = qSrc; t.question = question ?? null;
     t.routerUpAtQ = this.routerUpAt(q); t.earAtQ = this.earAt(q);
     this.deps.diag(`[Router] dispatch turn=${id} at=${at} q_at=${q} q_src=${qSrc} router=${t.routerUpAtQ ? 'up' : 'down'} ear=${t.earAtQ}`);
@@ -133,6 +136,19 @@ export class RouterArbiter {
 
   dispatchCount(): number { return this.dispatched.size; }
 
+  /**
+   * A10: the latest tool call, at or after `since` (the voice stop), that no dispatched turn holds; null otherwise. Also null
+   * when an answer was dispatched at or after that stop: that speech is answered.
+   */
+  spareCallAt(since: number): number | null {
+    if (since <= this.lastDispatchAt) return null;
+    let at: number | null = null;
+    for (const r of this.rts.values()) {   // linear, ~100 router turns per hour
+      if (r.call && r.firstTextAt >= since && (r.turn?.dispatchedAt ?? null) === null && (at === null || r.firstTextAt > at)) at = r.firstTextAt;
+    }
+    return at;
+  }
+
   // ---------------------------------------------------------------- router turns
 
   routerTurn(ev: RouterTurnIn): void {
@@ -146,6 +162,7 @@ export class RouterArbiter {
       this.rts.set(ev.seq, r);
     }
     if (!r.frozen) { r.text = ev.text; r.completed = ev.completed; }
+    if (ev.call) r.call = true;
     if (ev.endKind !== undefined && !r.ended) { r.ended = true; r.endKind = ev.endKind; r.endedAt = ev.endedAt ?? now; }
     if (r.firstWordAt === null && completeFirstWord(r.text, r.ended) !== null) r.firstWordAt = now;   // item 6
     if (r.turn === null && r.role === 'pending') this.pair(r);

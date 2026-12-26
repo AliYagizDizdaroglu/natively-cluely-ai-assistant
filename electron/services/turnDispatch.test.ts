@@ -157,3 +157,11 @@ describe('turnDispatchInput carries textFromLive', () => {
         expect(turnDispatchInput(detection(), mk(true), null).textFromLive).toBe(true);
     });
 });
+
+describe('dropsAsLiveFragment — the second vote (gemini-4-live called for the same speech)', () => {
+    const q = { source: 'live' as const, question: 'What is Terraform?', turnDispatch: true, textFromLive: true };
+    it('a replaced short claim with the vote is kept', () => expect(dropsAsLiveFragment({ ...q, verdict: 'replaced' }, true)).toBe(false));
+    it('the same without the vote is dropped', () => expect(dropsAsLiveFragment({ ...q, verdict: 'replaced' }, false)).toBe(true));
+    it('an unverifiable claim (the STT heard nothing to compare) is dropped, vote or not', () => expect(dropsAsLiveFragment({ ...q, verdict: 'unverifiable' }, true)).toBe(true));
+    it('no verdict is dropped, vote or not', () => expect(dropsAsLiveFragment(q, true)).toBe(true));
+});

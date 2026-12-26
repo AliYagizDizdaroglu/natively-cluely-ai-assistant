@@ -17,8 +17,19 @@ export function turnDispatchInput<T extends MarkedDetection>(base: T, d: Extract
 }
 
 /** R36 round 3: a Live claim under 4 words is never admitted. It does not apply to a turn dispatch whose text is the interviewer's own STT finals (textFromLive === false): that text is not a Live claim, whichever ear marked the turn first (EF06). Tightened: an unverifiable detection still drops. */
-export function dropsAsLiveFragment(d: { source: 'live' | 'whisper'; followUp?: boolean; question: string; turnDispatch?: boolean; textFromLive?: boolean; verdict?: MarkedDetection['verdict'] }): boolean {
-    return d.source === 'live' && !d.followUp && isFragment(d.question) && !isTurnFinalsExempt(d) && !isVerified(d.verdict);
+export function dropsAsLiveFragment(d: { source: 'live' | 'whisper'; followUp?: boolean; question: string; turnDispatch?: boolean; textFromLive?: boolean; verdict?: MarkedDetection['verdict'] }, secondVote = false): boolean {
+    // A10: 'replaced' = the STT heard speech but not these words; a second Live model calling for that speech outvotes it (shortQuestionVote).
+    return d.source === 'live' && !d.followUp && isFragment(d.question) && !isTurnFinalsExempt(d) && !isVerified(d.verdict) && !(secondVote && d.verdict === 'replaced');
+}
+
+/** A10: a call older than this is no vote. 26 Dec 2026, 6 recorded cases: the drop came 7.0-7.3 s after the voice stopped, and the call follows the stop. */
+export const SHORT_Q_VOTE_MAX_AGE_MS = 10_000;
+
+/** True iff gemini-4-live called its tool for the speech that just ended and no answer has taken that call. NATIVELY_SHORT_Q_VOTE=0 = never. */
+export function shortQuestionVote(v: { env: string | undefined; speaking: boolean; voiceOffAt: number | null; now: number; spareCallAt: (since: number) => number | null }): boolean {
+    if (v.env === '0' || v.speaking || v.voiceOffAt === null) return false;
+    const at = v.spareCallAt(v.voiceOffAt);
+    return at !== null && v.now - at <= SHORT_Q_VOTE_MAX_AGE_MS;
 }
 
 /** 2026-12-15: a Live claim checked against the transcript (match / paraphrase) is a real question however short ("What is overfitting?"); the drop's target is the unverified or replaced short claim. */

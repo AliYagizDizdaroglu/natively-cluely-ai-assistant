@@ -609,7 +609,7 @@ describe('LiveRouterSession tool mode (gemini-4-live)', () => {
     await h.s.start(); cbs.onmessage({ setupComplete: {} });
     h.clock.t = 3000;
     cbs.onmessage({ toolCall: { functionCalls: [show('A mutex is a lock.')] } });
-    expect(h.turns).toEqual([{ seq: 1, text: 'A mutex is a lock.', firstTextAt: 3000, completed: true, endKind: 'generationComplete', endedAt: 3000 }]);
+    expect(h.turns).toEqual([{ seq: 1, text: 'A mutex is a lock.', firstTextAt: 3000, completed: true, endKind: 'generationComplete', endedAt: 3000, call: true }]);
     expect(respond).not.toHaveBeenCalled();
     h.s.stop();
   });
@@ -672,6 +672,7 @@ describe('LiveRouterSession tool mode (gemini-4-live)', () => {
     h.text(0, ' tail');
     h.call(0, show('ignored too'));
     expect(h.turns).toMatchObject([{ seq: 1, text: 'hard', completed: true }]);
+    expect(h.turns[0].call).toBeUndefined();   // speech is not a tool call
     expect(h.logs.filter((l) => l.startsWith('[Router] spoke in tool mode'))).toEqual(['[Router] spoke in tool mode seq=1']);
     expect(h.logs.some((l) => l.includes('secret'))).toBe(false);
     h.sc(0, { turnComplete: true });

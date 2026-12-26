@@ -30,7 +30,7 @@ export function readRouterModel(raw: string | undefined): { model: string; sourc
 }
 
 export type RouterEndKind = 'generationComplete' | 'turnComplete' | 'interrupted' | 'closed';
-export interface RouterTurnEvent { seq: number; text: string; firstTextAt: number; completed: boolean; endKind?: RouterEndKind; endedAt?: number; afterComplete?: boolean }
+export interface RouterTurnEvent { seq: number; text: string; firstTextAt: number; completed: boolean; endKind?: RouterEndKind; endedAt?: number; afterComplete?: boolean; call?: true }
 export interface RouterSessionOpts { getApiKey: () => string | undefined; getContext: () => string; connectFn?: LiveConnectFn; model?: string; log?: (line: string) => void; now?: () => number; shasOk?: boolean }
 
 // The ear's constants (GeminiLiveRouter.ts 197-210), spec 4.1.
@@ -328,7 +328,7 @@ export class LiveRouterSession extends EventEmitter {
       const t = calls.length === 1 && calls[0]?.name === 'show_answer' ? calls[0].args?.text : undefined;
       for (const c of calls) if (c?.id) this.emittedCalls.add(c.id);
       this.turnsOnSession++;
-      this.emitToolTurn(typeof t === 'string' && t.trim() ? t : 'hard');
+      this.emitToolTurn(typeof t === 'string' && t.trim() ? t : 'hard', true);
       if (this.turnsOnSession >= ROTATE_TURNS) this.rotateDue ??= 'count';
       this.rotate();
     }
@@ -343,9 +343,9 @@ export class LiveRouterSession extends EventEmitter {
   }
 
   /** A tool call arrives whole, so its turn is one completed event. */
-  private emitToolTurn(text: string): void {
+  private emitToolTurn(text: string, call = false): void {
     const at = this.now();
-    this.emit('turn', { seq: ++this.seq, text, firstTextAt: at, completed: true, endKind: 'generationComplete', endedAt: at } as RouterTurnEvent);
+    this.emit('turn', { seq: ++this.seq, text, firstTextAt: at, completed: true, endKind: 'generationComplete', endedAt: at, ...(call ? { call: true } : {}) } as RouterTurnEvent);
   }
 
   /** Make-before-break: the live session keeps feeding and listening until the new one takes over; `up` never changes. */

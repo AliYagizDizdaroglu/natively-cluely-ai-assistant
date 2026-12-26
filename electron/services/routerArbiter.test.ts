@@ -1043,3 +1043,29 @@ describe('RouterArbiter with a real gemini-4-live session (tool mode)', () => {
     expect(LIVE_LABEL).toBe('gemini-3.8-live');
   });
 });
+
+describe('RouterArbiter.spareCallAt: a tool call no answer has taken', () => {
+  const call = (seq: number, F: number, extra: Partial<RouterTurnIn> = {}) => rt(seq, 'hard', F, { ...done(F), call: true, ...extra });
+  it('a call on an open, undispatched turn, and still after that turn closed', () => {
+    const h = boot();
+    h.go(Q); h.a.routerTurn(call(1, Q));
+    expect(h.a.spareCallAt(Q - 500)).toBe(Q);
+    h.a.turnClosed(1, Q + 100);
+    expect(h.a.spareCallAt(Q - 500)).toBe(Q);
+  });
+  it('not one from before `since`, not a turn without a call (speech)', () => {
+    const h = boot();
+    h.go(Q); h.a.routerTurn(call(1, Q)); h.a.routerTurn(rt(2, 'hard', Q + 1, done(Q + 1)));
+    expect(h.a.spareCallAt(Q + 1)).toBeNull();
+  });
+  it('not a call that belongs to a dispatched turn, and nothing for speech that ended before the last dispatch', () => {
+    const h = boot();
+    dispatch(h);
+    h.go(Q + 500); h.a.routerTurn(call(1, Q + 500));
+    expect(h.a.spareCallAt(Q + 100)).toBeNull();
+    h.a.turnClosed(1, Q + 600);
+    h.go(Q + 20_000); h.a.routerTurn(call(2, Q + 20_000));
+    expect(h.a.spareCallAt(Q - 500)).toBeNull();
+    expect(h.a.spareCallAt(Q + 19_000)).toBe(Q + 20_000);
+  });
+});

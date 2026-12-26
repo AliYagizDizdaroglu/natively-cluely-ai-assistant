@@ -278,7 +278,7 @@ import { resolveSttProvider } from './services/sttProviderOverride'
 import { createEnergyVad, EnergyVad } from './audio/energyVad'
 import { createEmbedPrefetch } from './services/embedPrefetch'
 import { createInterviewerTurn, turnConstantsFromEnv, turnReviveEnabled, describeTurnReviveAtStartup, InterviewerTurn, TurnDecision } from './services/interviewerTurn'
-import { pickTurnDetection, turnDispatchInput, isLateFinalChip, dropsAsLiveFragment, isTurnFinalsExempt } from './services/turnDispatch'
+import { pickTurnDetection, turnDispatchInput, isLateFinalChip, dropsAsLiveFragment, isTurnFinalsExempt, shortQuestionVote } from './services/turnDispatch'
 import { createAnswerQueue, type AnswerQueue } from './services/answerQueue'
 import {
   turnSealEnabled, turnRescueEnabled, turnFollowEnabled, describeTurnFollowAtStartup, lateEchoParaphraseEnabled, describeLateEchoParaphraseAtStartup, answerQueueEnabled, answerStallMs, answerStartStallMs,
@@ -2355,7 +2355,9 @@ export class AppState {
     if (isTurnFinalsExempt(d) && isFragment(d.question) && d.source === 'live' && !d.followUp) {
       console.log(`[Main] dispatch: fragment exempt source=live reason=turn-finals words=${d.question.trim().split(/\s+/).filter(Boolean).length}`);
     }
-    if (dropsAsLiveFragment(d)) {
+    const vote = d.source === 'live' && isFragment(d.question) && shortQuestionVote({ env: process.env.NATIVELY_SHORT_Q_VOTE, speaking: this.interviewerVad?.speaking() === true, voiceOffAt: this.lastVoiceOffAt, now: Date.now(), spareCallAt: (since) => this.routerArbiter.spareCallAt(since) });
+    if (vote && dropsAsLiveFragment(d) && !dropsAsLiveFragment(d, vote)) console.log(`[Main] dispatch: fragment kept source=live reason=second-vote words=${d.question.trim().split(/\s+/).filter(Boolean).length}`);
+    if (dropsAsLiveFragment(d, vote)) {
       const anchorLog = JSON.stringify((d.anchor ?? d.question).slice(0, 80));
       console.log(`[Main] dispatch: drop source=live anchor=${anchorLog} verdict=fragment question=${JSON.stringify(d.question)}`);
       return;
