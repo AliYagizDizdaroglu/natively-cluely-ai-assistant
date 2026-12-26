@@ -55,7 +55,7 @@ describe('main.ts Version 2: each hook', () => {
         expect(src).toContain("if (!segment.isFinal && speaker === 'interviewer' && segment.text.trim()) this.spotter?.words(Date.now());");
     });
     it('a joined final: the turn id is synced first, then final, then the tick', () => {
-        const at = src.indexOf('this.turn.final(segment.text, at, prov)');
+        const at = src.indexOf('this.turn.final(segment.text, at, prov, segment.continues)');
         const block = src.slice(at, src.indexOf("speaker === 'user' && this.liveMode", at));
         before(block, 'if (this.spotter) {', 'this.syncTurnIdentity();');
         before(block, 'this.syncTurnIdentity();', 'this.spotter?.final(id, segment.text, at);');
@@ -279,7 +279,7 @@ describe('main.ts Version 2 step 2: follower turns', () => {
         expect(d).toContain('}, d.replacesTurn);');
     });
     it('a follower is marked on its final, so Groq is not asked', () => {
-        const at = src.indexOf('this.turn.final(segment.text, at, prov)');
+        const at = src.indexOf('this.turn.final(segment.text, at, prov, segment.continues)');
         const block = src.slice(at, src.indexOf("speaker === 'user' && this.liveMode", at));
         before(block, 'this.spotter?.final(id, segment.text, at);', "if (this.turn.snapshot().follows) this.spotter?.marked(id!, 'follow', at);");
     });

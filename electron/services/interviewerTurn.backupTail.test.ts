@@ -30,7 +30,10 @@ describe('a late tail from the backup', () => {
     it('an ordinary Deepgram final of the same shape is unchanged', () => {
         expect(play(true, false)).toEqual([head, tail]);
     });
-    it('known limit: with NATIVELY_TURN_FOLLOW=0 the tail of a sealed question goes alone', () => {
-        expect(play(false, true)).toEqual([head, tail]);
+    it('Version 1 (no follower rule) answers it with its head too', () => {
+        expect(play(false, true)).toEqual([head, `${head} ${tail}`]);
+    });
+    it('Version 1, an ordinary Deepgram final of the same shape is unchanged', () => {
+        expect(play(false, false)).toEqual([head, tail]);
     });
 });

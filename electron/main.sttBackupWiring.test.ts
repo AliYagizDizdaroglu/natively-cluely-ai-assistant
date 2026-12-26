@@ -87,4 +87,14 @@ describe('main.ts: after the review', () => {
     it('a tail of the backup is marked as a continuation for the turn', () => {
         expect(src).toContain('this.turn.final(segment.text, at, prov, segment.continues)');
     });
+    it('Version 2: an assumed stop and the voice that resumes reach the backup, as they reach Deepgram', () => {
+        expect(between('private onAssumedStop(', '\n  }')).toContain('this.sttBackup?.voice(false, at);');
+        expect(between('private onSpotterResume(', '\n  }')).toContain('this.sttBackup?.voice(true, at);');
+    });
+    it('Version 2: the backup gets the detector edge even when the spotter keeps it from the turn machine', () => {
+        const body = between('private onInterviewerAudio', 'private turnTick');
+        const at = body.indexOf('this.sttBackup?.voice(u.speaking, u.at);');
+        expect(at).toBeGreaterThan(-1);
+        expect(body.indexOf('if (!this.spotVoice(u.speaking, u.at)) return;')).toBeGreaterThan(at);
+    });
 });

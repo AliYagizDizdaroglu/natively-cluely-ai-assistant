@@ -8,6 +8,8 @@ import { pickTurnDetection, turnDispatchInput } from './turnDispatch';
 import { followerDispatch, followerAsksNothing } from './follower';
 import { answerStart, commitAnswer, commitSupersede, type CommitDeps, type CommitDetection } from './turnFeed';
 import { createAnswerQueue } from './answerQueue';
+import { SttBackup, type BackupSegment, type Takeover } from '../audio/sttBackup';
+import { EventEmitter } from 'node:events';
 import { applyLiveQuestion, type AnswerMessage } from '../../src/lib/answerMessages';
 import type { DetectionResponse } from '../llm/prompts/questionDetection';
 
@@ -21,7 +23,7 @@ afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 type Intent = 'verbal' | 'coding' | 'behavioral';
 interface Input extends CommitDetection { question: string; intent: Intent; source: 'live' | 'whisper'; anchor?: string; verdict: ReconcileVerdict; turnDispatch?: true; standIn?: true; liveText?: string; follower?: true; replacesTurn?: number }
 
-function app(o: { queue?: boolean } = {}) {
+function app(o: { queue?: boolean; backup?: boolean } = {}) {
     const logs: string[] = [];
     const log = (l: string) => { logs.push(l); };
     const turn = createInterviewerTurn(undefined, readsFinished, { revive: true, seal: true, rescue: true, split: () => spotter !== null });
@@ -60,8 +62,8 @@ function app(o: { queue?: boolean } = {}) {
         askGroq: (text) => new Promise((resolve) => { asked.push({ text, answer: async (r) => { resolve(r); await vi.advanceTimersByTimeAsync(0); } }); }),
         noEasyAnswer: (id) => { noEasy.push(id); },
         reopen: () => {},
-        assumeStop: (at: number) => { finalizes.push(Date.now()); turn.speech(false, at); queueMicrotask(tick); },
-        resume: (at: number) => { turn.speech(true, at); queueMicrotask(tick); },
+        assumeStop: (at: number) => { finalizes.push(Date.now()); backup?.voice(false, at); turn.speech(false, at); queueMicrotask(tick); },
+        resume: (at: number) => { backup?.voice(true, at); turn.speech(true, at); queueMicrotask(tick); },
         log,
     });
     /** main's applyPipeline: a session event follows the switch (the refresh), modelled as arriving at once. */
@@ -173,7 +175,7 @@ function app(o: { queue?: boolean } = {}) {
     }
 
     const wait = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); };
-    const voice = async (active: boolean) => { const at = Date.now(); if (spotter?.voice(active, at) !== false) { turn.speech(active, at); tick(); } await wait(0); };
+    const voice = async (active: boolean) => { const at = Date.now(); backup?.voice(active, at); if (spotter?.voice(active, at) !== false) { turn.speech(active, at); tick(); } await wait(0); };
     /** main's transcript path: an interim, and a final with no voice transition of its own (noise holds the detector at "speaking"). */
     const heard = (text: string, at: number) => {
         if (!spotter) return;
@@ -184,15 +186,40 @@ function app(o: { queue?: boolean } = {}) {
         if (turn.snapshot().follows) spotter.marked(id, 'follow', at);
     };
     const interim = async () => { turn.interim(); spotter?.words(Date.now()); await wait(0); };
-    const final = async (text: string) => {
+    /** main's onTranscript: one handler for Deepgram's finals and the backup's. */
+    const enter = (text: string, continues?: boolean) => {
         const at = Date.now();
         recent.push({ text, at, final: true });
-        turn.final(text, at);
+        turn.final(text, at, undefined, continues);
         heard(text, at);
         detector.onTranscriptFinal({ speaker: 'interviewer', text, timestamp: at, final: true });
         tick();
-        await wait(0);
     };
+    /** A final of Deepgram: the class's own events, then main's gate (createSTTProvider). */
+    const deepgram = (text: string) => {
+        stt.emit('alive', { at: Date.now(), final: true });
+        stt.emit('transcript', { text, isFinal: true });
+        if (backup?.final({ text, isFinal: true, confidence: 1 })) return;
+        enter(text);
+    };
+    const final = async (text: string) => { deepgram(text); await wait(0); };
+    // The Deepgram backup as main wires it, on a stand-in for the class that emits its health events.
+    const stt = new EventEmitter();
+    const takeovers: Takeover[] = [];
+    const statuses: unknown[] = [];
+    const backup = o.backup ? new SttBackup({
+        now: Date.now,
+        setTimer: (fn, ms) => { const h = setTimeout(fn, ms); return () => clearTimeout(h); },
+        deliver: (seg: BackupSegment) => enter(seg.text, seg.continues),
+        onTakeover: (t) => takeovers.push(t),
+        onStatus: (st) => statuses.push(st),
+    }) : null;
+    if (backup) { backup.attach(stt); backup.expect(true); backup.liveUp(true); stt.emit('socket', { open: true }); }
+    /** 4 Live's raw words ('heard'): the session emits them before the call of the same message. */
+    const live4 = async (text: string) => { backup?.heard(text); await wait(0); };
+    /** The class's events for a socket that failed, and for one unanswered voice stop. */
+    const socketDown = () => { stt.emit('lost'); stt.emit('socket', { open: false }); stt.emit('reconnecting'); };
+    const unanswered = async () => { stt.emit('unanswered', { at: Date.now() }); await wait(0); };
     const candidate = async () => { turn.candidateSpoke(Date.now()); tick(); await wait(0); };
     /** A stretch of voice with interim words, then the stop and the final. */
     const say = async (text: string, ms = 1500) => {
@@ -200,12 +227,7 @@ function app(o: { queue?: boolean } = {}) {
         await wait(ms);
         turn.interim(); spotter?.words(Date.now());
         await voice(false);
-        const at = Date.now();
-        recent.push({ text, at, final: true });
-        turn.final(text, at);
-        heard(text, at);
-        detector.onTranscriptFinal({ speaker: 'interviewer', text, timestamp: at, final: true });
-        tick();
+        deepgram(text);
         await wait(0);
     };
     /** main's answer failure: the engine's end handler. */
@@ -221,7 +243,7 @@ function app(o: { queue?: boolean } = {}) {
     };
     const setVersion = (v: 1 | 2) => { version = v; apply(); };
     return {
-        say, voice, interim, fail, noEasy, final, candidate, finalizes, dispatchedAt, wait, call4, report31, setVersion, committed, asked, logs, running, queue,
+        live4, socketDown, unanswered, takeovers, statuses, say, voice, interim, fail, noEasy, final, candidate, finalizes, dispatchedAt, wait, call4, report31, setVersion, committed, asked, logs, running, queue,
         rows: () => rows,
         texts: () => committed.map((c) => c.question),
         groq: () => detectorGroq,
@@ -765,4 +787,170 @@ describe('Version 2: a follow-up is answered when in doubt', () => {
         await a.wait(6000);
         expect(a.committed).toHaveLength(1);
     });
+});
+
+/**
+ * The Deepgram backup inside Version 2 (and Version 1 of the same build): the real SttBackup feeds the same turn machine and
+ * spotter. Times are from the lab: 4 Live's message ~1.1 s after the voice stop, the class's unanswered stop ~3 s after it.
+ */
+describe('the Deepgram backup in Version 2', () => {
+    const boot = (v: 1 | 2 = 2) => { const a = app({ backup: true }); a.setVersion(v); return a; };
+    type App = ReturnType<typeof boot>;
+    /** The interviewer speaks and stops; Deepgram says nothing. */
+    const speak = async (a: App, ms = 2000) => { await a.voice(true); await a.wait(ms); await a.voice(false); };
+    /** One 4 Live message: its words, then its call. */
+    const message = async (a: App, text: string, kind: 'question' | 'no' = 'question') => { await a.live4(text); await a.call4(kind, kind === 'question' ? 'behavioral' : undefined); };
+
+    it('socket down: the words are in before the call of the same message is acted on; one answer, the whole question', async () => {
+        const a = boot(); a.socketDown();
+        await speak(a);
+        await a.wait(1100);
+        await message(a, TOPIC);
+        expect(a.lines('[Spot] call=question')).toEqual(['[Spot] call=question id=1:c1 turn=1 afterStopMs=- used=yes why=no-stop']);
+        await a.wait(15_000);
+        expect(a.texts()).toEqual([TOPIC]);
+        expect(a.asked).toHaveLength(0);
+    });
+
+    it('socket down, 4 Live says "no": the words enter, nothing is answered', async () => {
+        const a = boot(); a.socketDown();
+        await speak(a);
+        await a.wait(1100);
+        await message(a, 'So that is how the team is organised.', 'no');
+        await a.wait(15_000);
+        expect(a.committed).toHaveLength(0);
+        expect(a.asked).toHaveLength(0);
+    });
+
+    it('open but silent: the call comes 2 s before the words; nothing goes out until they are in, then the whole question once', async () => {
+        const a = boot();
+        await speak(a);
+        await a.wait(1100);
+        await message(a, TOPIC);
+        await a.wait(1800);
+        expect(a.committed).toHaveLength(0);
+        await a.unanswered();
+        await a.wait(15_000);
+        expect(a.texts()).toEqual([TOPIC]);
+        expect(a.takeovers).toHaveLength(1);
+        expect(a.asked).toHaveLength(0);
+    });
+
+    it("open but silent, and 3.1 reports it in other words before the words are in: one answer, 4 Live's words", async () => {
+        const a = boot();
+        await speak(a);
+        await a.wait(1100);
+        await message(a, TOPIC);
+        await a.wait(400);
+        await a.report31('What are your thoughts on regularisation?');
+        expect(a.committed).toHaveLength(0);
+        await a.wait(1400);
+        await a.unanswered();
+        await a.wait(15_000);
+        expect(a.texts()).toEqual([TOPIC]);
+    });
+
+    it('a call whose words never come: nothing is dispatched, no empty question', async () => {
+        const a = boot();
+        await speak(a);
+        await a.wait(1100);
+        await a.call4('question');
+        await a.wait(30_000);
+        expect(a.committed).toHaveLength(0);
+    });
+
+    it("noise (our detector never stops) and a silent socket: the assumed stop lets the words in, one answer", async () => {
+        const a = boot();
+        await a.voice(true);
+        await a.wait(3000);
+        await message(a, TOPIC);
+        expect(a.lines('[Spot] assumed-stop')).toHaveLength(1);
+        await a.wait(3000);
+        await a.unanswered();
+        await a.wait(15_000);
+        expect(a.texts()).toEqual([TOPIC]);
+    });
+
+    it('noise and a socket that is down: one answer', async () => {
+        const a = boot(); a.socketDown();
+        await a.voice(true);
+        await a.wait(3000);
+        await message(a, TOPIC);
+        await a.wait(15_000);
+        expect(a.texts()).toEqual([TOPIC]);
+    });
+
+    it('noise and a socket that is down: the next question is answered too', async () => {
+        const a = boot(); a.socketDown();
+        await a.voice(true);
+        await a.wait(3000);
+        await message(a, TOPIC);
+        await a.wait(20_000);
+        await message(a, 'Walk me through a zero downtime schema migration.');
+        await a.wait(20_000);
+        expect(a.texts()).toEqual([TOPIC, 'Walk me through a zero downtime schema migration.']);
+    });
+
+    const HEAD = 'How would you design a rate limiter for a public API?';
+    const TAIL = 'and how would you handle bursts from one customer?';
+
+    it('broke mid-question, the words before the dispatch: one answer with head and tail', async () => {
+        const a = boot();
+        await a.voice(true); await a.wait(1500); await a.final(HEAD); await a.wait(500);
+        a.socketDown();
+        await a.wait(500); await a.voice(false); await a.wait(1100);
+        await message(a, `${HEAD} ${TAIL}`);
+        await a.wait(15_000);
+        expect(a.texts()).toEqual([`${HEAD} ${TAIL}`]);
+    });
+
+    for (const v of [2, 1] as const) {
+        it(`Version ${v}: a tail after the head was answered goes out with its head, and replaces nothing`, async () => {
+            const a = boot(v);
+            await a.voice(true); await a.wait(1500); await a.final(HEAD); await a.wait(500); await a.voice(false);
+            await a.wait(1100);
+            await a.live4(`${HEAD} ${TAIL}`);
+            if (v === 2) await a.call4('question');
+            await a.wait(1900);
+            expect(a.texts()).toEqual([HEAD]);
+            await a.unanswered();
+            await a.wait(15_000);
+            expect(a.texts()).toEqual([HEAD, `${HEAD} ${TAIL}`]);
+            expect(a.committed.map((c) => c.replace)).toEqual([false, false]);
+        });
+    }
+
+    for (const v of [2, 1] as const) {
+        it(`Version ${v}, Deepgram healthy: the same commits at the same times as with no backup`, async () => {
+            const run = async (backup: boolean) => {
+                vi.setSystemTime(1_000_000);
+                const a = app({ backup }); a.setVersion(v);
+                const say = async (dg: string, heard4: string, kind: 'question' | 'no') => {
+                    await a.voice(true); await a.wait(1500); await a.interim(); await a.voice(false);
+                    await a.wait(300); await a.final(dg);
+                    await a.wait(800);
+                    await a.live4(heard4);
+                    if (v === 2) await a.call4(kind);
+                    await a.wait(12_000);
+                };
+                await say(HEAD, `${HEAD} More words.`, 'question');
+                await say(TOPIC, 'Right now your own thoughts on regularization please', 'question');
+                await say('So that is how the team is organised.', 'So that is how the team is organised', 'no');
+                // Noise: the detector never stops; Deepgram still answers the Finalize of the assumed stop.
+                await a.voice(true); await a.wait(3000); await a.final('Explain how consistent hashing works.');
+                await a.wait(800);
+                await a.live4('Explain how consistent hashing works');
+                if (v === 2) await a.call4('question');
+                await a.wait(200); await a.final('Thank you.');
+                await a.wait(20_000);
+                await a.voice(false);
+                await a.wait(20_000);
+                return { committed: a.committed, at: a.dispatchedAt.map((t) => t - 1_000_000), asked: a.asked.length, takeovers: a.takeovers.length, statuses: a.statuses.length };
+            };
+            const without = await run(false);
+            const withBackup = await run(true);
+            expect(without.committed.length).toBeGreaterThanOrEqual(v === 2 ? 3 : 2);
+            expect(withBackup).toEqual(without);
+        });
+    }
 });

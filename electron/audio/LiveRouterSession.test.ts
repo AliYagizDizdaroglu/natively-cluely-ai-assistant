@@ -1071,6 +1071,20 @@ describe('LiveRouterSession: what 4 Live heard (the Deepgram backup)', () => {
     expect(h.logs.join('\n')).not.toContain('the raw words');
   });
 
+  it('Version 2: the raw words go out before the spot event of the same message, and before its answer event', async () => {
+    const h = harness({ model: ROUTER4_MODEL });
+    const order: string[] = [];
+    const s = new LiveRouterSession({ ...(h.s as any).opts, spot: { logAdvice: () => {} } });
+    s.on('heard', () => order.push('heard'));
+    s.on('spot', () => order.push('spot'));
+    s.on('turn', () => order.push('turn'));
+    await s.start();
+    h.up(0);
+    h.cb(0).onmessage(msg);
+    expect(order).toEqual(['heard', 'spot', 'turn']);
+    s.stop();
+  });
+
   it('3.8 (fragments, unmeasured) emits none', async () => {
     const { h, order } = await heardOf(undefined);
     h.cb(0).onmessage({ serverContent: { inputTranscription: { text: 'frag' } } });

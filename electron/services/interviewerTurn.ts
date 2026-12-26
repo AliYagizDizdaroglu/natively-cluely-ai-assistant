@@ -529,8 +529,8 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
         final(text: string, at: number, prov?: FinalProvenance, continues?: boolean): 'absorbed' | 'joined' {
             reopenIfStale(at);
             if (text.trim()) wordsSinceDispatch = true;   // D1: an absorbed late final counts too
-            // Version 2: never a replacement. One already pending (the version changed under it) goes out as it would have.
-            const leader: OpenTurn | null = opts.split?.() && turn?.dispatched && !turn.pendingAfterDispatch && (continues || !sealed(turn)) ? turn : null;
+            // Version 2: never a replacement, and in either version the backup's tail follows its head. One already pending (the version changed under it) goes out as it would have.
+            const leader: OpenTurn | null = (continues || opts.split?.()) && turn?.dispatched && !turn.pendingAfterDispatch && (continues || !sealed(turn)) ? turn : null;
             const follows = leader ? { turn: leader.lead?.turn ?? leader.id, text: leader.dispatched!.text, joined: leader.lead?.joined ?? false, fromLive: leader.dispatched!.fromLive === true, part: leader.dispatched!.part, ...(continues ? { continues: true } : {}) } : undefined;
             if (leader) sealClose(leader, at, true);
             else if (sealed(turn)) sealClose(turn, at);   // R7: a complete question never absorbs a later utterance

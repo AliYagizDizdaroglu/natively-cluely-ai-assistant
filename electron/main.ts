@@ -1214,12 +1214,14 @@ export class AppState {
   private onAssumedStop(at: number): void {
     this.lastVoiceOffAt = at;
     this.googleSTT?.notifyVoice?.(false);
+    this.sttBackup?.voice(false, at);   // else 4 Live's words wait for a stop a stuck detector never reports
     this.turn.speech(false, at);
     queueMicrotask(() => this.turnTick());   // after the spotter's mark, and outside a running turnTick
   }
 
   private onSpotterResume(at: number): void {
     this.googleSTT?.notifyVoice?.(true);   // the next stop flushes again
+    this.sttBackup?.voice(true, at);
     this.turn.speech(true, at);
     queueMicrotask(() => this.turnTick());
   }
