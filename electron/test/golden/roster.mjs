@@ -27,6 +27,7 @@ import { SCENARIO50 } from './scenario50.questions.mjs';
 import { HOLDOUT40 } from './holdout40.questions.mjs';
 import { LIVE40 } from './live40.questions.mjs';
 import { SMALLTALK25 } from './smalltalk25.questions.mjs';
+import { STRESS60 } from './stress60.questions.mjs';
 
 const ROSTERS = {
     interview60: { items: INTERVIEW60, ttsLocal: 'interview60-tts-local', ttsGemini: 'interview60-tts', wav: 'interview60.wav' },
@@ -37,6 +38,8 @@ const ROSTERS = {
     live40: { items: LIVE40, ttsLocal: 'live40-tts-local', ttsGemini: 'live40-tts', wav: 'live40.wav', noRender: true },
     // smalltalk25 is rendered once in natively-lab/sp/smalltalk and copied in (smalltalk25.clips.mjs), like live40.
     smalltalk25: { items: SMALLTALK25, ttsLocal: 'smalltalk25-tts-local', ttsGemini: 'smalltalk25-tts', wav: 'smalltalk25.wav', noRender: true },
+    // stress60 (2026-12-22): built whole, clips and wav, by natively-lab/sp/night-1223/gen-stress.mjs (its noise is in the wav only).
+    stress60: { items: STRESS60, ttsLocal: 'stress60-tts-local', ttsGemini: 'stress60-tts', wav: 'stress60.wav', noRender: true },
 };
 
 // Blank counts as unset. `NATIVELY_ROSTER=` is how a shell or a scheduled task
