@@ -108,3 +108,10 @@ describe('a queued follower merged into the next one', () => {
         expect(summary.answers).toBe(2);
     });
 });
+
+describe('a follower whose speech the voice detector missed', () => {
+    const turn = (follows: boolean, stop: number, final: number) => ({ snapshot: () => ({ id: 7, speaking: false, follows }), speechEnd: () => ({ at: stop, src: 'vad' as const }), finalAt: () => final }) as any;
+    it('does not count from its leader\'s old stop', () => expect(decisionTimes(turn(true, 1_000, 9_700), 7, null)).toEqual({ voiceStoppedAt: null, finalAt: 9_700 }));
+    it('a late tail of the same speech keeps its time', () => expect(decisionTimes(turn(true, 1_000, 2_500), 7, null).voiceStoppedAt).toBe(1_000));
+    it('an ordinary question with a slow final keeps its time', () => expect(decisionTimes(turn(false, 1_000, 9_700), 7, null).voiceStoppedAt).toBe(1_000));
+});

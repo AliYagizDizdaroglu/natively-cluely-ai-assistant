@@ -593,7 +593,7 @@ export class AppState {
 
     // Per-call timings: times only, never text. Built only with the switch on.
     if (callTimingsEnabled()) {
-      this.callTimings = createCallTimings({ dir: callTimingsDir(), now: Date.now, setup: () => readSwitches(process.env) })
+      this.callTimings = createCallTimings({ dir: callTimingsDir(), now: Date.now, setup: () => ({ ...readSwitches(process.env), pipelineVersion: String(this.pipeline.version) }) })
       setActiveCallTimings(this.callTimings)
     }
 

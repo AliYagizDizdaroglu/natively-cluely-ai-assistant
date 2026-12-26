@@ -65,7 +65,10 @@ export function decisionTimes(turn: Pick<InterviewerTurn, 'snapshot' | 'speechEn
     const snap = turn.snapshot();
     if (snap.id !== turnId) return { voiceStoppedAt: null, finalAt: null };
     const end = snap.speaking ? null : turn.speechEnd();
-    return { voiceStoppedAt: end?.src === 'vad' && end.at !== assumedStopAt ? end.at : null, finalAt: turn.finalAt() };
+    const finalAt = turn.finalAt();
+    // A follower whose own speech the VAD missed still holds its leader's stop; words more than 3 s later are not the tail of that speech (slowest Deepgram reply in 14 flights: 1.84 s).
+    const leaders = !!snap.follows && end !== null && finalAt !== null && finalAt - end.at > 3000;
+    return { voiceStoppedAt: end?.src === 'vad' && end.at !== assumedStopAt && !leaders ? end.at : null, finalAt };
 }
 
 /** null when either end is missing or the difference is impossible (negative): never guessed. */
