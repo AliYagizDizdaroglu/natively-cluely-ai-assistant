@@ -278,7 +278,7 @@ import { reconcileLiveQuestion, reconcileWindowMs } from './services/questionRec
 import { createLiveHold } from './services/liveHold'
 import { isFragment, looksFragmentary } from './services/questionShape'
 import { isSmallTalk } from './services/smallTalk'
-import { followerDispatch } from './services/follower'
+import { followerDispatch, followerAsksNothing } from './services/follower'
 import { resolveSttProvider } from './services/sttProviderOverride'
 import { createEnergyVad, EnergyVad } from './audio/energyVad'
 import { createInterviewerTurn, turnConstantsFromEnv, turnReviveEnabled, describeTurnReviveAtStartup, InterviewerTurn, TurnDecision } from './services/interviewerTurn'
@@ -1072,6 +1072,7 @@ export class AppState {
   private turnTimer: NodeJS.Timeout | null = null;
   private turnDetection: DetectionInput | null = null;
   private sentType: { turn: number; intent: DetectionInput['intent'] } | null = null;   // Version 2: the type a follower takes over
+  private answeredTurn: number | null = null;   // Version 2: the last turn an answer was committed for
   private turnDedupId: number | undefined;
   /** D2: finals the turn machine absorbed as the tail of an answered turn; their own whisper chips are dropped for isLateFinalChip's window. */
   private absorbedFinals: { text: string; at: number }[] = [];
@@ -1301,6 +1302,8 @@ export class AppState {
           detected: this.turnDetection?.intent,
           now: Date.now(), log: (line) => console.log(line),
         }) === 'skip') return;
+        // A retry for a turn that was never answered (dropped) faces the normal duplicate check: it is not answered again.
+        if (d.follows && followerAsksNothing(d.follows.own) && this.answeredTurn !== d.follows.turn) delete input.follower;
         if (input.turnId != null) this.sentType = { turn: input.turnId, intent: input.intent };
         this.liveRouter?.noteInterviewerQuestion();   // the answered question is no longer the topic (an answer commit reopens the follow-up window)
         if (d.live.length === 0 && !d.follows) this.liveRouter?.noteDetectorOnlyQuestion();   // stuck-Live watchdog: Live did not claim this turn
@@ -1414,6 +1417,7 @@ export class AppState {
     if (this.turnTimer) { clearTimeout(this.turnTimer); this.turnTimer = null; }
     this.turn.reset();
     this.sentType = null;
+    this.answeredTurn = null;
     // R22: queued answers die with the turn state (meeting end, Live mode off or away from auto all come through here); each un-marks its question.
     this.answerQueue?.clear('reset');
     this.turnDetection = null;
@@ -2664,6 +2668,7 @@ export class AppState {
     // answer — mark first so a duplicate arriving during generation is dropped
     this.turnDedupId = verdict.id;
     this.chipDeduper.markAnswered(verdict.id);
+    if (d.turnDispatch && d.turnId != null) this.answeredTurn = d.turnId;
     // Bundle-2 R22/R23: the commit (live-question broadcast, turn.answered, noteAnswered, routerWiring.answered, answerOutcome.dispatched,
     // answerDetection) runs when the answer queue starts this turn: at once when idle, else when the answer in front of it ends.
     // The mark above stays at submit, so a duplicate is still dropped while its turn waits; a dropped entry un-marks (clear()).
@@ -3191,7 +3196,7 @@ export class AppState {
 
     this.intelligenceManager.on('suggested_answer_end', (turnId: number | null, kind: 'completed' | 'aborted' | 'failed', generationId?: number | null) => {
       // Version 2: before the arbiter, which may put a held failure text on screen (also when it has not decided yet).
-      if (turnId != null && isAnswerFailure(kind, generationId)) this.turn.answerNeverShown(turnId)
+      if (turnId != null && kind !== 'completed') this.turn.answerNeverShown(turnId)   // failed or cut: its text is not an answer on screen
       this.routerWiring.onEnd(turnId, kind)
       // Version 2: a failure reaches the spotter before the queue starts the next turn below.
       if (this.spotter && turnId != null && isAnswerFailure(kind, generationId) && this.routerArbiter.pipelineDecided(turnId)) this.spotter?.answerFailed(turnId, Date.now());

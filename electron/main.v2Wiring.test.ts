@@ -266,6 +266,13 @@ describe('main.ts Version 2 step 2: follower turns', () => {
         expect(dispatch).toContain('this.sentType = { turn: input.turnId, intent: input.intent };');
         expect(dispatch).toContain('if (d.live.length === 0 && !d.follows) this.liveRouter?.noteDetectorOnlyQuestion();');
     });
+    it('a retry for a leader that was never answered keeps the duplicate check', () => {
+        const dispatch = between("case 'dispatch': {", "case 'supersede': {");
+        before(dispatch, "}) === 'skip') return;", 'if (d.follows && followerAsksNothing(d.follows.own) && this.answeredTurn !== d.follows.turn) delete input.follower;');
+        before(dispatch, 'delete input.follower;', 'this.dispatchDetection(input);');
+        before(method('private dispatchDetection('), '// answer — mark first', 'if (d.turnDispatch && d.turnId != null) this.answeredTurn = d.turnId;');
+        expect(method('private resetTurn(')).toContain('this.answeredTurn = null;');
+    });
     it('the deduper takes a follower as it is; the queue gets the turn it replaces', () => {
         const d = method('private dispatchDetection(');
         expect(d).toContain('const verdict = d.follower ? this.chipDeduper.admitFollower(candidate) : this.chipDeduper.admit(candidate);');
@@ -292,7 +299,7 @@ describe('main.ts Version 2 step 2: the machine learns when an answer has text o
 describe('main.ts Version 2 step 2: what is no longer on screen', () => {
     it('a failed answer is never shown: before the arbiter hears of the end and whether or not it has decided', () => {
         const end = between("this.intelligenceManager.on('suggested_answer_end'", "this.intelligenceManager.on('refined_answer_token'");
-        before(end, 'if (turnId != null && isAnswerFailure(kind, generationId)) this.turn.answerNeverShown(turnId)', 'this.routerWiring.onEnd(turnId, kind)');
+        before(end, "if (turnId != null && kind !== 'completed') this.turn.answerNeverShown(turnId)", 'this.routerWiring.onEnd(turnId, kind)');
     });
     it('the screen reset reaches the machine', () => {
         expect(method('public forgetShownAnswers(')).toContain('this.turn.forgetShown()');

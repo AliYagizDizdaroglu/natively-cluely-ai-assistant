@@ -163,7 +163,7 @@ export interface InterviewerTurn {
     answerFailed(turnId: number, at: number): void;
     /** Version 2 (R2''): the first of turn `turnId`'s answer text reached the screen. */
     answerShown(turnId: number): void;
-    /** Version 2: turn `turnId`'s answer ended failed: it is never "shown", text already or still to come. */
+    /** Version 2: turn `turnId`'s answer ended other than completed: it is never "shown", text already or still to come. */
     answerNeverShown(turnId: number): void;
     /** Version 2: the screen was emptied (Ctrl+R). */
     forgetShown(): void;
@@ -343,7 +343,8 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
     let answeredText = '';
     // Version 2: turns whose answer has text on screen and has not failed. By id, not on the turn: a leader can be two turns back.
     const shown = new Set<number>();
-    const neverShown = new Set<number>();   // turns whose answer ended failed: the failure text reaching the screen is not an answer
+    const neverShown = new Set<number>();   // turns whose answer failed or was cut: its text reaching the screen is not an answer
+    const committed = new Set<number>();    // turns main started or queued an answer for
     const markDispatch = (at: number): void => { voicedAtDispatch = voicedUpTo(at); wordsSinceDispatch = false; };
 
     /** Closes the open turn `t` at `closedAt` and remembers it (D2). Every close goes through here, tick's and reopenIfStale's. */
@@ -554,11 +555,13 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
         },
 
         answered(turnId: number, at: number): void {
+            committed.add(turnId);
             if (turn && turn.id === turnId) { turn.answeredAt = at; turn.answerDueAt = at; answeredText = turn.dispatched?.text ?? answeredText; }
             else if (lastClosed && lastClosed.id === turnId) { lastClosed.answeredAt = at; lastClosed.answerDueAt = at; answeredText = lastClosed.text; } // a held answer can land after the close
         },
 
         answerDue(turnId: number, at: number): void {
+            committed.add(turnId);
             if (turn && turn.id === turnId) turn.answerDueAt = at;   // main commits in the same tick as the dispatch: the turn is open
         },
 
@@ -566,6 +569,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             if (turn && turn.id === turnId) turn.answerDueAt = null;
             else if (lastClosed && lastClosed.id === turnId) lastClosed.answerDueAt = null;
             shown.delete(turnId);
+            neverShown.add(turnId);
             unansweredAt = at;
         },
 
@@ -786,7 +790,8 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             }
 
             const { text: ownText, fromLive } = textOf(t);
-            const plan = t.follows ? followerPlan(ownText, t.follows.text, shown.has(t.follows.turn), t.follows.fromLive, t.follows.part) : null;
+            const plan = t.follows ? followerPlan(ownText, t.follows.text, shown.has(t.follows.turn), t.follows.fromLive, t.follows.part,
+                neverShown.has(t.follows.turn) || !committed.has(t.follows.turn)) : null;
             const text = plan ? plan.text : ownText;
             const isFinished = finished(t.follows ? `${t.follows.text} ${ownText}` : ownText);   // a short tail is not a lead-in
             // A Live-only text (no finals) never dispatches at the plain gate — only on the unfinished-hold or fail-safe branches below.
@@ -854,6 +859,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             answeredText = '';
             shown.clear();
             neverShown.clear();
+            committed.clear();
         },
 
         speechEnd() {

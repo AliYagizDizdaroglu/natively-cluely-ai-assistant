@@ -5,7 +5,7 @@ import { reconcileLiveQuestion, reconcileWindowMs, type RecentSpeech, type Recon
 import { QuestionDetector } from './QuestionDetector';
 import { createSpotter, type Spotter, type SpotIntent } from './spotter';
 import { pickTurnDetection, turnDispatchInput } from './turnDispatch';
-import { followerDispatch } from './follower';
+import { followerDispatch, followerAsksNothing } from './follower';
 import { answerStart, commitAnswer, commitSupersede, type CommitDeps, type CommitDetection } from './turnFeed';
 import { createAnswerQueue } from './answerQueue';
 import { applyLiveQuestion, type AnswerMessage } from '../../src/lib/answerMessages';
@@ -26,6 +26,7 @@ function app(o: { queue?: boolean } = {}) {
     const log = (l: string) => { logs.push(l); };
     const turn = createInterviewerTurn(undefined, readsFinished, { revive: true, seal: true, rescue: true, split: () => spotter !== null });
     let sentType: { turn: number; intent: Intent } | null = null;
+    let answeredTurn: number | null = null;
     const noEasy: number[] = [];
     const deduper = new ChipDeduper();
     const recent: RecentSpeech[] = [];
@@ -118,6 +119,7 @@ function app(o: { queue?: boolean } = {}) {
         const v = d.follower ? deduper.admitFollower(c) : deduper.admit(c);
         if (!v.admitted) return;
         turnDedupId = v.id; deduper.markAnswered(v.id);
+        if (d.turnDispatch && d.turnId != null) answeredTurn = d.turnId;
         if (d.turnId != null) { turn.answerDue(d.turnId, Date.now()); spotter?.answered(d.turnId, Date.now()); }
         const dedupId = v.id!, id = d.turnId;
         commitAnswer(queue, id, answerStart(deps(), d, dedupId, 'fresh'), () => { deduper.unmarkAnswered(dedupId); if (id != null) { turn.answerFailed(id, Date.now()); spotter?.answerFailed(id, Date.now()); } }, d.replacesTurn);
@@ -146,6 +148,7 @@ function app(o: { queue?: boolean } = {}) {
             const input = turnDispatchInput(base, d, turn.snapshot().id) as Input;
             if (d.kind === 'dispatch' && d.follows && followerDispatch(d.follows, input, { turn, spotter, queue, leaderIntent: sentType?.turn === d.follows.turn ? sentType.intent : undefined, detected: turnDetection?.intent, now: Date.now(), log }) === 'skip') return;
             if (input.turnId != null) sentType = { turn: input.turnId, intent: input.intent };
+            if (d.kind === 'dispatch' && d.follows && followerAsksNothing(d.follows.own) && answeredTurn !== d.follows.turn) delete input.follower;
             spotDispatched(input);
             if (d.kind === 'dispatch' || turnDedupId === undefined) { dispatch(input); return; }
             deduper.extend(turnDedupId, d.text);
@@ -723,5 +726,43 @@ describe('2 to 1 after a silent follower', () => {
         await a.say('What would the load factor be?');
         await a.wait(4000);
         expect(a.texts()).toEqual(['Explain how a hash map handles collisions.', 'Okay. What would the load factor be?']);
+    });
+});
+
+/** Review of Version 1's port (8668a699): four ways a follower still lost a question, here with the spotter in main's order. */
+describe('Version 2: a follow-up is answered when in doubt', () => {
+    const v2 = () => { const a = app(); a.setVersion(2); return a; };
+    const T1 = 'Explain how a hash map handles collisions.';
+
+    it('the same words in the other direction are a new question', async () => {
+        const a = v2();
+        await a.say('Explain how you would migrate from Oracle to Postgres.');
+        await a.wait(4000);
+        await a.say('Explain how you would migrate from Postgres to Oracle.');
+        await a.wait(6000);
+        expect(a.committed).toHaveLength(2);
+    });
+
+    it('the first answer failed, then "Okay.": retried', async () => {
+        const a = v2();
+        await a.say(T1);
+        await a.wait(4000);
+        await a.fail(1);
+        await a.say('Okay.');
+        await a.wait(6000);
+        expect(a.texts()).toEqual([T1, `${T1} Okay.`]);
+    });
+
+    it('the first was dropped as a duplicate, then "Okay.": the answered question is not answered again', async () => {
+        const a = v2();
+        const long = 'Explain how a hash map handles collisions and resizing under heavy load.';
+        await a.say(long);
+        await a.wait(12_000);
+        await a.say(long);
+        await a.wait(4000);
+        expect(a.committed).toHaveLength(1);
+        await a.say('Okay.');
+        await a.wait(6000);
+        expect(a.committed).toHaveLength(1);
     });
 });
