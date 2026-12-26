@@ -204,6 +204,8 @@ export interface InterviewerTurn {
     speechEnd(): { at: number; src: 'vad' | 'final' } | null;
     /** `follows`: present (true) only while the open turn is a follower. */
     snapshot(): { open: boolean; finals: number; live: number; detected: boolean; dispatched: boolean; speaking: boolean; id: number | null; follows?: true };
+    /** The open turn's joined finals — the text a dispatch would send now; '' when it has none. */
+    currentText(): string;
 }
 
 interface OpenTurn {
@@ -846,6 +848,9 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             return { at: turn.lastSpeechAt, src: turn.vadSeen ? 'vad' : 'final' };
         },
 
+        currentText() {
+            return turn ? turn.finals.map((f) => f.text).join(' ') : '';
+        },
         snapshot() {
             if (!turn) return { open: false, finals: 0, live: 0, detected: false, dispatched: false, speaking: false, id: null };
             return {

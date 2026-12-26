@@ -276,6 +276,7 @@ import { isSmallTalk } from './services/smallTalk'
 import { followerDispatch } from './services/follower'
 import { resolveSttProvider } from './services/sttProviderOverride'
 import { createEnergyVad, EnergyVad } from './audio/energyVad'
+import { createEmbedPrefetch } from './services/embedPrefetch'
 import { createInterviewerTurn, turnConstantsFromEnv, turnReviveEnabled, describeTurnReviveAtStartup, InterviewerTurn, TurnDecision } from './services/interviewerTurn'
 import { pickTurnDetection, turnDispatchInput, isLateFinalChip, dropsAsLiveFragment, isTurnFinalsExempt } from './services/turnDispatch'
 import { createAnswerQueue, type AnswerQueue } from './services/answerQueue'
@@ -743,13 +744,9 @@ export class AppState {
         // (OpenAI → Gemini → Ollama → Local bundled model).
         // We await waitForReady() so uploads during boot wait for the pipeline
         // instead of immediately throwing 'not ready'.
+        // Read through the prefetch: a turn's text is embedded when its final arrives.
         const self = this;
-        this.knowledgeOrchestrator.setEmbedFn(async (text: string) => {
-          const pipeline = self.ragManager?.getEmbeddingPipeline();
-          if (!pipeline) throw new Error('RAG pipeline not available');
-          await pipeline.waitForReady();
-          return await pipeline.getEmbedding(text);
-        });
+        this.knowledgeOrchestrator.setEmbedFn((text: string) => this.embedPrefetch.get(text));
         if (typeof this.knowledgeOrchestrator.setEmbedQueryFn === 'function') {
           this.knowledgeOrchestrator.setEmbedQueryFn(async (text: string) => {
             const pipeline = self.ragManager?.getEmbeddingPipeline();
@@ -1052,6 +1049,17 @@ export class AppState {
         typedHoldMaxMs: 60_000,   // above the slowest answer seen (36.6 s); see answerQueue.ts
       })
     : null;
+  /** The knowledge lookup's document embedding, started early on an interviewer final (embedPrefetch.ts). */
+  private readonly embedPrefetch = createEmbedPrefetch({
+    embed: async (text) => {
+      const pipeline = this.ragManager?.getEmbeddingPipeline();
+      if (!pipeline) throw new Error('RAG pipeline not available');
+      await pipeline.waitForReady();
+      return await pipeline.getEmbedding(text);
+    },
+    wanted: () => this.knowledgeOrchestrator?.wouldEmbedQuestion?.() === true,
+    scope: () => this.ragManager?.getEmbeddingPipeline()?.getActiveProviderName() ?? '',
+  });
   private turnTimer: NodeJS.Timeout | null = null;
   private turnDetection: DetectionInput | null = null;
   private sentType: { turn: number; intent: DetectionInput['intent'] } | null = null;   // the last answered turn and its type, for its follower
@@ -1409,6 +1417,7 @@ export class AppState {
             this.absorbedFinals = [...this.absorbedFinals.filter((a) => at - a.at <= 60_000), { text: segment.text, at }];
             console.log(`[Main] turn: late-final absorbed words=${segment.text.trim().split(/\s+/).length} onsetAgeMs=${at - (prov?.onsetAt ?? at)}`);
           }
+          else this.embedPrefetch.prefetch(this.turn.currentText());   // before turnTick, which may dispatch this text
           this.turnTick();
         }
       }
