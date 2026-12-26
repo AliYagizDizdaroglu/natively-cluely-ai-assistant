@@ -83,8 +83,8 @@ describe('wide guards: an answer already on screen', () => {
 });
 
 describe('wide guards in main.ts', () => {
-    it('are on for Version 2 with the wide instruction only', () => {
+    it('are on for Version 2 with either instruction', () => {
         const main = readFileSync(join(__dirname, '..', 'main.ts'), 'utf8');
-        expect(main).toContain("wideGuards: () => this.spotter !== null && process.env.NATIVELY_LIVE4_WIDE !== '0',");
+        expect(main).toContain("wideGuards: () => this.spotter !== null,");
     });
 });

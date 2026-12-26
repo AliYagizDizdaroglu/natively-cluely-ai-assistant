@@ -23,8 +23,8 @@ const ROUTER4_TOOLS = [{ functionDeclarations: [
   { name: 'hand_off', description: 'Gives the question to the expert. Use it for every question that is not easy.' },
 ] }];
 
-// Version 2 (the `spot` option). Default: the wide instruction with the lab's lean tools. NATIVELY_LIVE4_WIDE=0 = the instruction
-// before it, with lab arm b's three tools plus two optional notes on each that nothing acts on.
+// Version 2 (the `spot` option). Default: lab arm b's instruction and three tools, plus two optional notes on each that
+// nothing acts on. NATIVELY_LIVE4_WIDE=1 = the wide instruction with the lab's lean tools: faster on medium questions, weaker answers there.
 export const ROUTER4_V2_INSTRUCTION_SHA256 = '053cf6a6ba6c2390a725fe392c48df3a3a4078969ede1bd0be524be6c4ae18c6';
 export const ROUTER4_V2_WIDE_INSTRUCTION_SHA256 = 'bf1a4e4cd43542498a74829f23bb0e64d3c27b7dab974306d3d0d48871c03aed';
 export const ROUTER4_V2_SHA_OK = sha256(ROUTER4_V2_INSTRUCTION) === ROUTER4_V2_INSTRUCTION_SHA256
@@ -152,7 +152,7 @@ export class LiveRouterSession extends EventEmitter {
   private rotateDue: RotateReason | null = null; // stays set until a swap succeeds, so a failed standby is retried
   // Version 2 only (opts.spot).
   private liveV2 = false;                        // the live session was opened with the Version 2 instruction
-  private wide = true;                           // NATIVELY_LIVE4_WIDE, read by start()
+  private wide = false;                          // NATIVELY_LIVE4_WIDE, read by start()
   private upGen = 0;                             // the generation last reported up, for the `closed` event
   private vad: EnergyVad | null = null;          // our own detector, on the audio as it arrives
   private lastStopAt = -Infinity;
@@ -193,7 +193,7 @@ export class LiveRouterSession extends EventEmitter {
     if (this.model !== ROUTER_MODEL && !this.toolMode) { this.log('[Router] session refused reason=model-mismatch'); return; }
     if (!this.shasOk) { this.log('[Router] session refused reason=sha-mismatch'); return; }
     if (this.opts.spot && !this.toolMode) { this.log('[Router] session refused reason=spot-needs-tool-mode'); return; }
-    this.wide = process.env.NATIVELY_LIVE4_WIDE !== '0';
+    this.wide = process.env.NATIVELY_LIVE4_WIDE === '1';
     this.stopping = false; this.reconnectAttempts = 0; this.inSlowRetry = false; this.quotaCloses = 0;
     // I7: the summary is read ONCE per meeting, before the first connect. The knowledge cache may not be filled yet at
     // meeting start, so an empty read is retried up to 3 times, 1 s apart, BEFORE connecting. The sha then stays fixed

@@ -72,8 +72,7 @@ describe('Version 2 instruction and tools', () => {
     expect(createHash('sha256').update(ROUTER4_V2_INSTRUCTION).digest('hex')).toBe(ROUTER4_V2_INSTRUCTION_SHA256);
   });
 
-  it('NATIVELY_LIVE4_WIDE=0 sends it with three tools; status and relation are optional on all of them', async () => {
-    process.env.NATIVELY_LIVE4_WIDE = '0';
+  it('the default sends it with three tools; status and relation are optional on all of them', async () => {
     const h = await started();
     expect(h.system(0)).toBe(ROUTER4_V2_INSTRUCTION);
     const config = h.conns[0].params.config;
@@ -115,7 +114,7 @@ const WIDE_TOOLS = [{ functionDeclarations: [
   { name: 'not_a_question', description: 'Use it when what you heard is not a question or a task for the candidate.' },
 ] }];
 
-describe('Version 2 wide instruction (default)', () => {
+describe('Version 2 wide instruction (NATIVELY_LIVE4_WIDE=1)', () => {
   const connect = (h: { logs: string[] }) => h.logs.filter((l) => l.startsWith('[Router] session connect'));
 
   it('is the lab bytes, with its own checksum', () => {
@@ -125,6 +124,7 @@ describe('Version 2 wide instruction (default)', () => {
   });
 
   it('is what a Version 2 session sends, with the lab tools byte for byte', async () => {
+    process.env.NATIVELY_LIVE4_WIDE = '1';
     const h = await started();
     expect(h.system(0)).toBe(ROUTER4_V2_WIDE_INSTRUCTION);
     expect(JSON.stringify(h.conns[0].params.config.tools)).toBe(JSON.stringify(WIDE_TOOLS));
@@ -141,9 +141,8 @@ describe('Version 2 wide instruction (default)', () => {
   });
 
   it('the variable is read at the start of the session, not on each new socket', async () => {
-    process.env.NATIVELY_LIVE4_WIDE = '0';
     const h = await started();
-    delete process.env.NATIVELY_LIVE4_WIDE;
+    process.env.NATIVELY_LIVE4_WIDE = '1';
     h.s.refresh('silent'); await flush();
     expect(h.system(1)).toBe(ROUTER4_V2_INSTRUCTION);
     h.s.stop();
@@ -153,6 +152,7 @@ describe('Version 2 wide instruction (default)', () => {
   });
 
   it('its calls: show_answer has no type, hand_off keeps its category, a bare "no" is a no; advice is "-"', async () => {
+    process.env.NATIVELY_LIVE4_WIDE = '1';
     const h = await started();
     const answer = Array.from({ length: 80 }, (_, i) => `w${i}`).join(' ');
     h.clock.t = 2000; h.call(0, { id: 'a', name: 'show_answer', args: { text: answer } });
@@ -892,7 +892,7 @@ describe('refresh by reason', () => {
     h.call(0, no('old'));
     expect([h.spots.length, h.turns.map((t) => t.text).join()]).toEqual([0, 'hard']); // Version 1: no spotting
     v2 = true; h.s.refresh('version'); await flush();
-    expect(h.system(1)).toBe(ROUTER4_V2_WIDE_INSTRUCTION);
+    expect(h.system(1)).toBe(ROUTER4_V2_INSTRUCTION);
     h.call(0, hand('still-old'));
     expect(h.spots.length).toBe(0);
     h.up(1);
@@ -915,7 +915,7 @@ describe('refresh by reason', () => {
     v2 = true; h.s.refresh('version'); await flush();
     expect(h.conns.length).toBe(3);
     expect(h.conns[1].closed).toBe(1);
-    expect(h.system(2)).toBe(ROUTER4_V2_WIDE_INSTRUCTION);
+    expect(h.system(2)).toBe(ROUTER4_V2_INSTRUCTION);
     h.s.stop();
   });
 
@@ -926,7 +926,7 @@ describe('refresh by reason', () => {
     v2 = true; h.s.refresh('version');
     h.up(0); await flush();
     expect(h.conns.length).toBe(2);
-    expect(h.system(1)).toBe(ROUTER4_V2_WIDE_INSTRUCTION);
+    expect(h.system(1)).toBe(ROUTER4_V2_INSTRUCTION);
     h.s.stop();
   });
 

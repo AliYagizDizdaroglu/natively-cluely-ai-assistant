@@ -31,7 +31,7 @@ export interface ArbiterDeps {
   liveAnswer?(turnId: number, text: string, question?: string): void;   // a Live answer as it was on screen
   liveLabel?: string;                              // the answer source label of a Live answer; LIVE_LABEL when absent
   toolMode?: boolean;                              // gemini-4-live: a router turn that began before the question ended never decides
-  wideGuards?(): boolean;                          // Version 2 with the wide instruction: the two guards in tryDecide
+  wideGuards?(): boolean;                          // Version 2: the two guards in tryDecide
 }
 export const LIVE_LABEL = 'gemini-3.8-live';
 

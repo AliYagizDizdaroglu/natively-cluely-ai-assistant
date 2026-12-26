@@ -11,8 +11,8 @@ export const EXPECTED_INSTRUCTION_SHA12 = 'e29bf3810128';
 // gemini-4-live (NATIVELY_LIVE_ROUTER_MODEL): its own pinned instruction, no block B, no candidate context.
 export const ROUTER4_MODEL = 'gemini-4-live';
 export const EXPECTED_ROUTER4_INSTRUCTION_SHA12 = '65ae7915e70b';
-export const EXPECTED_ROUTER4_V2_INSTRUCTION_SHA12 = 'bf1a4e4cd435';   // NATIVELY_PIPELINE=2
-export const EXPECTED_ROUTER4_V2_NARROW_SHA12 = '053cf6a6ba6c';        // NATIVELY_PIPELINE=2 with NATIVELY_LIVE4_WIDE=0
+export const EXPECTED_ROUTER4_V2_INSTRUCTION_SHA12 = 'bf1a4e4cd435';   // NATIVELY_PIPELINE=2 with NATIVELY_LIVE4_WIDE=1
+export const EXPECTED_ROUTER4_V2_NARROW_SHA12 = '053cf6a6ba6c';        // NATIVELY_PIPELINE=2 (the default)
 export const EAR_DEFAULT = 'gemini-3.1-flash-live-preview';
 
 const last = (arr) => (arr.length ? arr[arr.length - 1] : null);
@@ -39,7 +39,7 @@ export function routerPreflight(logSinceStart, env) {
     const four = (env?.NATIVELY_LIVE_ROUTER_MODEL ?? ROUTER4_MODEL) === ROUTER4_MODEL;
     const wantModel = four ? ROUTER4_MODEL : 'gemini-3.8-live';
     const model = field('model');
-    const [wantBlock, wantInstr] = four ? ['-', env?.NATIVELY_PIPELINE === '2' ? (env.NATIVELY_LIVE4_WIDE === '0' ? EXPECTED_ROUTER4_V2_NARROW_SHA12 : EXPECTED_ROUTER4_V2_INSTRUCTION_SHA12) : EXPECTED_ROUTER4_INSTRUCTION_SHA12] : [EXPECTED_BLOCK_SHA12, EXPECTED_INSTRUCTION_SHA12];
+    const [wantBlock, wantInstr] = four ? ['-', env?.NATIVELY_PIPELINE === '2' ? (env.NATIVELY_LIVE4_WIDE === '1' ? EXPECTED_ROUTER4_V2_INSTRUCTION_SHA12 : EXPECTED_ROUTER4_V2_NARROW_SHA12) : EXPECTED_ROUTER4_INSTRUCTION_SHA12] : [EXPECTED_BLOCK_SHA12, EXPECTED_INSTRUCTION_SHA12];
     row(!!c && model === wantModel && block === wantBlock && instr === wantInstr, 'router shas match (block, instruction)',
         c ? `block_sha12=${block} instruction_sha12=${instr}${four || model !== wantModel ? ` model=${model} (want ${wantModel})` : ''}` : 'no [Router] session connect line');
     const wantCtx = env?.NATIVELY_ROUTER_CONTEXT_SHA12;
