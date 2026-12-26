@@ -155,7 +155,8 @@ export interface FinalProvenance { onsetAt?: number; textSinceAt?: number }
 
 export interface InterviewerTurn {
     speech(active: boolean, at: number): void;
-    final(text: string, at: number, prov?: FinalProvenance): 'absorbed' | 'joined';
+    /** `continues`: these words finish a question already dispatched (the Deepgram backup): their follower sends both. */
+    final(text: string, at: number, prov?: FinalProvenance, continues?: boolean): 'absorbed' | 'joined';
     answered(turnId: number, at: number): void;
     /** D1: main committed this turn's answer (started or queued). Only such a turn is "answered" to lateReport(). */
     answerDue(turnId: number, at: number): void;
@@ -254,7 +255,7 @@ interface OpenTurn {
     /** D1: answerDue(); null: no answer committed, or it failed. */
     answerDueAt: number | null;
     /** Version 2: this turn follows `turn`, which sent `text`; `joined`: that text holds its own leader's. */
-    follows?: { turn: number; text: string; joined: boolean; fromLive: boolean; part?: string };
+    follows?: { turn: number; text: string; joined: boolean; fromLive: boolean; part?: string; continues?: boolean };
     /** Version 2, a dispatched follower only: what a follower of THIS turn follows (itself, or its own leader when it sent nothing). */
     lead?: { turn: number; joined: boolean };
 }
@@ -525,12 +526,12 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
             else if (t.dispatched && at > t.dispatched.at) t.voiceOnsAfterDispatch.push(at);
         },
 
-        final(text: string, at: number, prov?: FinalProvenance): 'absorbed' | 'joined' {
+        final(text: string, at: number, prov?: FinalProvenance, continues?: boolean): 'absorbed' | 'joined' {
             reopenIfStale(at);
             if (text.trim()) wordsSinceDispatch = true;   // D1: an absorbed late final counts too
             // Version 2: never a replacement. One already pending (the version changed under it) goes out as it would have.
-            const leader: OpenTurn | null = opts.split?.() && turn?.dispatched && !turn.pendingAfterDispatch && !sealed(turn) ? turn : null;
-            const follows = leader ? { turn: leader.lead?.turn ?? leader.id, text: leader.dispatched!.text, joined: leader.lead?.joined ?? false, fromLive: leader.dispatched!.fromLive === true, part: leader.dispatched!.part } : undefined;
+            const leader: OpenTurn | null = opts.split?.() && turn?.dispatched && !turn.pendingAfterDispatch && (continues || !sealed(turn)) ? turn : null;
+            const follows = leader ? { turn: leader.lead?.turn ?? leader.id, text: leader.dispatched!.text, joined: leader.lead?.joined ?? false, fromLive: leader.dispatched!.fromLive === true, part: leader.dispatched!.part, ...(continues ? { continues: true } : {}) } : undefined;
             if (leader) sealClose(leader, at, true);
             else if (sealed(turn)) sealClose(turn, at);   // R7: a complete question never absorbs a later utterance
             // D2: a final whose words were already showing as an interim before an ANSWERED turn closed,
@@ -793,7 +794,7 @@ export function createInterviewerTurn(c: TurnConstants = DEFAULT_TURN_CONSTANTS,
 
             const { text: ownText, fromLive } = textOf(t);
             const plan = t.follows ? followerPlan(ownText, t.follows.text, shown.has(t.follows.turn), t.follows.fromLive, t.follows.part,
-                neverShown.has(t.follows.turn) || !committed.has(t.follows.turn)) : null;
+                neverShown.has(t.follows.turn) || !committed.has(t.follows.turn), t.follows.continues) : null;
             const text = plan ? plan.text : ownText;
             const isFinished = finished(t.follows ? `${t.follows.text} ${ownText}` : ownText);   // a short tail is not a lead-in
             // A Live-only text (no finals) never dispatches at the plain gate — only on the unfinished-hold or fail-safe branches below.

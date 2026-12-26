@@ -250,42 +250,92 @@ describe('4. a close reports reconnecting; socket state is announced', () => {
     });
 });
 
+describe('audio thrown away is announced; an ordinary wait for a socket is not', () => {
+    const lost = (stt: DeepgramStreamingSTT) => { const n = { lost: 0 }; stt.on('lost', () => n.lost++); return n; };
+    it('a restart while audio is still buffered', () => {
+        const { stt } = make();
+        const n = lost(stt);
+        stt.write(CHUNK);
+        expect(n.lost).toBe(0);
+        stt.setSampleRate(48000);
+        expect(n.lost).toBe(1);
+    });
+    it('a restart with nothing buffered says nothing', () => {
+        const { stt } = open();
+        const n = lost(stt);
+        stt.write(CHUNK);
+        stt.setSampleRate(48000);
+        expect(n.lost).toBe(0);
+    });
+    it('the buffer overflowing, once', () => {
+        const { stt } = make();
+        const n = lost(stt);
+        for (let i = 0; i < 500; i++) stt.write(CHUNK);
+        expect(n.lost).toBe(0);
+        for (let i = 0; i < 50; i++) stt.write(CHUNK);
+        expect(n.lost).toBe(1);
+    });
+    it('dropBacklog() keeps taken words from being flushed; on an open socket it does nothing', () => {
+        const { stt } = make();
+        stt.write(CHUNK); stt.write(CHUNK);
+        stt.dropBacklog();
+        lives[0].fire('open');
+        expect(lives[0].sent).toHaveLength(0);
+        stt.write(CHUNK);
+        stt.dropBacklog();
+        expect(lives[0].sent).toHaveLength(1);
+    });
+});
+
 describe('5. silence watch', () => {
     /** A voice segment of `ms` with audio; Deepgram answers once a second. */
     function speak(stt: DeepgramStreamingSTT, live: FakeLive, ms: number) {
         stt.notifyVoice(true);
         for (let t = 0; t < ms; t += 1000) { feed(stt, Math.min(1000, ms - t)); live.fire('Results', result('word', false)); }
     }
+    /** A voice segment of `ms` nobody answers, and the 3 s after its stop. */
+    function unanswered(stt: DeepgramStreamingSTT, ms = 1000) {
+        stt.notifyVoice(true); feed(stt, ms); stt.notifyVoice(false); vi.advanceTimersByTime(3100);
+    }
+    const extra = (stt: DeepgramStreamingSTT) => { const n = { unanswered: 0, lost: 0 }; stt.on('unanswered', () => n.unanswered++); stt.on('lost', () => n.lost++); return n; };
 
-    it('a voice stop with no message for 3 s restarts the socket', () => {
+    it('one unanswered stop is reported after 3 s and restarts nothing', () => {
         const { stt, seen } = open();
+        const n = extra(stt);
         speak(stt, lives[0], 2000);
         stt.notifyVoice(false);
         vi.advanceTimersByTime(2900);
-        expect(seen.silent).toBe(0);
+        expect(n.unanswered).toBe(0);
         vi.advanceTimersByTime(200);
-        expect(seen.silent).toBe(1);
-        expect(lives).toHaveLength(2);
-        expect(lives[0].disconnects).toBe(1);
-        expect(seen.reconnecting).toBe(1);
-    });
-
-    it('any message after the stop, an empty one too, is alive', () => {
-        const { stt, seen } = open();
-        speak(stt, lives[0], 2000);
-        stt.notifyVoice(false);
-        vi.advanceTimersByTime(1800);
-        lives[0].fire('Results', result(''));
-        vi.advanceTimersByTime(10_000);
+        expect(n.unanswered).toBe(1);
         expect(seen.silent).toBe(0);
         expect(lives).toHaveLength(1);
     });
 
-    it('4 s without a message while the voice is on restarts the socket; speech-started counts as a message', () => {
+    it('a second unanswered stop restarts the socket', () => {
         const { stt, seen } = open();
+        const n = extra(stt);
+        unanswered(stt); unanswered(stt);
+        expect(seen.silent).toBe(1);
+        expect(lives).toHaveLength(2);
+        expect(lives[0].disconnects).toBe(1);
+        expect(seen.reconnecting).toBe(1);
+        expect(n.lost).toBeGreaterThan(0);
+    });
+
+    it('a second stop while the first is still waited on gets its own deadline', () => {
+        const { stt, seen } = open();
+        stt.notifyVoice(true); feed(stt, 1000); stt.notifyVoice(false);
+        vi.advanceTimersByTime(500);
+        stt.notifyVoice(true); feed(stt, 1000); stt.notifyVoice(false);
+        vi.advanceTimersByTime(3100);
+        expect(seen.silent).toBe(1);
+    });
+
+    it('one unanswered stop and then 4 s of speech with no message restarts it', () => {
+        const { stt, seen } = open();
+        unanswered(stt);
         stt.notifyVoice(true);
-        feed(stt, 3900);
-        lives[0].fire('SpeechStarted', {});
         feed(stt, 3900);
         expect(seen.silent).toBe(0);
         feed(stt, 200);
@@ -293,61 +343,76 @@ describe('5. silence watch', () => {
         expect(lives).toHaveLength(2);
     });
 
+    it('speech alone never restarts it', () => {
+        const { stt, seen } = open();
+        stt.notifyVoice(true);
+        feed(stt, 12_000);
+        expect(seen.silent).toBe(0);
+        expect(lives).toHaveLength(1);
+    });
+
+    it('a segment under 500 ms is never a strike', () => {
+        const { stt, seen } = open();
+        const n = extra(stt);
+        unanswered(stt, 100); unanswered(stt, 300); unanswered(stt, 440);
+        expect(n.unanswered).toBe(3);
+        expect(seen.silent).toBe(0);
+    });
+
+    it('two short utterances of speech are strikes', () => {
+        const { stt, seen } = open();
+        unanswered(stt, 520); unanswered(stt, 520);
+        expect(seen.silent).toBe(1);
+    });
+
+    it('any message clears the strike, an empty one and speech-started too', () => {
+        const { stt, seen } = open();
+        unanswered(stt);
+        lives[0].fire('Results', result(''));
+        unanswered(stt);
+        lives[0].fire('SpeechStarted', {});
+        unanswered(stt);
+        expect(seen.silent).toBe(0);
+    });
+
     it('at most one restart per 30 s; a later silence is still reported', () => {
         const { stt, seen } = open();
-        speak(stt, lives[0], 1000);
-        stt.notifyVoice(false);
-        vi.advanceTimersByTime(3100);
+        unanswered(stt); unanswered(stt);
         lives[1].fire('open');
-        stt.notifyVoice(true); feed(stt, 500); stt.notifyVoice(false);
-        vi.advanceTimersByTime(3100);
+        unanswered(stt); unanswered(stt);
         expect(seen.silent).toBe(2);
         expect(lives).toHaveLength(2);
         vi.advanceTimersByTime(30_000);
-        stt.notifyVoice(true); feed(stt, 500); stt.notifyVoice(false);
-        vi.advanceTimersByTime(3100);
+        unanswered(stt); unanswered(stt);
         expect(lives).toHaveLength(3);
     });
 
     it('voice with no audio written to Deepgram (channel switched off) is no evidence', () => {
         const { stt, seen } = open();
-        stt.notifyVoice(true);
-        vi.advanceTimersByTime(10_000);
-        stt.notifyVoice(false);
-        vi.advanceTimersByTime(10_000);
+        const n = extra(stt);
+        for (let i = 0; i < 3; i++) { stt.notifyVoice(true); vi.advanceTimersByTime(10_000); stt.notifyVoice(false); vi.advanceTimersByTime(10_000); }
         expect(seen.silent).toBe(0);
+        expect(n.unanswered).toBe(0);
     });
 
     it('the replaced socket is deaf to the watch and cannot touch the new one', () => {
         const { stt, seen } = open();
-        speak(stt, lives[0], 1000);
-        stt.notifyVoice(false);
-        vi.advanceTimersByTime(3100);
+        unanswered(stt); unanswered(stt);
         lives[1].fire('open');
         const before = seen.alive;
-        stt.notifyVoice(true); feed(stt, 500); stt.notifyVoice(false);
+        stt.notifyVoice(true); feed(stt, 1000); stt.notifyVoice(false);
         lives[0].fire('Results', result('late words'));
         lives[0].fire('close', { code: 1011, reason: '' });
         expect(seen.alive).toBe(before);
         expect(seen.transcripts.at(-1).text).toBe('late words');   // still delivered, as today
-        vi.advanceTimersByTime(3100);
-        expect(seen.silent).toBe(2);
         stt.write(CHUNK);
         expect(lives[1].sent.length).toBeGreaterThan(0);
         expect(lives).toHaveLength(2);
     });
 
-    it('speech still running after the restart is watched on the new socket', () => {
+    it('a restart for a new rate forgets the old voice segment and its strike', () => {
         const { stt, seen } = open();
-        stt.notifyVoice(true);
-        feed(stt, 4100);                 // restart 1
-        lives[1].fire('open');
-        feed(stt, 4100);
-        expect(seen.silent).toBe(2);
-    });
-
-    it('a restart for a new rate forgets the old voice segment', () => {
-        const { stt, seen } = open();
+        unanswered(stt);
         stt.notifyVoice(true); feed(stt, 500);
         stt.setSampleRate(48000);
         lives[1].fire('open');
@@ -357,17 +422,16 @@ describe('5. silence watch', () => {
 
     it('stop() disarms it', () => {
         const { stt, seen } = open();
-        stt.notifyVoice(true); feed(stt, 500); stt.notifyVoice(false);
+        const n = extra(stt);
+        stt.notifyVoice(true); feed(stt, 1000); stt.notifyVoice(false);
         stt.stop();
         vi.advanceTimersByTime(10_000);
-        expect(seen.silent).toBe(0);
+        expect(seen.silent + n.unanswered).toBe(0);
         expect(lives).toHaveLength(1);
     });
 });
 
 describe('fault drill (harness only): each fault drives the real recovery path', () => {
-    const speakAndStop = (stt: DeepgramStreamingSTT) => { stt.notifyVoice(true); feed(stt, 500); stt.notifyVoice(false); };
-
     it('stt-drop: the socket goes, reconnecting is reported, a new one after 1 s', () => {
         const { stt, seen } = open();
         stt.drill('stt-drop');
@@ -383,12 +447,14 @@ describe('fault drill (harness only): each fault drives the real recovery path',
     it('stt-mute: nothing of this socket gets through, the silence watch restarts it, the next one is heard', () => {
         const { stt, seen } = open();
         stt.drill('stt-mute');
-        speakAndStop(stt);
+        stt.notifyVoice(true); feed(stt, 1000); stt.notifyVoice(false);
         lives[0].fire('Results', result('unheard'));
         lives[0].fire('SpeechStarted', {});
         expect(seen.alive).toBe(0);
         expect(seen.transcripts).toEqual([]);
         expect(seen.socket).toEqual([true]);
+        vi.advanceTimersByTime(3100);
+        stt.notifyVoice(true); feed(stt, 1000); stt.notifyVoice(false);
         vi.advanceTimersByTime(3100);
         expect(seen.silent).toBe(1);
         lives[1].fire('open');

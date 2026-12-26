@@ -1454,6 +1454,9 @@ export class AppState {
   );
   private liveChipSeq = 0;
 
+  /** Whether 4 Live's words can stand in for Deepgram's in this meeting. */
+  private backupExpected(): boolean { return this.liveMode !== 'off' && this.routerEnabled && this.routerModel.model === ROUTER4_MODEL; }
+
   private createSTTProvider(speaker: 'interviewer' | 'user'): STTProvider | null {
     const { CredentialsManager } = require('./services/CredentialsManager');
     const savedSttProvider = CredentialsManager.getInstance().getSttProvider();
@@ -1564,7 +1567,7 @@ export class AppState {
       })
       : null;
     if (speaker === 'interviewer') { this.sttBackup?.reset(); this.sttBackup = backup; }
-    if (backup) { backup.attach(stt as NodeJS.EventEmitter); backup.liveUp(this.sttBackupLiveUp); }
+    if (backup) { backup.attach(stt as NodeJS.EventEmitter); backup.expect(this.backupExpected()); backup.liveUp(this.sttBackupLiveUp); }
     // While the backup has a line to show, every status of this channel carries it.
     const sttStatus = (payload: SttStatusPayload) => {
       const b = speaker === 'interviewer' ? backup?.status() : null;
@@ -1572,7 +1575,7 @@ export class AppState {
     };
 
     // Wire Transcript Events. One handler for every final: Deepgram's, and the backup's.
-    const onTranscript = (segment: { text: string, isFinal: boolean, confidence: number, speechEndedAt?: number, onsetAt?: number, textSinceAt?: number }) => {
+    const onTranscript = (segment: { text: string, isFinal: boolean, confidence: number, speechEndedAt?: number, onsetAt?: number, textSinceAt?: number, continues?: boolean }) => {
       if (!this.isMeetingActive) {
         return;
       }
@@ -1620,7 +1623,7 @@ export class AppState {
           const at = Date.now();
           // D2: onset provenance (Deepgram only); missing fields -> the machine never absorbs.
           const prov = segment.onsetAt !== undefined && segment.textSinceAt !== undefined ? { onsetAt: segment.onsetAt, textSinceAt: segment.textSinceAt } : undefined;
-          if (this.turn.final(segment.text, at, prov) === 'absorbed') {
+          if (this.turn.final(segment.text, at, prov, segment.continues) === 'absorbed') {
             this.absorbedFinals = [...this.absorbedFinals.filter((a) => at - a.at <= 60_000), { text: segment.text, at }];
             console.log(`[Main] turn: late-final absorbed words=${segment.text.trim().split(/\s+/).length} onsetAgeMs=${at - (prov?.onsetAt ?? at)}`);
           } else {
@@ -2556,6 +2559,7 @@ export class AppState {
     // the mode isn't 'auto', but an already-armed timer would otherwise still
     // fire into a mode that no longer wants the answer.
     if (next !== 'auto') this.resetTurn();
+    this.sttBackup?.expect(this.backupExpected());
     if (next !== 'auto') this.sttBackup?.flush();   // held Deepgram words are not lost with the detector
     // The detector stops with the mode; a voice segment left open would read to Deepgram as silence.
     if (next !== 'auto') this.googleSTT?.notifyVoice?.(false);
@@ -3085,6 +3089,7 @@ export class AppState {
     this.systemAudioCapture?.stop();
     this.microphoneCapture?.stop();
     this.stopLiveRouter();
+    this.sttBackup?.flush();   // Deepgram words still held are the last words of the meeting
     this.sttBackup?.reset();   // before the router stops: a meeting's end is not '4 Live down'
     this.stopRouterSession();
     this.clearFaultDrill();

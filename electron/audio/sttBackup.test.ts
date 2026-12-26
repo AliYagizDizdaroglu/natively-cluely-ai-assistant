@@ -41,11 +41,15 @@ function make(o: { open?: boolean; up?: boolean } = {}) {
     });
     const dg = new EventEmitter();
     b.attach(dg);
+    b.expect(true);
     b.liveUp(o.up ?? true);
     if (o.open ?? true) dg.emit('socket', { open: true });
+    else dg.emit('lost');
+    /** A socket that failed: closed, and what it had not answered is gone. */
+    const drop = () => { dg.emit('socket', { open: false }); dg.emit('lost'); };
     const seen: string[] = [];   // what the app's one transcript handler gets from Deepgram
     const final = (text: string) => {
-        dg.emit('alive', { at: c.now() });
+        dg.emit('alive', { at: c.now(), final: true });
         const s = { text, isFinal: true, confidence: 0.9 };
         if (!b.final(s)) seen.push(text);
         dg.emit('transcript', s);
@@ -53,7 +57,7 @@ function make(o: { open?: boolean; up?: boolean } = {}) {
     const words = () => delivered.map((s) => s.text);
     const speak = (ms: number) => { b.voice(true, c.now()); c.run(ms); };
     const stop = () => b.voice(false, c.now());
-    return { c, b, dg, delivered, takeovers, statuses, seen, final, words, speak, stop };
+    return { c, b, dg, drop, delivered, takeovers, statuses, seen, final, words, speak, stop };
 }
 
 describe('mergeHeard: only what follows Deepgram\'s last words', () => {
@@ -73,7 +77,7 @@ describe('a healthy call: Deepgram answers, no 4 Live word ever enters', () => {
         const m = make();
         for (const replyAfter of [300, 1300, 1840]) {
             m.speak(2000);
-            m.dg.emit('alive', { at: m.c.now() });
+            m.dg.emit('alive', { at: m.c.now(), final: false });
             m.stop();
             if (replyAfter < 1100) { m.c.run(replyAfter); m.final('one two three'); m.c.run(1100 - replyAfter); m.b.heard('one two three four'); }
             else { m.c.run(1100); m.b.heard('one two three four'); m.c.run(replyAfter - 1100); m.final('one two three'); }
@@ -101,7 +105,7 @@ describe('a healthy call: Deepgram answers, no 4 Live word ever enters', () => {
         const m = make();
         m.speak(2000); m.dg.emit('alive', { at: m.c.now() }); m.b.heard('first part');
         m.c.run(1000); m.stop(); m.c.run(300); m.final('first part and more');
-        m.c.run(10_000);
+        m.c.run(15_000);
         expect(m.words()).toEqual([]);
         expect(m.c.pending()).toBe(0);
     });
@@ -138,7 +142,7 @@ describe('the socket breaks mid-utterance', () => {
     it('adds only what follows Deepgram\'s last words, and later finals of that utterance are dropped', () => {
         const m = make();
         m.speak(2000); m.final('so how would you');
-        m.dg.emit('socket', { open: false });
+        m.drop();
         m.c.run(1000); m.dg.emit('socket', { open: true }); m.c.run(500);
         m.stop();
         m.final('limiter');                       // the tail, from the new socket, before 4 Live
@@ -152,10 +156,38 @@ describe('the socket breaks mid-utterance', () => {
         expect(m.words()).toEqual(['design a limiter?']);
     });
 
+    it('a tail that finishes Deepgram\'s start is marked as a continuation; a whole utterance is not', () => {
+        const m = make();
+        m.speak(1000); m.final('so how would'); m.drop(); m.stop(); m.c.run(1100); m.b.heard('So how would you do it?');
+        m.dg.emit('socket', { open: true }); m.c.run(5000);
+        m.speak(1000); m.drop(); m.stop(); m.c.run(1100); m.b.heard('And what is a mutex?');
+        expect(m.delivered.map((s) => s.continues)).toEqual([true, undefined]);
+    });
+
+    it('after a takeover a one-word final of the next utterance still enters', () => {
+        const m = make();
+        m.speak(1000); m.drop(); m.stop(); m.c.run(1100); m.b.heard('one two three four');
+        m.dg.emit('socket', { open: true }); m.c.run(1000);
+        m.speak(1000); m.final('four');
+        expect(m.seen).toEqual(['four']);
+    });
+
+    it('a taken utterance drops the audio still waiting for a socket, unless a newer one has begun', () => {
+        const m = make();
+        let dropped = 0;
+        const dg = Object.assign(new EventEmitter(), { dropBacklog: () => { dropped++; } });
+        m.b.attach(dg);
+        m.speak(1000); m.drop(); m.stop(); m.c.run(1100); m.b.heard('one');
+        expect(dropped).toBe(1);
+        m.c.run(5000);
+        m.speak(1000); m.stop(); m.c.run(900); m.speak(100); m.b.heard('two');
+        expect(dropped).toBe(1);
+    });
+
     it('held finals are used when 4 Live delivers nothing within 3 s of the voice stop', () => {
         const m = make();
         m.speak(1000);
-        m.dg.emit('socket', { open: false }); m.dg.emit('socket', { open: true });
+        m.drop(); m.dg.emit('socket', { open: true });
         m.c.run(1000); m.stop(); m.final('the tail');
         m.c.run(2900);
         expect(m.words()).toEqual([]);
@@ -167,7 +199,7 @@ describe('the socket breaks mid-utterance', () => {
     it('a break after Deepgram answered the stop changes nothing', () => {
         const m = make();
         m.speak(2000); m.stop(); m.c.run(300); m.final('one two three');
-        m.c.run(300); m.dg.emit('socket', { open: false });
+        m.c.run(300); m.drop();
         m.c.run(500); m.b.heard('one two three four');
         expect(m.words()).toEqual([]);
     });
@@ -176,14 +208,14 @@ describe('the socket breaks mid-utterance', () => {
         const m = make();
         m.speak(2000); m.stop(); m.c.run(1100); m.b.heard('What is a mutex?');
         expect(m.words()).toEqual([]);
-        m.c.run(200); m.dg.emit('socket', { open: false });
+        m.c.run(200); m.drop();
         expect(m.words()).toEqual(['What is a mutex?']);
     });
 
     it('without the app detector, a socket that dropped since the last text also counts', () => {
         const m = make();
         m.c.run(1000); m.b.heard('before');
-        m.c.run(1000); m.dg.emit('socket', { open: false }); m.c.run(1000); m.dg.emit('socket', { open: true });
+        m.c.run(1000); m.drop(); m.c.run(1000); m.dg.emit('socket', { open: true });
         m.c.run(1000); m.b.heard('during');
         m.c.run(1000); m.b.heard('after');
         expect(m.words()).toEqual(['during']);
@@ -192,7 +224,7 @@ describe('the socket breaks mid-utterance', () => {
 
     it('the next utterance is Deepgram\'s again, with no step', () => {
         const m = make();
-        m.speak(1000); m.dg.emit('socket', { open: false }); m.stop(); m.c.run(1100); m.b.heard('lost one');
+        m.speak(1000); m.drop(); m.stop(); m.c.run(1100); m.b.heard('lost one');
         m.dg.emit('socket', { open: true }); m.c.run(1000);
         m.speak(2000); m.stop(); m.c.run(300); m.final('the next one'); m.c.run(800); m.b.heard('the next one');
         expect(m.words()).toEqual(['lost one']);
@@ -202,7 +234,7 @@ describe('the socket breaks mid-utterance', () => {
     it('a socket that dropped in the short pause makes the resumed utterance 4 Live\'s', () => {
         const m = make();
         m.speak(1000); m.stop(); m.c.run(100); m.final('one two three');
-        m.c.run(100); m.dg.emit('socket', { open: false });
+        m.c.run(100); m.drop();
         m.c.run(300); m.speak(1000); m.stop(); m.c.run(1100);
         m.b.heard('one two three four five');
         expect(m.words()).toEqual(['four five']);
@@ -210,7 +242,7 @@ describe('the socket breaks mid-utterance', () => {
 
     it('pauses under 800 ms stay one utterance', () => {
         const m = make();
-        m.speak(1000); m.final('alpha beta gamma'); m.dg.emit('socket', { open: false }); m.dg.emit('socket', { open: true });
+        m.speak(1000); m.final('alpha beta gamma'); m.drop(); m.dg.emit('socket', { open: true });
         m.stop(); m.c.run(500); m.speak(1000); m.stop(); m.c.run(1100);
         m.b.heard('alpha beta gamma delta');
         expect(m.words()).toEqual(['delta']);
@@ -218,13 +250,32 @@ describe('the socket breaks mid-utterance', () => {
 });
 
 describe('open but silent', () => {
-    it('4 Live\'s text waits for the silence rule, then is sent', () => {
+    const unanswered = (m: ReturnType<typeof make>) => m.dg.emit('unanswered', { at: m.c.now() });
+    it('4 Live\'s text waits for the unanswered stop, then is sent', () => {
         const m = make();
         m.speak(2000); m.stop(); m.c.run(1100); m.b.heard('What is a mutex?');
         expect(m.words()).toEqual([]);
-        m.c.run(2150); m.dg.emit('silent', { at: m.c.now() });
+        m.c.run(2150); unanswered(m);
         expect(m.words()).toEqual(['What is a mutex?']);
         expect(m.takeovers[0].reason).toBe('silent');
+        expect(m.statuses).toEqual([]);   // one unanswered stop restarts nothing and shows nothing
+    });
+    it('4 Live\'s text arriving after it is sent at once', () => {
+        const m = make();
+        m.speak(2000); m.stop(); m.c.run(3250); unanswered(m);
+        m.c.run(300); m.b.heard('What is a mutex?');
+        expect(m.words()).toEqual(['What is a mutex?']);
+    });
+    it('it never takes an utterance still being spoken, nor one that only just stopped', () => {
+        const m = make();
+        m.speak(2000); unanswered(m); m.stop(); m.c.run(1000); unanswered(m);
+        m.final('still Deepgram');
+        expect(m.seen).toEqual(['still Deepgram']);
+    });
+    it('a restart for silence takes the utterance being spoken too', () => {
+        const m = make();
+        m.speak(2000); m.dg.emit('silent', { at: m.c.now() }); m.stop(); m.c.run(1100); m.b.heard('What is a mutex?');
+        expect(m.words()).toEqual(['What is a mutex?']);
     });
     it('a socket that answered during the speech and then fell silent loses nothing of an early 4 Live cut', () => {
         const m = make();
@@ -232,16 +283,10 @@ describe('open but silent', () => {
         m.c.run(4000); m.dg.emit('silent', { at: m.c.now() });
         expect(m.words()).toEqual(['first part']);
     });
-    it('4 Live\'s text arriving after the rule is sent at once', () => {
-        const m = make();
-        m.speak(2000); m.stop(); m.c.run(3250); m.dg.emit('silent', { at: m.c.now() });
-        m.c.run(300); m.b.heard('What is a mutex?');
-        expect(m.words()).toEqual(['What is a mutex?']);
-    });
-    it('a waiting text with neither reply nor rule (STT channel off) is dropped', () => {
+    it('a waiting text with neither a final nor silence (STT channel off) is dropped', () => {
         const m = make();
         m.speak(2000); m.stop(); m.c.run(1100); m.b.heard('private');
-        m.c.run(20_000); m.dg.emit('silent', { at: m.c.now() });
+        m.c.run(20_000); unanswered(m); m.dg.emit('silent', { at: m.c.now() });
         expect(m.words()).toEqual([]);
         expect(m.c.pending()).toBe(0);
     });
@@ -250,7 +295,7 @@ describe('open but silent', () => {
 describe('4 Live down', () => {
     it('nothing is held: Deepgram\'s finals pass as today', () => {
         const m = make({ up: false });
-        m.speak(1000); m.dg.emit('socket', { open: false }); m.dg.emit('socket', { open: true });
+        m.speak(1000); m.drop(); m.dg.emit('socket', { open: true });
         m.final('still mine');
         expect(m.seen).toEqual(['still mine']);
     });
@@ -312,6 +357,7 @@ describe('the real Deepgram class, a healthy call', () => {
         const entered: string[] = [];
         b.attach(stt);
         stt.on('transcript', (s: any) => { if (!(s.isFinal && b.final(s))) entered.push(s.text); });
+        b.expect(true);
         b.liveUp(true);
         stt.start();
         lives[0].fire('open');
@@ -340,28 +386,36 @@ describe('the real Deepgram class, a healthy call', () => {
 
 describe('the line on the System Audio card', () => {
     const amber = { state: 'reconnecting', note: 'Deepgram reconnecting, 4 Live is supplying the words' };
+    const plain = { state: 'reconnecting', note: 'Deepgram reconnecting' };
     const refused = { state: 'failed', note: 'Deepgram refused: check key or credit. 4 Live is supplying the words' };
+    const refusedAlone = { state: 'failed', note: 'Deepgram refused: check key or credit' };
     const none = { state: 'failed', note: 'No transcript' };
+    const refuse = (m: ReturnType<typeof make>) => m.dg.emit('error', Object.assign(new Error('401'), { refused: true }));
 
-    it('amber while reconnecting, cleared by Deepgram\'s first words (interim too)', () => {
+    it('amber while reconnecting, cleared by the reopen', () => {
         const m = make();
-        m.dg.emit('socket', { open: false }); m.dg.emit('reconnecting');
-        m.dg.emit('socket', { open: true });
-        m.dg.emit('transcript', { text: '', isFinal: true });
+        m.drop(); m.dg.emit('reconnecting');
         expect(m.statuses).toEqual([amber]);
-        m.dg.emit('transcript', { text: 'hello', isFinal: false });
+        m.dg.emit('socket', { open: true });
         expect(m.statuses).toEqual([amber, null]);
         expect(m.b.status()).toBeNull();
     });
+    it('silence without a reopen is cleared by words', () => {
+        const m = make();
+        m.dg.emit('silent', { at: 1 });
+        m.dg.emit('transcript', { text: '', isFinal: true });
+        m.dg.emit('transcript', { text: 'hello', isFinal: false });
+        expect(m.statuses).toEqual([amber, null]);
+    });
     it('words of a replaced socket while the new one is not open do not clear it', () => {
         const m = make();
-        m.dg.emit('socket', { open: false }); m.dg.emit('reconnecting');
+        m.drop(); m.dg.emit('reconnecting');
         m.dg.emit('transcript', { text: 'late', isFinal: true });
         expect(m.b.status()).toEqual(amber);
     });
     it('red when refused; the retry\'s reconnecting does not turn it amber', () => {
         const m = make();
-        m.dg.emit('error', Object.assign(new Error('401'), { refused: true }));
+        refuse(m);
         m.dg.emit('reconnecting');
         expect(m.statuses).toEqual([refused]);
     });
@@ -370,23 +424,33 @@ describe('the line on the System Audio card', () => {
         m.dg.emit('error', new Error('x'));
         expect(m.statuses).toEqual([]);
     });
-    it('silence is shown as reconnecting', () => {
-        const m = make();
-        m.dg.emit('silent', { at: 1 });
-        expect(m.statuses).toEqual([amber]);
-    });
-    it('both down: No transcript, and back when 4 Live returns', () => {
+    it('merely reconnecting is amber with 4 Live down too; given up is then red', () => {
         const m = make();
         m.dg.emit('reconnecting');
-        m.b.liveUp(false); m.b.liveUp(true);
-        expect(m.statuses).toEqual([amber, none, amber]);
-        const n = make({ up: false });
-        n.dg.emit('error', Object.assign(new Error('401'), { refused: true }));
-        expect(n.statuses).toEqual([none]);
+        m.b.liveUp(false); m.b.liveUp(true); m.b.liveUp(false);
+        expect(m.statuses).toEqual([amber, plain, amber, plain]);
+        m.dg.emit('gave-up');
+        m.dg.emit('reconnecting');
+        expect(m.statuses.at(-1)).toEqual(none);
+        m.b.liveUp(true);
+        expect(m.statuses.at(-1)).toEqual(amber);
+    });
+    it('refused with 4 Live down is red "No transcript"', () => {
+        const m = make({ up: false });
+        refuse(m);
+        expect(m.statuses).toEqual([none]);
+    });
+    it('Live off: amber, red only when refused', () => {
+        const m = make({ up: false });
+        m.b.expect(false);
+        m.dg.emit('reconnecting'); m.dg.emit('gave-up');
+        expect(m.statuses).toEqual([plain]);
+        refuse(m);
+        expect(m.statuses).toEqual([plain, refusedAlone]);
     });
     it('meeting end clears the line and starts the next one clean', () => {
         const m = make();
-        m.dg.emit('error', Object.assign(new Error('401'), { refused: true }));
+        refuse(m);
         m.b.reset();
         expect(m.statuses).toEqual([refused, null]);
         expect(m.b.status()).toBeNull();
@@ -399,7 +463,6 @@ describe('the line on the System Audio card', () => {
         m.b.flush();
         expect(m.statuses).toEqual([amber]);
     });
-
     it('4 Live going down on a healthy call says nothing', () => {
         const m = make();
         m.b.liveUp(false);

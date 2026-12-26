@@ -24,6 +24,11 @@ describe('RollingTranscript: the backup line', () => {
     });
     it('without a note nothing changes', () => {
         render(<RollingTranscript text="" interviewerChannel={{ status: 'reconnecting' }} />);
-        expect(screen.getByText('Reconnecting')).toBeTruthy();
+        expect(screen.getByText('System: Reconnecting')).toBeTruthy();
+    });
+    it('amber alone keeps the transcript visible: a one-second drop hides nothing', () => {
+        render(<RollingTranscript text="what is a mutex" interviewerChannel={{ status: 'reconnecting', note: amber }} />);
+        expect(screen.getByText('what is a mutex')).toBeTruthy();
+        expect(screen.getByText(amber)).toBeTruthy();
     });
 });

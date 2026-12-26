@@ -42,7 +42,8 @@ const RollingTranscript: React.FC<RollingTranscriptProps> = ({
 
     const anyFailed = intStatus === 'failed' || micStatus === 'failed';
     const anyReconnecting = intStatus === 'reconnecting' || micStatus === 'reconnecting';
-    const isNormal = !anyFailed && !anyReconnecting && micStatus === 'connected';
+    // A reconnecting system channel keeps the transcript: a one-second drop must not hide it.
+    const showText = !anyFailed && micStatus === 'connected';
 
     const intErrorCategory: SttErrorCategory | null = (intStatus === 'failed' && intError)
         ? categorizeSttError(intError)
@@ -58,10 +59,10 @@ const RollingTranscript: React.FC<RollingTranscriptProps> = ({
 
     useEffect(() => {
         // Only auto-scroll for normal transcript, not for error/reconnecting states
-        if (containerRef.current && isNormal && text) {
+        if (containerRef.current && showText && text) {
             containerRef.current.scrollLeft = containerRef.current.scrollWidth;
         }
-    }, [text, isNormal]);
+    }, [text, showText]);
 
     const handleCopy = () => {
         if (onCopyDiagnostics) {
@@ -100,7 +101,7 @@ const RollingTranscript: React.FC<RollingTranscriptProps> = ({
                             maskImage: 'linear-gradient(to right, transparent, black 10%, black 90%, transparent)',
                         }}
                     >
-                        {isNormal && (
+                        {showText && (
                             <span className="inline-flex items-center text-[13px] italic leading-7 text-[var(--overlay-text-muted)] transition-all duration-300">
                                 {text || 'Listening…'}
                                 {isActive && (
@@ -111,10 +112,10 @@ const RollingTranscript: React.FC<RollingTranscriptProps> = ({
                             </span>
                         )}
 
-                        {anyReconnecting && !anyFailed && (
+                        {anyReconnecting && !anyFailed && !showText && (
                             <span className="flex items-center justify-center w-full text-[12px] leading-7 stt-state-enter">
                                 <span className="text-amber-400/70 font-medium tracking-wide truncate">
-                                    {intStatus === 'reconnecting' && intNote ? intNote : 'Reconnecting'}
+                                    Reconnecting
                                 </span>
                             </span>
                         )}
@@ -135,6 +136,12 @@ const RollingTranscript: React.FC<RollingTranscriptProps> = ({
                                         <line x1="17" y1="9" x2="23" y2="15"/>
                                     </svg>
                                     {intNote || `System: ${intErrorCategory!.title}`}
+                                </span>
+                            )}
+
+                            {intStatus === 'reconnecting' && (
+                                <span title={intNote} className="text-amber-400/80 font-medium tracking-wide truncate max-w-[90%]">
+                                    {intNote || 'System: Reconnecting'}
                                 </span>
                             )}
 

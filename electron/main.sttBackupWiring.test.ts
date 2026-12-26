@@ -50,7 +50,7 @@ describe('main.ts: the backup (4 Live\'s words when Deepgram misses)', () => {
     });
     it('releases held finals on a mode change and drops everything at meeting end, before the router stops', () => {
         expect(between('public setLiveMode', "if (next === 'off')")).toContain("if (next !== 'auto') this.sttBackup?.flush();");
-        expect(between('public async endMeeting', 'this.stopRouterSession();')).toContain('this.sttBackup?.reset();');
+        expect(between('public async endMeeting', 'this.stopRouterSession();')).toMatch(/this\.sttBackup\?\.flush\(\);[^\n]*\s+this\.sttBackup\?\.reset\(\);/);
     });
     it('one log line per takeover: reason and counts, no text', () => {
         expect(create).toContain('console.log(`[SttBackup] takeover reason=${t.reason} dg_words=${t.dgWords} live_words=${t.liveWords} added_words=${t.addedWords}`)');
@@ -75,5 +75,16 @@ describe('main.ts: the Deepgram fault drill', () => {
         expect(arm).toContain("if (f.kind.startsWith('stt-')) {");
         expect(arm).toContain('if (this.googleSTT instanceof DeepgramStreamingSTT) this.googleSTT.drill(f.kind as SttDrillKind);');
         expect(arm).toContain('console.log(`[Drill] ${f.kind} skipped: the interviewer STT is not Deepgram`)');
+    });
+});
+
+describe('main.ts: after the review', () => {
+    it('tells the backup whether 4 Live is expected, at creation and on a mode change', () => {
+        expect(src).toContain("private backupExpected(): boolean { return this.liveMode !== 'off' && this.routerEnabled && this.routerModel.model === ROUTER4_MODEL; }");
+        expect(between('private createSTTProvider', 'private setupSystemAudioPipeline')).toContain('backup.expect(this.backupExpected());');
+        expect(between('public setLiveMode', 'public getLiveMode')).toContain('this.sttBackup?.expect(this.backupExpected());');
+    });
+    it('a tail of the backup is marked as a continuation for the turn', () => {
+        expect(src).toContain('this.turn.final(segment.text, at, prov, segment.continues)');
     });
 });
