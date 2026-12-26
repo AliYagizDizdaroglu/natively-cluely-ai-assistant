@@ -3179,6 +3179,7 @@ export class AppState {
       liveAnswer: (turnId, text, q) => this.intelligenceManager.logLiveAnswer(turnId, q ?? 'What to Answer', text, this.routerModel.model),
       liveLabel: this.routerModel.model,
       toolMode: this.routerModel.model === ROUTER4_MODEL,
+      wideGuards: () => this.spotter !== null && process.env.NATIVELY_LIVE4_WIDE !== '0',
     })
     this.routerWiring = createRouterWiring({ arbiter: this.routerArbiter, now: Date.now, speechEnd: () => this.turn.speechEnd(), currentTurnId: () => this.turn.snapshot().id, diag: routerDiag })
     console.log(`[Router] flag NATIVELY_LIVE_ROUTER=${this.routerEnabled ? 'on' : 'off'}`)
