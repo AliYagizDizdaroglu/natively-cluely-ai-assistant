@@ -52,4 +52,19 @@ describe('main.ts: the backup (4 Live\'s words when Deepgram misses)', () => {
         expect(between('public setLiveMode', "if (next === 'off')")).toContain("if (next !== 'auto') this.sttBackup?.flush();");
         expect(between('public async endMeeting', 'this.stopRouterSession();')).toContain('this.sttBackup?.reset();');
     });
+    it('one log line per takeover: reason and counts, no text', () => {
+        expect(create).toContain('console.log(`[SttBackup] takeover reason=${t.reason} dg_words=${t.dgWords} live_words=${t.liveWords} added_words=${t.addedWords}`)');
+    });
+    it('the line travels on stt-status', () => {
+        expect(create).toMatch(/note: s\?\.note/);
+        expect(create).toContain('const b = speaker === \'interviewer\' ? backup?.status() : null;');
+    });
+});
+
+describe('renderer: the line reaches the card', () => {
+    const ui = fs.readFileSync(path.join(__dirname, '../src/components/NativelyInterface.tsx'), 'utf8');
+    it('every interviewer status replaces the note, and the transcript bar gets it', () => {
+        expect(ui).toContain("setSttInterviewerNote(data.note ?? '');");
+        expect(ui).toContain('note: sttInterviewerNote,');
+    });
 });
