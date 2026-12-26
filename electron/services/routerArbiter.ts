@@ -48,7 +48,7 @@ interface RT {
   turn: Turn | null; role: 'pending' | 'decider' | 'dup' | 'unpaired';
   lineWritten: boolean; capped: boolean;
   frozen: boolean;                  // the Live display is over: later text no longer changes what the line reads
-  call?: true;                      // a tool call (gemini-4-live), not speech
+  call?: true;                      // a show_answer call (gemini-4-live): `text` is its answer
   hiddenWritten?: boolean;
 }
 interface Decision { row: 1 | 2 | 3 | 4 | 5; shown: 'pipeline' | 'live'; reason: string }
@@ -137,16 +137,16 @@ export class RouterArbiter {
   dispatchCount(): number { return this.dispatched.size; }
 
   /**
-   * A10: the latest tool call, at or after `since` (the voice stop), that no dispatched turn holds; null otherwise. Also null
-   * when an answer was dispatched at or after that stop: that speech is answered.
+   * A10: the show_answer calls at or after `since` (the voice stop) that no dispatched turn holds, with their answer text.
+   * None when an answer was dispatched at or after that stop: that speech is answered.
    */
-  spareCallAt(since: number): number | null {
-    if (since <= this.lastDispatchAt) return null;
-    let at: number | null = null;
+  spareCalls(since: number): { at: number; text: string }[] {
+    if (since <= this.lastDispatchAt) return [];
+    const out: { at: number; text: string }[] = [];
     for (const r of this.rts.values()) {   // linear, ~100 router turns per hour
-      if (r.call && r.firstTextAt >= since && (r.turn?.dispatchedAt ?? null) === null && (at === null || r.firstTextAt > at)) at = r.firstTextAt;
+      if (r.call && r.firstTextAt >= since && (r.turn?.dispatchedAt ?? null) === null) out.push({ at: r.firstTextAt, text: r.text });
     }
-    return at;
+    return out;
   }
 
   // ---------------------------------------------------------------- router turns

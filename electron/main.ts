@@ -2355,7 +2355,7 @@ export class AppState {
     if (isTurnFinalsExempt(d) && isFragment(d.question) && d.source === 'live' && !d.followUp) {
       console.log(`[Main] dispatch: fragment exempt source=live reason=turn-finals words=${d.question.trim().split(/\s+/).filter(Boolean).length}`);
     }
-    const vote = d.source === 'live' && isFragment(d.question) && shortQuestionVote({ env: process.env.NATIVELY_SHORT_Q_VOTE, speaking: this.interviewerVad?.speaking() === true, voiceOffAt: this.lastVoiceOffAt, now: Date.now(), spareCallAt: (since) => this.routerArbiter.spareCallAt(since) });
+    const vote = d.source === 'live' && isFragment(d.question) && shortQuestionVote({ env: process.env.NATIVELY_SHORT_Q_VOTE, speaking: this.interviewerVad?.speaking() === true, voiceOffAt: this.lastVoiceOffAt, now: Date.now(), claim: d.question, spareCalls: (since) => this.routerArbiter.spareCalls(since), answered: () => this.chipDeduper.answeredTexts() });
     if (vote && dropsAsLiveFragment(d) && !dropsAsLiveFragment(d, vote)) console.log(`[Main] dispatch: fragment kept source=live reason=second-vote words=${d.question.trim().split(/\s+/).filter(Boolean).length}`);
     if (dropsAsLiveFragment(d, vote)) {
       const anchorLog = JSON.stringify((d.anchor ?? d.question).slice(0, 80));

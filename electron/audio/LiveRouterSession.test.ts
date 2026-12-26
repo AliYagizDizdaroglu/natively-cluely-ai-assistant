@@ -625,6 +625,7 @@ describe('LiveRouterSession tool mode (gemini-4-live)', () => {
     const h = await started();
     h.call(0, call);
     expect(h.turns).toMatchObject([{ seq: 1, text: 'hard', completed: true }]);
+    expect(h.turns[0].call).toBeUndefined();   // only a show_answer with text is a `call`
     h.s.stop();
   });
 

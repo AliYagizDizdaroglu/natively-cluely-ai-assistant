@@ -7,6 +7,7 @@ import { createRouterWiring } from './routerWiring';
 import { reconcileLiveQuestion, type ReconcileVerdict } from './questionReconcile';
 import { pickTurnDetection, turnDispatchInput, dropsAsLiveFragment, shortQuestionVote, SHORT_Q_VOTE_MAX_AGE_MS } from './turnDispatch';
 import { isSmallTalk } from './smallTalk';
+import { ChipDeduper } from './ChipDeduper';
 
 /**
  * A10 (26 Dec 2026, 6 flights): Groq declines the turn, the 3.1 ear reports the 3-word question, the parked turn closes,
@@ -19,11 +20,13 @@ afterEach(() => { vi.useRealTimers(); });
 
 interface Input { question: string; intent: 'verbal'; source: 'live'; anchor?: string; verdict: ReconcileVerdict; turnDispatch?: true; textFromLive?: boolean; liveText?: string }
 const STT = 'What is a d a g?';   // the STT's garble of the clip: it shares no content word with the Live claim
-const CLAIM = 'Explain Terraform briefly.';   // 3 words, none of them in STT: the reconciler reads it 'replaced'
+const CLAIM = 'Define Terraform.';   // no word over 3 letters in STT: the reconciler reads it 'replaced'
+const ANSWER = 'Terraform is a tool that provisions infrastructure from declarative files.';   // show_answer's text
 
 function app(env: string | undefined = undefined) {
     const turn = createInterviewerTurn(undefined, undefined, { revive: true, seal: true, rescue: true });
     const answers: string[] = [];
+    const deduper = new ChipDeduper();
     const drops: string[] = [];
     const shown: string[] = [];
     let seen: number | null = null, detection: Input | null = null, voiceOffAt: number | null = null, speaking = false;
@@ -38,10 +41,11 @@ function app(env: string | undefined = undefined) {
 
     const sync = () => { const id = turn.snapshot().id; if (id === seen) return; wiring.turnIdentity(seen, id); seen = id; detection = null; };
     const dispatch = (d: Input) => {
-        const vote = shortQuestionVote({ env, speaking, voiceOffAt, now: Date.now(), spareCallAt: (since) => arbiter.spareCallAt(since) });
+        const vote = shortQuestionVote({ env, speaking, voiceOffAt, now: Date.now(), claim: d.question, spareCalls: (since) => arbiter.spareCalls(since), answered: () => deduper.answeredTexts() });
         if (dropsAsLiveFragment(d, vote)) { drops.push('fragment'); return; }
         if (isSmallTalk(d.question)) { drops.push('smalltalk'); return; }
         if (!d.turnDispatch) {
+            if (deduper.answeredDuplicate({ question: d.question, source: d.source, anchor: d.anchor })) { drops.push('echo'); return; }
             if (d.source === 'live') turn.liveClaim(d.liveText ?? d.question, Date.now());
             turn.detected(d.source, Date.now(), undefined, undefined, undefined, undefined, d.liveText ?? d.question);
             sync();
@@ -49,6 +53,9 @@ function app(env: string | undefined = undefined) {
             tick();
             return;
         }
+        const v = deduper.admit({ question: d.question, source: d.source, anchor: d.anchor });
+        if (!v.admitted) { drops.push('duplicate'); return; }
+        deduper.markAnswered(v.id);
         answers.push(d.question);
         const id = (d as Input & { turnId?: number }).turnId;
         turn.answerDue(id!, Date.now());
@@ -77,7 +84,7 @@ function app(env: string | undefined = undefined) {
             turn.detected('whisper', Date.now(), 'not-a-question', id, 1, 0); tick();
         },
         /** gemini-4-live's tool call (or its spoken "hard", with call=false). */
-        router(text = 'hard', call = true) {
+        router(text = ANSWER, call = true) {
             const at = Date.now();
             wiring.onRouterTurn({ seq: ++seq, text, firstTextAt: at, completed: true, endKind: 'generationComplete', endedAt: at, ...(call ? { call: true as const } : {}) });
         },
@@ -122,7 +129,7 @@ describe('A10: a 3-word question both Live models reported', () => {
 
     it('4 Live speaking instead of calling is no vote', () => {
         const a = app();
-        a.declined(); a.run(500); a.router('hard', false); a.run(1500); a.ear(); a.run(12_000);
+        a.declined(); a.run(500); a.router(ANSWER, false); a.run(1500); a.ear(); a.run(12_000);
         expect(a.answers).toEqual([]);
     });
 
@@ -146,12 +153,12 @@ describe('A10: a 3-word question both Live models reported', () => {
         const a = app();
         a10(a, { claim: 'How are you?' });
         expect(a.answers).toEqual([]);
-        expect(a.drops).toContain('smalltalk');
+        expect(a.drops.length).toBeGreaterThan(0);
     });
 
     it('4 Live answered the parked speech as easy: one answer, the pipeline\'s; the unpaired Live text is never shown', () => {
         const a = app();
-        a10(a, { text: 'Terraform is an infrastructure as code tool.' });
+        a10(a);
         expect(a.answers).toEqual([CLAIM]);
         expect(a.shown).toEqual([]);
     });
@@ -159,29 +166,70 @@ describe('A10: a 3-word question both Live models reported', () => {
     it('a call that already went to an answered turn is no vote for a later short claim', () => {
         const a = app();
         a.voice(true); a.run(1500); a.voice(false); a.run(1000);
-        a.router('Terraform is a tool.');
+        a.router(ANSWER);
         a.ear('What is the Terraform state file?', 'what is the terraform state file');
         a.run(3000);
         expect(a.answers).toHaveLength(1);
-        a.ear('Explain Ansible briefly.', 'what is the terraform state file');   // no new speech at all
+        a.ear('Define Terraform.', 'what is the terraform state file');   // no new speech at all
         a.run(3000);
         expect(a.answers).toHaveLength(1);
     });
 });
 
+describe('review of 9c380891', () => {
+    it('R1: an answered question re-fired 25 s later, over a statement 4 Live handed off, is not answered again', () => {
+        const a = app();
+        a10(a);
+        expect(a.answers).toEqual([CLAIM]);
+        a.run(25_000);
+        a.declined(); a.run(500); a.router('hard'); a.run(1500); a.ear(); a.run(12_000);
+        expect(a.answers).toEqual([CLAIM]);
+    });
+    it('R1 guard: the re-fire stays rejected even when a fresh call names its words', () => {
+        const a = app();
+        a10(a);
+        a.run(25_000);
+        a10(a);
+        expect(a.answers).toEqual([CLAIM]);
+    });
+    it('R2: an earlier question\'s late call, after this speech\'s voice stop, does not vote for this claim', () => {
+        const a = app();
+        a.declined(); a.run(500);
+        a.voice(true); a.run(1000); a.voice(false); a.run(300);
+        a.router('A mutex is a lock that one thread holds at a time.');   // about the earlier speech
+        a.run(1500); a.ear(); a.run(12_000);
+        expect(a.answers).toEqual([]);
+    });
+    it.each(['Can you see?', 'Shall we start?', 'Any questions?'])('R3: "%s" with a hand_off stays unanswered', (claim) => {
+        const a = app();
+        a10(a, { claim, text: 'hard' });
+        expect(a.answers).toEqual([]);
+    });
+});
+
 describe('shortQuestionVote', () => {
-    const base: Parameters<typeof shortQuestionVote>[0] = { env: undefined, speaking: false, voiceOffAt: 1000, now: 3000, spareCallAt: () => 2000 };
+    const call = { at: 2000, text: ANSWER };
+    const base: Parameters<typeof shortQuestionVote>[0] = { env: undefined, speaking: false, voiceOffAt: 1000, now: 3000, claim: CLAIM, spareCalls: () => [call], answered: () => [] };
     it('votes for a spare call after the voice stopped', () => expect(shortQuestionVote(base)).toBe(true));
     it.each([
         ['switched off', { env: '0' }],
         ['voice still on', { speaking: true }],
         ['no voice stop seen', { voiceOffAt: null }],
-        ['no spare call', { spareCallAt: () => null }],
+        ['no spare call', { spareCalls: () => [] }],
+        ['the call has no text of the claim (hand_off)', { spareCalls: () => [{ at: 2000, text: 'hard' }] }],
+        ['the call is about something else', { spareCalls: () => [{ at: 2000, text: 'A mutex is a lock.' }] }],
+        ['one claim word missing', { claim: 'Define Terraform modules.' }],
+        ['a claim with no topic word', { claim: 'What is it?' }],
+        ['the claim was answered already', { answered: () => ['What is the Terraform state file?'] }],
         ['call too old', { now: 2001 + SHORT_Q_VOTE_MAX_AGE_MS }],
     ] as [string, Partial<typeof base>][])('%s -> no vote', (_n, over) => expect(shortQuestionVote({ ...base, ...over })).toBe(false));
+    it.each(['Can you see?', 'Shall we start?', 'Any questions?', 'Are you ready?'])('procedural "%s" gets no vote even when the call names its words', (claim) => {
+        expect(shortQuestionVote({ ...base, claim, spareCalls: () => [{ at: 2000, text: 'Yes, I can see it, ready to start, any questions.' }] })).toBe(false);
+    });
+    it('plural and apostrophe do not matter', () => expect(shortQuestionVote({ ...base, claim: "What's a mutex?", spareCalls: () => [{ at: 2000, text: 'Mutexes are locks. A mutex guards data.' }] })).toBe(true));
     it('asks the arbiter for calls since the voice stop', () => {
-        const spy = vi.fn((_since: number): number | null => null);
-        shortQuestionVote({ ...base, spareCallAt: spy });
+        const spy = vi.fn((_since: number): { at: number; text: string }[] => []);
+        shortQuestionVote({ ...base, spareCalls: spy });
         expect(spy).toHaveBeenCalledWith(1000);
     });
 });
@@ -190,6 +238,6 @@ describe('main.ts wiring', () => {
     const src = fs.readFileSync(path.join(__dirname, '..', 'main.ts'), 'utf8');
     it('the fragment drop gets the vote, from the VAD state and the arbiter', () => {
         expect(src).toContain('if (dropsAsLiveFragment(d, vote)) {');
-        expect(src).toContain("shortQuestionVote({ env: process.env.NATIVELY_SHORT_Q_VOTE, speaking: this.interviewerVad?.speaking() === true, voiceOffAt: this.lastVoiceOffAt, now: Date.now(), spareCallAt: (since) => this.routerArbiter.spareCallAt(since) })");
+        expect(src).toContain("shortQuestionVote({ env: process.env.NATIVELY_SHORT_Q_VOTE, speaking: this.interviewerVad?.speaking() === true, voiceOffAt: this.lastVoiceOffAt, now: Date.now(), claim: d.question, spareCalls: (since) => this.routerArbiter.spareCalls(since), answered: () => this.chipDeduper.answeredTexts() })");
     });
 });

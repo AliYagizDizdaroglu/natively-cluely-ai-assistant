@@ -328,7 +328,8 @@ export class LiveRouterSession extends EventEmitter {
       const t = calls.length === 1 && calls[0]?.name === 'show_answer' ? calls[0].args?.text : undefined;
       for (const c of calls) if (c?.id) this.emittedCalls.add(c.id);
       this.turnsOnSession++;
-      this.emitToolTurn(typeof t === 'string' && t.trim() ? t : 'hard', true);
+      const shown = typeof t === 'string' && t.trim() ? t : null;
+      this.emitToolTurn(shown ?? 'hard', shown !== null);
       if (this.turnsOnSession >= ROTATE_TURNS) this.rotateDue ??= 'count';
       this.rotate();
     }

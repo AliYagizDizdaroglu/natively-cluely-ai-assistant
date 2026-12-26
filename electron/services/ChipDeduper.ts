@@ -324,6 +324,11 @@ export class ChipDeduper {
     this.lastAnsweredText = undefined; this.lastAnsweredId = undefined;
   }
 
+  /** The last ANSWERED_RING_SIZE answered questions, any age (turnDispatch.shortQuestionVote refuses a re-fire of one). */
+  answeredTexts(): string[] {
+    return this.ring.map((e) => e.text);
+  }
+
   /** Record that the cache entry identified by admit()'s returned id has been answered. */
   markAnswered(id: number | undefined): void {
     if (id === undefined) return;
