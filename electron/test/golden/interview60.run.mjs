@@ -92,8 +92,23 @@ const now = () => new Date().toISOString();
  * 0.67–0.89 s + SoundPlayer onset ~0.3 s). The residual is now the waveOut
  * onset after Load(), tens of milliseconds.
  */
+/** The same contract through a local video call (natively-lab/sp/night-1223/call): the sound reaches the speakers Opus-coded, as in a real one. */
+async function playInCall(wav, onStart) {
+    const r = await fetch(`${process.env.NATIVELY_I60_CALL_URL}/play`, { method: 'POST', body: JSON.stringify({ wav }) });
+    if (!r.ok) throw new Error(`call player refused: ${await r.text()}`);
+    let out = '', started = false;
+    for await (const b of r.body) {
+        out += Buffer.from(b).toString();
+        const t0 = playStartFromStdout(out);
+        if (t0 !== null && !started) { started = true; onStart(t0); }
+    }
+    if (!started || !/PLAYEND/.test(out)) throw new Error(`call player: ${out.slice(0, 200) || 'no output'}`);
+    return playEndFromStdout(out);
+}
+
 function playWav(wav, onStart) {
     if (!fs.existsSync(wav)) throw new Error(`missing wav ${wav}`);
+    if (process.env.NATIVELY_I60_CALL_URL) return playInCall(wav, onStart);
     const script = `$p = New-Object Media.SoundPlayer ${JSON.stringify(wav)}; $p.Load(); Write-Output ('PLAYSTART ' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()); $p.PlaySync(); Write-Output ('PLAYEND ' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())`;
     return new Promise((resolve, reject) => {
         const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'pipe'] });
