@@ -236,12 +236,16 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({ onEndMeeting, ove
         const el = scrollContainerRef.current;
         if (!el) return;
         // A remounted container starts at 0: not a scroll up.
-        const movedUp = lastScrollRef.current.el === el && el.scrollTop < lastScrollRef.current.top;
+        const last = lastScrollRef.current.el === el ? lastScrollRef.current.top : el.scrollTop;
+        const movedUp = el.scrollTop < last;
+        const movedDown = el.scrollTop > last;
         lastScrollRef.current = { el, top: el.scrollTop };
         const gap = bottomGap(el);
-        if (movedUp) {
-            if (gap > 1) followingRef.current = false;   // gap <= 1: the browser clamped after content shrank
-        } else if (gap <= BOTTOM_TOLERANCE_PX) {
+        // gap <= 1 is at the bottom, also when the browser clamped there after content shrank. Standing still
+        // near the bottom resumes nothing: a gentle scroll up stays within the tolerance.
+        if (movedUp && gap > 1) {
+            followingRef.current = false;
+        } else if (gap <= 1 || (movedDown && gap <= BOTTOM_TOLERANCE_PX)) {
             followingRef.current = autoScroll;
         }
     };
@@ -252,8 +256,8 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({ onEndMeeting, ove
         if (el && bottomGap(el) <= BOTTOM_TOLERANCE_PX) setAnswerBelow(false);
     };
 
-    const jumpToNewest = (behavior: ScrollBehavior = 'auto') => {
-        messagesEndRef.current?.scrollIntoView({ behavior });
+    const jumpToNewest = () => {
+        messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
         const el = scrollContainerRef.current;
         if (el) lastScrollRef.current = { el, top: el.scrollTop };
     };
@@ -287,8 +291,8 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({ onEndMeeting, ove
         if (!el) return;
         if (bottomGap(el) <= 1) {
             setAnswerBelow(false);
-        } else if (fresh.length > 0) {
-            const row = el.children[messages.indexOf(fresh[0])];   // one row per message, in order, first in the container
+        } else {
+            const row = el.children[messages.indexOf(fresh[0])];   // one row per message, in order; none when nothing is new
             // "Below" = less than the tolerance of its start is in view.
             if (row && row.getBoundingClientRect().top >= el.getBoundingClientRect().top + el.clientHeight - BOTTOM_TOLERANCE_PX) {
                 setAnswerBelow(true);
@@ -1338,9 +1342,9 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({ onEndMeeting, ove
                 hasScreenshot: true,
                 screenshotPreview: currentAttachments[0].preview
             }]);
-            // Scroll to bottom when user sends message (only while following)
+            // Scroll to bottom when user sends message
             setTimeout(() => {
-                if (followingRef.current) jumpToNewest('smooth');
+                messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
             }, 50);
         }
 
@@ -1453,9 +1457,9 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({ onEndMeeting, ove
                 hasScreenshot: true,
                 screenshotPreview: currentAttachments[0].preview
             }]);
-            // Scroll to bottom when user sends message (only while following)
+            // Scroll to bottom when user sends message
             setTimeout(() => {
-                if (followingRef.current) jumpToNewest('smooth');
+                messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
             }, 50);
         }
 
@@ -1488,9 +1492,9 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({ onEndMeeting, ove
                 hasScreenshot: true,
                 screenshotPreview: currentAttachments[0].preview
             }]);
-            // Scroll to bottom when user sends message (only while following)
+            // Scroll to bottom when user sends message
             setTimeout(() => {
-                if (followingRef.current) jumpToNewest('smooth');
+                messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
             }, 50);
         }
 
@@ -1709,9 +1713,9 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({ onEndMeeting, ove
                 screenshotPreview: currentAttachments[0]?.preview
             }]);
 
-            // Scroll to bottom when user sends message (only while following)
+            // Scroll to bottom when user sends message
             setTimeout(() => {
-                if (followingRef.current) jumpToNewest('smooth');
+                messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
             }, 50);
 
             // Add placeholder for streaming response
@@ -1813,9 +1817,9 @@ Provide only the answer, nothing else.`;
             screenshotPreview: currentAttachments[0]?.preview
         }]);
 
-        // Scroll to bottom when user sends message (only while following)
+        // Scroll to bottom when user sends message
         setTimeout(() => {
-            if (followingRef.current) jumpToNewest('smooth');
+            messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
         }, 50);
 
         // Add placeholder for streaming response

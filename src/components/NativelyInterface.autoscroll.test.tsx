@@ -154,6 +154,33 @@ describe('overlay auto-scroll: follow, pause, "New answer below"', () => {
         expect(box().scrollTop).toBe(at);
     });
 
+    it('on: a gentle 30px scroll up survives small token growth', () => {
+        start(true);
+        grow();
+        const at = max() - 30;
+        userScroll(at);
+        for (let i = 0; i < 4; i++) grow(5);
+        expect(box().scrollTop).toBe(at);
+    });
+
+    it('on: repeated 4px touchpad scrolls are not undone by the tokens between them', () => {
+        start(true);
+        grow();
+        const from = box().scrollTop;
+        for (let i = 0; i < 40; i++) { userScroll(box().scrollTop - 4); grow(5); }
+        expect(box().scrollTop).toBe(from - 160);
+    });
+
+    it('on: paused, then content shrinking until the view is at the bottom follows again', () => {
+        start(true);
+        grow();
+        userScroll(100);
+        height = view + 100;
+        fireEvent.scroll(box());
+        grow();
+        expect(box().scrollTop).toBe(max());
+    });
+
     it('on: a token that lands before the scroll event does not yank the reader back', () => {
         start(true);
         grow();
@@ -229,32 +256,18 @@ describe('overlay auto-scroll: follow, pause, "New answer below"', () => {
         expect(box().scrollTop).toBe(max());
     });
 
-    it('sending a message does not move a paused view, and does move a following one', () => {
-        for (const on of [false, true]) {
-            vi.useFakeTimers();
-            start(on);
-            grow();
-            if (on) userScroll(100);
-            const send = () => {
-                const input = document.querySelector('input[type="text"]') as HTMLInputElement;
-                fireEvent.change(input, { target: { value: 'hello' } });
-                fireEvent.keyDown(input, { key: 'Enter' });
-                act(() => { vi.advanceTimersByTime(60); });
-            };
-            const at = box().scrollTop;
-            send();
-            expect(box().scrollTop).toBe(at);
-            if (on) {
-                userScroll(max());
-                height += 200;
-                scrollSpy.mockClear();
-                send();
-                expect(scrollSpy).toHaveBeenCalledWith({ behavior: 'smooth' });
-            }
-            cleanup();
-            vi.useRealTimers();
-            height = 1000;
-        }
+    it('the own message still jumps into view when sent, with the toggle off', () => {
+        vi.useFakeTimers();
+        start(false);
+        grow();
+        const input = document.querySelector('input[type="text"]') as HTMLInputElement;
+        fireEvent.change(input, { target: { value: 'hello' } });
+        scrollSpy.mockClear();
+        fireEvent.keyDown(input, { key: 'Enter' });
+        act(() => { vi.advanceTimersByTime(60); });
+        expect(scrollSpy).toHaveBeenCalledTimes(1);
+        expect(scrollSpy).toHaveBeenCalledWith({ behavior: 'smooth' });
+        expect(box().scrollTop).toBe(max());
     });
 
     it('off: a new answer below offers the button; the view stays; a click jumps there', () => {
@@ -295,6 +308,16 @@ describe('overlay auto-scroll: follow, pause, "New answer below"', () => {
         height = 250; rowTop = 0;
         start(false);
         newAnswer(270, 0);
+        expect(below()).toBeNull();
+    });
+
+    it('a dismissed button does not return while the same answer grows', () => {
+        start(false);
+        newAnswer();
+        userScroll(max());
+        expect(below()).toBeNull();
+        userScroll(0);
+        grow();
         expect(below()).toBeNull();
     });
 
