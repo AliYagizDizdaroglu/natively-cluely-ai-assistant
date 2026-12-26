@@ -104,6 +104,7 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({ onEndMeeting, ove
     const [sttInterviewerError, setSttInterviewerError] = useState<string>('');
     const [sttInterviewerProvider, setSttInterviewerProvider] = useState<string>('');
     const [sttInterviewerNote, setSttInterviewerNote] = useState<string>('');
+    const [sttInterviewerStandIn, setSttInterviewerStandIn] = useState(false);
     const [isProcessing, setIsProcessing] = useState(false);
     // Question currently being answered by the deep model (Gemma). Kept so the
     // "Answer now with Flash Lite" escape hatch can re-run the SAME question on
@@ -813,6 +814,7 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({ onEndMeeting, ove
                 setSttInterviewerStatus(data.state);
                 setSttInterviewerProvider(data.provider);
                 setSttInterviewerNote(data.note ?? '');
+                setSttInterviewerStandIn(data.standIn === true);
                 if (data.error) setSttInterviewerError(data.error);
                 if (data.state === 'connected') setSttInterviewerError('');
             }
@@ -2691,6 +2693,7 @@ Provide only the answer, nothing else.`;
                                         error: interviewerSttIndicatorError,
                                         provider: sttInterviewerProvider,
                                         note: sttInterviewerNote,
+                                        standIn: sttInterviewerStandIn,
                                     }}
                                     microphoneChannel={{
                                         status: sttUserStatus,

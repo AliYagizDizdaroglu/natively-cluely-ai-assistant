@@ -387,7 +387,7 @@ describe('the real Deepgram class, a healthy call', () => {
 describe('the line on the System Audio card', () => {
     const amber = { state: 'reconnecting', note: 'Deepgram reconnecting, 4 Live is supplying the words' };
     const plain = { state: 'reconnecting', note: 'Deepgram reconnecting' };
-    const refused = { state: 'failed', note: 'Deepgram refused: check key or credit. 4 Live is supplying the words' };
+    const refused = { state: 'failed', note: 'Deepgram refused: check key or credit. 4 Live is supplying the words', standIn: true };
     const refusedAlone = { state: 'failed', note: 'Deepgram refused: check key or credit' };
     const none = { state: 'failed', note: 'No transcript' };
     const refuse = (m: ReturnType<typeof make>) => m.dg.emit('error', Object.assign(new Error('401'), { refused: true }));

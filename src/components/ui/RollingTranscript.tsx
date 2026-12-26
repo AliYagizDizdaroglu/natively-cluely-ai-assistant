@@ -4,12 +4,17 @@ import { categorizeSttError, type SttErrorCategory } from '../../lib/sttErrorMap
 
 import ChannelCard from './ChannelCard';
 
+// A status line: wraps (never cut), readable on its own backing.
+const LINE = 'flex items-center gap-1.5 rounded-lg px-2 py-0.5 leading-4 text-center font-medium tracking-wide';
+
 interface ChannelStatus {
     status: 'connected' | 'reconnecting' | 'failed';
     error?: string;
     provider?: string;
     /** The Deepgram backup's line: replaces the generic text, no click needed. */
     note?: string;
+    /** Failed, but the words still arrive (4 Live): keep the transcript. */
+    standIn?: boolean;
 }
 
 interface RollingTranscriptProps {
@@ -43,7 +48,7 @@ const RollingTranscript: React.FC<RollingTranscriptProps> = ({
     const anyFailed = intStatus === 'failed' || micStatus === 'failed';
     const anyReconnecting = intStatus === 'reconnecting' || micStatus === 'reconnecting';
     // A reconnecting system channel keeps the transcript: a one-second drop must not hide it.
-    const showText = !anyFailed && micStatus === 'connected';
+    const showText = micStatus === 'connected' && (intStatus !== 'failed' || interviewerChannel?.standIn === true);
 
     const intErrorCategory: SttErrorCategory | null = (intStatus === 'failed' && intError)
         ? categorizeSttError(intError)
@@ -78,21 +83,23 @@ const RollingTranscript: React.FC<RollingTranscriptProps> = ({
             ? { background: 'linear-gradient(180deg, rgba(202,138,4,0.10) 0%, rgba(202,138,4,0.025) 50%, transparent 100%)' }
             : {};
 
+    const fade: React.CSSProperties = {
+        maskImage: 'linear-gradient(to bottom, black 60%, transparent 100%)',
+        WebkitMaskImage: 'linear-gradient(to bottom, black 60%, transparent 100%)',
+    };
+
     return (
         <div className="relative w-full">
-            {/* Masked container — transcript + error row */}
-            <div
-                className="relative w-full overflow-hidden"
-                style={{
-                    ...stateSurface,
-                    maskImage: 'linear-gradient(to bottom, black 60%, transparent 100%)',
-                    WebkitMaskImage: 'linear-gradient(to bottom, black 60%, transparent 100%)',
-                }}
-            >
-                {anyFailed && <div className="absolute inset-0 bg-red-500/10 stt-pulse-red" />}
-                {anyReconnecting && !anyFailed && <div className="absolute inset-0 bg-amber-500/10 stt-pulse-amber" />}
+            {/* Transcript + status row. Only the tint and the transcript fade out; the status lines never do. */}
+            <div className="relative w-full overflow-hidden">
+                {(anyFailed || anyReconnecting) && (
+                    <div className="absolute inset-0" style={{ ...stateSurface, ...fade }}>
+                        {anyFailed && <div className="absolute inset-0 bg-red-500/10 stt-pulse-red" />}
+                        {anyReconnecting && !anyFailed && <div className="absolute inset-0 bg-amber-500/10 stt-pulse-amber" />}
+                    </div>
+                )}
                 {/* 90% centered content */}
-                <div className="w-[90%] mx-auto pt-2">
+                <div className="relative w-[90%] mx-auto pt-2" style={showText ? fade : undefined}>
                     <div
                         ref={containerRef}
                         className="overflow-hidden whitespace-nowrap scroll-smooth overlay-transcript-surface transition-all duration-500 text-right"
@@ -114,7 +121,7 @@ const RollingTranscript: React.FC<RollingTranscriptProps> = ({
 
                         {anyReconnecting && !anyFailed && !showText && (
                             <span className="flex items-center justify-center w-full text-[12px] leading-7 stt-state-enter">
-                                <span className="text-amber-400/70 font-medium tracking-wide truncate">
+                                <span className={`${LINE} stt-line-amber`}>
                                     Reconnecting
                                 </span>
                             </span>
@@ -125,11 +132,11 @@ const RollingTranscript: React.FC<RollingTranscriptProps> = ({
 
                 {/* Error chips row — both channels visible */}
                 {(anyFailed || anyReconnecting) && (
-                    <div className="relative w-[90%] mx-auto">
-                        <span className="flex items-center justify-center w-full text-[12px] leading-7 pl-3 stt-state-enter gap-3">
+                    <div className="relative w-[90%] mx-auto pt-1 pb-1">
+                        <span className="flex flex-wrap items-center justify-center w-full min-h-7 text-[12px] px-7 stt-state-enter gap-x-3 gap-y-1">
                             {/* Interviewer chip */}
                             {intStatus === 'failed' && (intNote || intErrorCategory) && (
-                                <span title={intNote} className={`flex items-center gap-1.5 text-red-400 font-medium tracking-wide truncate ${intNote && micStatus !== 'failed' ? 'max-w-[90%]' : 'max-w-[44%]'}`}>
+                                <span title={intNote} className={`${LINE} stt-line-red`}>
                                     <svg className="w-3 h-3 flex-shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                                         <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
                                         <line x1="23" y1="9" x2="17" y2="15"/>
@@ -140,7 +147,7 @@ const RollingTranscript: React.FC<RollingTranscriptProps> = ({
                             )}
 
                             {intStatus === 'reconnecting' && (
-                                <span title={intNote} className="text-amber-400/80 font-medium tracking-wide truncate max-w-[90%]">
+                                <span title={intNote} className={`${LINE} stt-line-amber`}>
                                     {intNote || 'System: Reconnecting'}
                                 </span>
                             )}
@@ -152,7 +159,7 @@ const RollingTranscript: React.FC<RollingTranscriptProps> = ({
 
                             {/* Microphone chip */}
                             {micStatus === 'failed' && micErrorCategory && (
-                                <span className="flex items-center gap-1.5 text-red-400 font-medium tracking-wide truncate max-w-[44%]">
+                                <span className={`${LINE} stt-line-red`}>
                                     <svg className="w-3 h-3 flex-shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                                         <path d="M12 2a3 3 0 0 1 3 3v7a3 3 0 0 1-6 0V5a3 3 0 0 1 3-3z"/>
                                         <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
@@ -237,6 +244,7 @@ const RollingTranscript: React.FC<RollingTranscriptProps> = ({
                                     provider={intProvider}
                                     error={intError}
                                     errorCategory={intErrorCategory}
+                                    note={intNote}
                                     iconConnected={
                                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                                             <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
