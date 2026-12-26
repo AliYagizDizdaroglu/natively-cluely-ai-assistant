@@ -200,6 +200,7 @@ interface SttStatusPayload {
   error?: string;
   channel: 'user' | 'interviewer';
   reconnectAttempts?: number;
+  note?: string;   // the backup's line for the System Audio card (electron/audio/sttBackup.ts)
 }
 type ScreenshotCaptureKind = 'full' | 'selective';
 
@@ -1376,12 +1377,17 @@ export class AppState {
         now: Date.now,
         setTimer: (fn, ms) => { const t = setTimeout(fn, ms); return () => clearTimeout(t); },
         deliver: (segment) => onTranscript(segment),
-        onTakeover: () => { },
-        onStatus: () => { },
+        onTakeover: (t) => console.log(`[SttBackup] takeover reason=${t.reason} dg_words=${t.dgWords} live_words=${t.liveWords} added_words=${t.addedWords}`),
+        onStatus: (s) => this.broadcast('stt-status', { state: s?.state ?? 'connected', provider: sttProvider, channel: speaker, note: s?.note } as SttStatusPayload),
       })
       : null;
     if (speaker === 'interviewer') { this.sttBackup?.reset(); this.sttBackup = backup; }
     if (backup) { backup.attach(stt as NodeJS.EventEmitter); backup.liveUp(this.sttBackupLiveUp); }
+    // While the backup has a line to show, every status of this channel carries it.
+    const sttStatus = (payload: SttStatusPayload) => {
+      const b = speaker === 'interviewer' ? backup?.status() : null;
+      this.broadcast('stt-status', b ? { ...payload, state: b.state, note: b.note } : payload);
+    };
 
     // Wire Transcript Events. One handler for every final: Deepgram's, and the backup's.
     const onTranscript = (segment: { text: string, isFinal: boolean, confidence: number, speechEndedAt?: number, onsetAt?: number, textSinceAt?: number }) => {
@@ -1499,7 +1505,7 @@ export class AppState {
       if (isAuthError) {
         _consecutiveErrors = 0;
         _lastState = 'failed';
-        this.broadcast('stt-status', {
+        sttStatus({
           state: 'failed',
           provider: sttProvider,
           error: errorMessage,
@@ -1514,7 +1520,7 @@ export class AppState {
 
       if (_consecutiveErrors >= maxErrors || isQuotaError) {
         _lastState = 'failed';
-        this.broadcast('stt-status', {
+        sttStatus({
           state: 'failed',
           provider: sttProvider,
           error: isQuotaError
@@ -1525,7 +1531,7 @@ export class AppState {
         } as SttStatusPayload);
       } else {
         _lastState = 'reconnecting';
-        this.broadcast('stt-status', {
+        sttStatus({
           state: 'reconnecting',
           provider: sttProvider,
           error: errorMessage,
@@ -1539,7 +1545,7 @@ export class AppState {
     (stt as NodeJS.EventEmitter).on('reconnecting', () => {
       if (_lastState === 'failed') return;   // refused or given up stays red until words arrive
       _lastState = 'reconnecting';
-      this.broadcast('stt-status', { state: 'reconnecting', provider: sttProvider, channel: speaker } as SttStatusPayload);
+      sttStatus({ state: 'reconnecting', provider: sttProvider, channel: speaker } as SttStatusPayload);
     });
 
     // Track successful transcripts — resets consecutive error counter
@@ -1549,7 +1555,7 @@ export class AppState {
         _consecutiveErrors = 0; // Success — reset counter
         if (_lastState !== 'connected') {
           _lastState = 'connected';
-          this.broadcast('stt-status', {
+          sttStatus({
             state: 'connected',
             provider: sttProvider,
             channel: speaker,
