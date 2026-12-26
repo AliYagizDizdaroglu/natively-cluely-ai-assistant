@@ -19,6 +19,9 @@ export interface EmbedPrefetchDeps {
 /** A turn's text grows final by final; a queued answer may still ask for the one before. */
 const KEPT = 2;
 
+/** Wait for an early call that is still open: saves a second API call when it is about to land. */
+const GRACE_MS = 100;
+
 /** Not worth an API call: nothing, small talk, or one or two words that do not ask anything. */
 const cannotBeQuestion = (text: string): boolean =>
     !text || isSmallTalk(text) || (text.split(/\s+/).length < 3 && !text.endsWith('?'));
@@ -37,7 +40,10 @@ export function createEmbedPrefetch(deps: EmbedPrefetchDeps) {
                 if (cannotBeQuestion(text) || !deps.wanted()) return;
                 const key = keyOf(text);
                 if (kept.has(key)) return;
-                kept.set(key, (async () => deps.embed(text))().catch((): null => null));
+                kept.set(key, (async () => deps.embed(text))().catch((e): null => {
+                    log(`[EmbedPipe-timing] prefetch failed: ${(e as Error)?.message}`);
+                    return null;
+                }));
                 while (kept.size > KEPT) kept.delete(kept.keys().next().value as string);
             } catch (e) {
                 log(`[EmbedPipe-timing] prefetch skipped: ${(e as Error)?.message}`);
@@ -49,11 +55,18 @@ export function createEmbedPrefetch(deps: EmbedPrefetchDeps) {
             const key = keyOf(text);
             const early = kept.get(key);
             const t0 = now();
-            const vector = early ? await early : null;
-            log(`[EmbedPipe-timing] prefetch ${vector ? 'hit' : 'miss'} waitedMs=${early ? now() - t0 : 0}`);
-            if (vector) return vector;
-            if (early) kept.delete(key);
-            return deps.embed(text);
+            // Nearly always settled by now. Still open: a short grace, then today's call runs beside it, so a slow or hung early call cannot hold the answer.
+            let vector = early ? await Promise.race([early, new Promise<undefined>((r) => setTimeout(r, GRACE_MS, undefined))]) : null;
+            if (vector) { log(`[EmbedPipe-timing] prefetch hit waitedMs=${now() - t0}`); return vector; }
+            if (vector === null || !early) {
+                kept.delete(key);
+                log('[EmbedPipe-timing] prefetch miss waitedMs=0');
+                return deps.embed(text);
+            }
+            const real = deps.embed(text);
+            vector = await Promise.race([real, early.then((v) => v ?? real)]);
+            log(`[EmbedPipe-timing] prefetch late waitedMs=${now() - t0}`);
+            return vector;
         },
     };
 }

@@ -53,7 +53,7 @@ describe('embed prefetch', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(await p.get(Q)).toEqual(vec(Q));
     expect(embed).toHaveBeenCalledTimes(2);
-    expect(lines[0]).toMatch(/prefetch miss waitedMs=\d+/);
+    expect(lines.at(-1)).toMatch(/prefetch miss waitedMs=\d+/);
     expect(unhandled).not.toHaveBeenCalled();
     process.off('unhandledRejection', unhandled);
   });
@@ -173,4 +173,28 @@ describe('main.ts wiring', () => {
   it('an interviewer final prefetches before the turn can dispatch', () => {
     expect(src).toMatch(/else this\.embedPrefetch\.prefetch\(this\.turn\.currentText\(\)\);[^\n]*\n(?:\s*\}\n)?\s*this\.turnTick\(\);/);
   });
+
+    it('a hung prefetch never delays the answer: the real call runs beside it and decides', async () => {
+        let n = 0;
+        const p = createEmbedPrefetch({ embed: () => (++n === 1 ? new Promise<number[]>(() => { /* hangs */ }) : Promise.resolve([2])), wanted: () => true, scope: () => 'g', log: () => { /* quiet */ } });
+        p.prefetch('What is a deadlock?');
+        await expect(p.get('What is a deadlock?')).resolves.toEqual([2]);
+    });
+
+    it('a prefetch that lands first is still used while the real call is open', async () => {
+        let n = 0, land!: (v: number[]) => void;
+        const p = createEmbedPrefetch({ embed: () => (++n === 1 ? new Promise<number[]>((r) => { land = r; }) : new Promise<number[]>(() => { /* slower */ })), wanted: () => true, scope: () => 'g', log: () => { /* quiet */ } });
+        p.prefetch('What is a deadlock?');
+        const got = p.get('What is a deadlock?');
+        land([1]);
+        await expect(got).resolves.toEqual([1]);
+    });
+
+    it('a failed prefetch is logged and the real call decides, its failure included', async () => {
+        const lines: string[] = [];
+        const p = createEmbedPrefetch({ embed: () => Promise.reject(new Error('429 quota')), wanted: () => true, scope: () => 'g', log: (l) => lines.push(l) });
+        p.prefetch('What is a deadlock?');
+        await expect(p.get('What is a deadlock?')).rejects.toThrow('429 quota');
+        expect(lines.some((l) => /prefetch failed: 429 quota/.test(l))).toBe(true);
+    });
 });
