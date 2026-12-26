@@ -183,16 +183,6 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({ onEndMeeting, ove
         return () => window.removeEventListener('storage', handleStorage);
     }, []);
 
-    // Auto-scroll to bottom on every messages update when toggle is enabled.
-    // 'auto' (instant) instead of 'smooth' is intentional: streaming tokens fire
-    // this effect tens of times per second; smooth would restart the animation
-    // each time and never reach bottom, producing visible chase/jitter.
-    useEffect(() => {
-        if (!autoScroll) return;
-        if (messages.length === 0) return;
-        messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
-    }, [messages, autoScroll]);
-
     // Mirror live streaming metrics onto the in-flight system message
     useEffect(() => {
         const id = streamingMsgIdRef.current;
@@ -232,6 +222,83 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({ onEndMeeting, ove
     // bottom of the conversation stays visually pinned as scrollMaxH grows.
     // iMessage does the same when its window resizes.
     const wasAtBottomRef = useRef<boolean>(true);
+
+    // Auto-scroll. `followingRef` = toggle on AND the user has not scrolled up. Only an upward move that
+    // leaves the bottom is the user's: text growth moves nothing and our own scrolls only go down.
+    const followingRef = useRef(autoScroll);
+    const lastScrollRef = useRef<{ el: Element | null; top: number }>({ el: null, top: 0 });
+    const seenAnswerIdsRef = useRef<Set<string>>(new Set());
+    const [answerBelow, setAnswerBelow] = useState(false);
+    const BOTTOM_TOLERANCE_PX = 40;
+    const bottomGap = (el: Element) => el.scrollHeight - el.scrollTop - el.clientHeight;
+
+    const readUserScroll = () => {
+        const el = scrollContainerRef.current;
+        if (!el) return;
+        // A remounted container starts at 0: not a scroll up.
+        const last = lastScrollRef.current.el === el ? lastScrollRef.current.top : el.scrollTop;
+        const movedUp = el.scrollTop < last;
+        const movedDown = el.scrollTop > last;
+        lastScrollRef.current = { el, top: el.scrollTop };
+        const gap = bottomGap(el);
+        // gap <= 1 is at the bottom, also when the browser clamped there after content shrank. Standing still
+        // near the bottom resumes nothing: a gentle scroll up stays within the tolerance.
+        if (movedUp && gap > 1) {
+            followingRef.current = false;
+        } else if (gap <= 1 || (movedDown && gap <= BOTTOM_TOLERANCE_PX)) {
+            followingRef.current = autoScroll;
+        }
+    };
+
+    const handleChatScroll = () => {
+        readUserScroll();
+        const el = scrollContainerRef.current;
+        if (el && bottomGap(el) <= BOTTOM_TOLERANCE_PX) setAnswerBelow(false);
+    };
+
+    const jumpToNewest = () => {
+        messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
+        const el = scrollContainerRef.current;
+        if (el) lastScrollRef.current = { el, top: el.scrollTop };
+    };
+
+    // Turning the toggle on follows (the effect below then jumps); off stops.
+    useEffect(() => {
+        followingRef.current = autoScroll;
+    }, [autoScroll]);
+
+    // 'auto' (instant) instead of 'smooth' is intentional: streaming tokens fire
+    // this effect tens of times per second; smooth would restart the animation
+    // each time and never reach bottom, producing visible chase/jitter.
+    useEffect(() => {
+        if (messages.length === 0) {
+            followingRef.current = autoScroll;
+            lastScrollRef.current = { el: null, top: 0 };
+            seenAnswerIdsRef.current.clear();
+            setAnswerBelow(false);
+            return;
+        }
+        // The user's scroll event may still be queued: read the position before moving it.
+        readUserScroll();
+        const fresh = messages.filter((m) => m.role === 'system' && !seenAnswerIdsRef.current.has(m.id));
+        fresh.forEach((m) => seenAnswerIdsRef.current.add(m.id));
+        if (followingRef.current) {
+            jumpToNewest();
+            setAnswerBelow(false);
+            return;
+        }
+        const el = scrollContainerRef.current;
+        if (!el) return;
+        if (bottomGap(el) <= 1) {
+            setAnswerBelow(false);
+        } else {
+            const row = el.children[messages.indexOf(fresh[0])];   // one row per message, in order; none when nothing is new
+            // "Below" = less than the tolerance of its start is in view.
+            if (row && row.getBoundingClientRect().top >= el.getBoundingClientRect().top + el.clientHeight - BOTTOM_TOLERANCE_PX) {
+                setAnswerBelow(true);
+            }
+        }
+    }, [messages, autoScroll]);
     // Captures data from onCaptureAndProcess before the React state flush so
     // handleWhatToSay() can access it even in React 18 concurrent mode (where
     // a plain setTimeout(0) may fire before setAttachedContext flushes).
@@ -520,7 +587,7 @@ const NativelyInterface: React.FC<NativelyInterfaceProps> = ({ onEndMeeting, ove
             ease: [0.65, 0, 0.35, 1],
             duration: 0.7,
             onUpdate: () => {
-                if (!wasAtBottomRef.current) return;
+                if (!wasAtBottomRef.current || !followingRef.current) return;
                 const c = scrollContainerRef.current;
                 if (!c) return;
                 // scrollMaxH is derived from shellWidth, so on every tick the
@@ -2646,7 +2713,7 @@ Provide only the answer, nothing else.`;
 
                             {/* Chat History - Only show if there are messages OR active states */}
                             {(messages.length > 0 || isManualRecording || isProcessing) && (
-                                <motion.div ref={scrollContainerRef} className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3 no-drag" style={{ scrollbarWidth: 'none', minHeight: '60px' }}>
+                                <motion.div ref={scrollContainerRef} onScroll={handleChatScroll} className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3 no-drag" style={{ scrollbarWidth: 'none', minHeight: '60px' }}>
                                     {messages.map((msg) => {
                                         // Every row spans the full inner width of the scroll
                                         // container, which itself rides the shell's animated
@@ -2789,6 +2856,24 @@ Provide only the answer, nothing else.`;
                                     )}
                                     <div ref={messagesEndRef} />
                                 </motion.div>
+                            )}
+
+                            {/* Zero-height anchor: the button floats over the chat's bottom edge without moving the layout. */}
+                            {answerBelow && (
+                                <div className="relative h-0 shrink-0 z-10">
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            followingRef.current = autoScroll;
+                                            jumpToNewest();
+                                            setAnswerBelow(false);
+                                        }}
+                                        className={`absolute bottom-1 left-1/2 -translate-x-1/2 flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-medium border whitespace-nowrap interaction-base interaction-press no-drag ${quickActionClass}`}
+                                        style={appearance.chipStyle}
+                                    >
+                                        <ArrowDownToLine className="w-3 h-3" /> New answer below
+                                    </button>
+                                </div>
                             )}
 
                             {/* Quick Actions - Minimal & Clean */}
@@ -3018,7 +3103,7 @@ Provide only the answer, nothing else.`;
                                             </button>
                                         </div>
 
-                                        {/* Auto-scroll Toggle: same key + 'storage' event as Settings; the autoScroll effect jumps to the newest message when turned on */}
+                                        {/* Auto-scroll Toggle: same key + 'storage' event as Settings; turning it on jumps to the newest message and follows it */}
                                         <div className="relative">
                                             <button
                                                 aria-label="Auto-scroll"
