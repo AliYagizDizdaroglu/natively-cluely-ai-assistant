@@ -146,6 +146,8 @@ const WARMUP_TINY_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAA
 const GROQ_MODEL = "llama-3.3-70b-versatile"
 /** No first word this long after a screenshot question: the local Qwen4 starts beside Google (user ruling 2026-12-27). */
 export const QWEN_SCREENSHOT_START_MS = 8_000
+/** Ends a screen answer that a spoken question cut after its grace (LLAMA_PICTURE_GRACE_MS). */
+const QWEN_CUT_SHORT_LINE = '\n\n[Cut short: the local model was needed for a spoken question]'
 /** A local-server error for a log line. llamaChatStream quotes a line it cannot parse, and that line can hold answer text. */
 const llamaWhyLine = (e: unknown): string => {
   const m = (e as Error)?.message ?? String(e);
@@ -3295,8 +3297,13 @@ This rule overrides ALL other instructions including formatting, brevity, or out
         yield* winner.gen;
       } catch (e) {
         // The words on screen stand; no other model writes over them.
-        if (e instanceof LlamaPreemptedError) console.log('[LLMHelper] screenshot qwen: aborted reason=spoken-answer');
-        else if (winner.model === 'qwen-local') console.warn(`[LLMHelper] screenshot qwen: aborted reason=${llamaWhyLine(e)}`);
+        if (e instanceof LlamaPreemptedError) {
+          // Text is on screen: it stays, and the last line says why it ends here (an error would read as a failure).
+          console.log('[LLMHelper] screenshot qwen: aborted reason=spoken-answer');
+          yield QWEN_CUT_SHORT_LINE;
+          return;
+        }
+        if (winner.model === 'qwen-local') console.warn(`[LLMHelper] screenshot qwen: aborted reason=${llamaWhyLine(e)}`);
         throw e;
       } finally {
         qwenLive = false;

@@ -8,7 +8,7 @@ import * as cp from 'child_process';
 import { VERBAL_WHAT_TO_ANSWER_PROMPT } from './prompts';
 import {
     localLlamaEnabled, llamaConfig, llamaArgs, describeLocalLlamaAtStartup, LLAMA_LOAD_MODE_NONE, LLAMA_LOAD_TIMEOUT_MS, LLAMA_SAMPLING,
-    qwenScreenshotEnabled, llamaSeesImages, LLAMA_VISION_CTX, LLAMA_VRAM_READER_MB,
+    qwenScreenshotEnabled, llamaSeesImages, LLAMA_VISION_CTX, LLAMA_VRAM_READER_MB, LLAMA_READER_RETRY_MS,
     startLlama, stopLlama, killLlamaSync, llamaStartupCleanup, llamaState, llamaWhy, resetLlamaForTest, setLlamaCrashHandler, LLAMA_COMMIT_MB, LLAMA_COMMIT_CEILING, LLAMA_VRAM_MB, parseCommit, parseVram, probeResources, meetingResourcesLine, checkLlamaFrozen, FREEZE_HEALTH_TIMEOUT_MS, FREEZE_HEALTH_TRIES, FREEZE_HEALTH_GAP_MS, WATCHDOG_SRC, watchdogImageCheck, watchdogDecision, type LlamaDeps,
 } from './llamaServer';
 
@@ -1284,6 +1284,56 @@ describe('the screenshot reader', () => {
         expect(llamaSeesImages()).toBe(false);
         expect(lines(w)).toHaveLength(3);
     });
+    // the server fails only while it was started with the reader: 'warm' = its first request fails, 'exit' = it dies loading, 'hang' = never healthy
+    function failing(how: 'warm' | 'exit' | 'hang', o: { always?: boolean; vram?: number[] } = {}) {
+        let probe = 0;
+        const vram = o.vram ?? [16_000];
+        const w = world({ ...withReader, resources: async () => ({ commitUsedMB: 20_000, commitLimitMB: 60_000, vramFreeMB: vram[Math.min(probe++, vram.length - 1)] }) });
+        const real = w.deps.fetch, spawn = w.deps.spawn;
+        const bad = () => o.always || [...w.spawns].reverse().find((s) => s.file === CFG.exe)!.args.includes('--mmproj');
+        w.deps.fetch = (async (url: string, init: RequestInit) => {
+            if (bad() && how === 'hang') return new Response('{}', { status: 503 });
+            if (bad() && how === 'warm' && url.includes('/v1/chat')) return new Response('boom', { status: 500 });
+            return real(url, init);
+        }) as typeof fetch;
+        if (how === 'exit') w.deps.spawn = (file, args, opts) => { const c = spawn(file, args, opts) as any; if (file === CFG.exe && bad()) queueMicrotask(() => c.emit('exit', 1)); return c; };
+        return w;
+    }
+    const servers = (w: World) => w.spawns.filter((s) => s.file === CFG.exe).map((s) => s.args);
+    for (const how of ['warm', 'exit', 'hang'] as const) {
+        it(`a load that fails with the reader (${how}) is started once more without it, with one line`, async () => {
+            const w = failing(how);
+            await startLlama(ON1, w.deps);
+            expect(servers(w)).toEqual([READER, TODAY]);
+            expect(llamaState()).toBe('ready');
+            expect(llamaSeesImages()).toBe(false);
+            expect(lines(w).filter((l) => l.startsWith('screenshot reader'))).toEqual([expect.stringMatching(/^screenshot reader dropped: the load failed \(.+\); starting once more without it$/)]);
+        });
+    }
+    it('the second start makes today\'s memory check after the dead server\'s memory is back', async () => {
+        const w = failing('warm', { vram: [16_000, 13_899] });
+        const before = w.t();
+        await startLlama(ON1, w.deps);
+        expect(w.t() - before).toBeGreaterThanOrEqual(LLAMA_READER_RETRY_MS);
+        expect(servers(w)).toEqual([READER]);
+        expect(llamaState()).toBe('unavailable');
+        expect(llamaWhy()).toBe('UNAVAILABLE vram free 13,899 < 13,900 MiB');
+    });
+    it('the second start fails too: down as today, two starts only', async () => {
+        const w = failing('warm', { always: true });
+        await startLlama(ON1, w.deps);
+        expect(servers(w)).toEqual([READER, TODAY]);
+        expect(llamaState()).toBe('down');
+    });
+    it('a meeting that ends during the wait starts nothing more', async () => {
+        const w = failing('warm');
+        const sleep = w.deps.sleep;
+        w.deps.sleep = async (ms, signal) => { if (ms === LLAMA_READER_RETRY_MS) void stopLlama(w.deps); return sleep(ms, signal); };
+        await startLlama(ON1, w.deps);
+        expect(servers(w)).toEqual([READER]);
+        expect(llamaState()).toBe('off');
+    });
+
     it('the startup line shows the arguments the switch and the file give; a bad switch refuses the start', () => {
         const line = (env: NodeJS.ProcessEnv, exists: (p: string) => boolean) => describeLocalLlamaAtStartup(env, exists, HOME)[0];
         expect(line({}, () => true)).toContain(`args=${READER.join(' ')}`);

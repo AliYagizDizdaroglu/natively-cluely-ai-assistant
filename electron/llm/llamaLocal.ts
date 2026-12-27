@@ -38,11 +38,14 @@ export type LlamaDoneInfo = QwenDoneInfo & { reasoningChars: number };
 export type LlamaImage = { mimeType: string; data: string };   // base64
 
 /**
- * The server does one request at a time (-np 1). A SPOKEN request (no images) always has priority: it aborts every picture request in
- * flight before it is sent, and while one is out no picture request should be started (llamaBusy).
+ * The server does one request at a time (-np 1). A SPOKEN request (no images) has priority: before it is sent it aborts every picture
+ * request that has shown no text, and while one is out no picture request should be started (llamaBusy). A picture answer with text
+ * already on screen is left to finish for LLAMA_PICTURE_GRACE_MS, and only then cut.
  */
+export const LLAMA_PICTURE_GRACE_MS = 8000;
 let spokenOut = 0;
-const pictureStops = new Set<() => void>();
+type Picture = { shown: boolean; done: Promise<void>; stop: () => void };
+const pictures = new Set<Picture>();
 export const llamaBusy = (): boolean => spokenOut > 0;
 export class LlamaPreemptedError extends Error {
     constructor() { super('the local model was needed for a spoken answer'); this.name = 'LlamaPreemptedError'; }
@@ -107,20 +110,23 @@ export async function* llamaChatStream(a: LlamaChatArgs): AsyncGenerator<string,
     const ctl = new AbortController();
     let deadlineHit = false;
     let sawFirst = false;
-    let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => { deadlineHit = true; ctl.abort(); }, firstTokenMs);
+    let timer: ReturnType<typeof setTimeout> | null = null;   // armed when the request is sent, not while it waits for a picture answer
     const clearDeadline = () => { if (timer) { clearTimeout(timer); timer = null; } };
     let totalHit = false;
     let silenceHit = false;
-    const totalTimer = setTimeout(() => { totalHit = true; ctl.abort(); }, QWEN_TOTAL_MS);
+    let totalTimer: ReturnType<typeof setTimeout> | undefined;
     const images = a.images?.length ? a.images : null;
     let preempted = false;
     let release: () => void;
+    let picture: Picture | null = null;
     if (images) {
-        const stop = () => { preempted = true; ctl.abort(); };
-        pictureStops.add(stop);
-        release = () => { pictureStops.delete(stop); };
+        let finish!: () => void;
+        // A stopped picture is forgotten here and now: one that sits at a yield and is never pulled again reaches no `finally`.
+        const me: Picture = { shown: false, done: new Promise<void>((r) => { finish = r; }), stop: () => { preempted = true; ctl.abort(); release(); } };
+        picture = me;
+        pictures.add(me);
+        release = () => { pictures.delete(me); finish(); };
     } else {
-        for (const stop of [...pictureStops]) stop();
         spokenOut++;
         let out = true;
         release = () => { if (out) { out = false; spokenOut--; } };
@@ -129,6 +135,22 @@ export async function* llamaChatStream(a: LlamaChatArgs): AsyncGenerator<string,
     const onStop = () => { ctl.abort(); release(); };
     if (a.signal) { if (a.signal.aborted) onStop(); else a.signal.addEventListener('abort', onStop, { once: true }); }
     try {
+        if (!images && pictures.size) {
+            for (const p of pictures) if (!p.shown) p.stop();
+            const writing = [...pictures].filter((p) => p.shown);
+            if (writing.length && !ctl.signal.aborted) {
+                let grace: ReturnType<typeof setTimeout> | undefined;
+                await Promise.race([
+                    Promise.all(writing.map((p) => p.done)),
+                    new Promise<void>((r) => { grace = setTimeout(r, LLAMA_PICTURE_GRACE_MS); }),
+                    new Promise<void>((r) => ctl.signal.addEventListener('abort', () => r(), { once: true })),
+                ]);
+                clearTimeout(grace);
+                if (!ctl.signal.aborted) for (const p of writing) if (pictures.has(p)) p.stop();
+            }
+        }
+        timer = setTimeout(() => { deadlineHit = true; ctl.abort(); }, firstTokenMs);
+        totalTimer = setTimeout(() => { totalHit = true; ctl.abort(); }, QWEN_TOTAL_MS);
         const res = await fetchImpl(`http://127.0.0.1:${a.port ?? LLAMA_DEFAULT_PORT}/v1/chat/completions`, {
             method: 'POST', signal: ctl.signal, headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
@@ -176,11 +198,11 @@ export async function* llamaChatStream(a: LlamaChatArgs): AsyncGenerator<string,
             let i: number;
             while ((i = buf.indexOf('\n')) >= 0) {
                 const piece = handle(buf.slice(0, i)); buf = buf.slice(i + 1);
-                if (piece) { sawFirst = true; clearDeadline(); yield piece; }
+                if (piece) { sawFirst = true; clearDeadline(); if (picture) picture.shown = true; yield piece; }
                 if (ended) break outer;
             }
         }
-        if (!ended && buf.trim()) { const piece = handle(buf); if (piece) { sawFirst = true; clearDeadline(); yield piece; } }
+        if (!ended && buf.trim()) { const piece = handle(buf); if (piece) { sawFirst = true; clearDeadline(); if (picture) picture.shown = true; yield piece; } }
         if (finish !== undefined || timings) {
             a.onDone?.({
                 promptTok: timings?.prompt_n ?? 0, promptMs: Math.round(timings?.prompt_ms ?? 0),
