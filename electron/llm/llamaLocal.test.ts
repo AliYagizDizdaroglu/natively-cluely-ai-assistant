@@ -5,7 +5,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 const srv = vi.hoisted(() => ({ checkLlamaFrozen: vi.fn(async (_reason: string) => undefined) }));
 vi.mock('./llamaServer', async (orig) => ({ ...(await orig<typeof import('./llamaServer')>()), ...srv }));
 
-import { llamaChatStream, llamaBusy, countLlamaTokens, LlamaPreemptedError, LLAMA_DEFAULT_PORT, LLAMA_SAMPLING, LLAMA_SILENCE_MS } from './llamaLocal';
+import { llamaChatStream, llamaBusy, countLlamaTokens, LlamaPreemptedError, LLAMA_PICTURE_GRACE_MS, LLAMA_DEFAULT_PORT, LLAMA_SAMPLING, LLAMA_SILENCE_MS } from './llamaLocal';
 import { QwenDeadlineError, QwenTotalTimeoutError } from './qwenLocal';
 import { QWEN_FIRST_TOKEN_MS, QWEN_TOTAL_MS } from './qwenFallback';
 
@@ -282,12 +282,63 @@ describe('llamaChatStream with images', () => {
         expect(llamaBusy()).toBe(false);
     });
 
-    it('a spoken request cuts a picture answer that is already streaming', async () => {
+    it('a picture answer with text shown is left alone for 8 s, then cut, and only then is the spoken request sent', async () => {
+        vi.useFakeTimers();
+        expect(LLAMA_PICTURE_GRACE_MS).toBe(8000);
         const pic = image(sseFetch([delta('one')], { hang: true }));
         expect((await pic.next()).value).toBe('one');
         const spoken = collect(run(sseFetch([delta('s'), FINAL])));
-        await expect(pic.next()).rejects.toBeInstanceOf(LlamaPreemptedError);
+        await vi.advanceTimersByTimeAsync(7_999);
+        expect(calls).toHaveLength(1);
+        expect(calls[0].signal!.aborted).toBe(false);
+        expect(llamaBusy()).toBe(true);
+        await vi.advanceTimersByTimeAsync(1);
         expect(await spoken).toEqual(['s']);
+        await expect(pic.next()).rejects.toBeInstanceOf(LlamaPreemptedError);
+    });
+
+    it('a picture answer nobody pulls again is forgotten once cut: the next spoken request is sent at once', async () => {
+        vi.useFakeTimers();
+        await image(sseFetch([delta('one')], { hang: true })).next();
+        const first = collect(run(sseFetch([delta('a'), FINAL])));
+        await vi.advanceTimersByTimeAsync(8_000);
+        await first;
+        const spoken = run(sseFetch([delta('b'), FINAL]));
+        const second = spoken.next();
+        expect(calls).toHaveLength(3);
+        await second;
+        await spoken.return(undefined);
+    });
+
+    it('a picture answer that finishes inside the 8 s is not cut; the spoken request goes out right after it', async () => {
+        const pic = image(sseFetch([delta('one'), delta('two'), FINAL], { gap: 20 }));
+        expect((await pic.next()).value).toBe('one');
+        const spoken = collect(run(sseFetch([delta('s'), FINAL])));
+        expect(calls).toHaveLength(1);
+        expect(await collect(pic)).toEqual(['two']);
+        expect(await spoken).toEqual(['s']);
+        expect(calls).toHaveLength(2);
+    });
+
+    it('the first-word deadline of a spoken request starts when it is sent, not while it waits', async () => {
+        vi.useFakeTimers();
+        const pic = image(sseFetch([delta('one')], { hang: true }));
+        await pic.next();
+        const spoken = collect(run(sseFetch([delta('s'), FINAL], { delay: 2000 })));   // 8,000 waiting + 2,000 > the 8,333 deadline
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(await spoken).toEqual(['s']);
+    });
+
+    it('a spoken request given up while waiting leaves the picture answer running', async () => {
+        const ctl = new AbortController();
+        const pic = image(sseFetch([delta('one'), delta('two'), FINAL], { gap: 20 }));
+        await pic.next();
+        const spoken = collect(run(sseFetch([delta('s')]), { signal: ctl.signal }));
+        spoken.catch((): void => undefined);
+        ctl.abort();
+        expect(await collect(pic)).toEqual(['two']);
+        await expect(spoken).rejects.toThrow('aborted');
+        expect(llamaBusy()).toBe(false);
     });
 
     it('a picture does not abort another picture or a spoken answer', async () => {
