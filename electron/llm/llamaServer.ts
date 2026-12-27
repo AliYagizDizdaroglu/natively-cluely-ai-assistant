@@ -14,6 +14,8 @@ export const LOCAL_LLAMA_ENV = 'NATIVELY_LOCAL_LLAMA';
 export const LLAMA_EXE_ENV = 'NATIVELY_LLAMA_EXE';
 export const LLAMA_MODEL_ENV = 'NATIVELY_LLAMA_MODEL';
 export const LLAMA_PORT_ENV = 'NATIVELY_LLAMA_PORT';
+/** The server's picture reader and the screenshot chain's Qwen4 leg (27 Dec 2026): unset/''/'1' on, '0' off (the server and the chain as before). */
+export const QWEN_SCREENSHOT_ENV = 'NATIVELY_QWEN_SCREENSHOT';
 // qwenFallback.ts owns this flag; named here, not imported, so the two modules do not import each other (qwenShadow does the same).
 // llamaServer.test.ts pins that the spelling agrees with qwenFallback's QWEN_FALLBACK_ENV.
 const QWEN_FALLBACK_FLAG_ENV = 'NATIVELY_QWEN_FALLBACK';
@@ -50,6 +52,12 @@ export const LLAMA_COMMIT_MB = 16_400;
 export const LLAMA_COMMIT_CEILING = 0.90;
 /** VRAM the load needs: measured peak 14,311 MiB from a 919 MiB baseline = 13,392, plus a 500 MiB margin. */
 export const LLAMA_VRAM_MB = 13_900;
+/**
+ * With the picture reader (bench 2026-12-27, night-1227/qwen-vision/REPORT.md): the context is halved (longest recorded spoken prompt 5,726
+ * tokens + 1,024 answer = 6,750) and the load needs 15,200 MiB (server peak 14,163 MiB + 1,024 that must stay free).
+ */
+export const LLAMA_VISION_CTX = 8192;
+export const LLAMA_VRAM_READER_MB = 15_200;
 
 /**
  * q4-default: unset, empty or '1' is on; exactly '0' is off; anything else is refused (a typo must not fly silently, on or off). Also off
@@ -62,6 +70,17 @@ export function localLlamaEnabled(env: NodeJS.ProcessEnv = process.env): boolean
     if (raw && raw !== '1') throw new Error(`${LOCAL_LLAMA_ENV}="${raw}" is not "1"/unset (on) or "0" (off); a typo must not fly silently on or off`);
     return env[QWEN_FALLBACK_FLAG_ENV]?.trim() !== '0';
 }
+
+/** Unset, empty or '1' is on; exactly '0' is off; anything else is refused. Read per call. */
+export function qwenScreenshotEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+    const raw = env[QWEN_SCREENSHOT_ENV]?.trim();
+    if (raw === '0') return false;
+    if (raw && raw !== '1') throw new Error(`${QWEN_SCREENSHOT_ENV}="${raw}" is not "1"/unset (on) or "0" (off); a typo must not fly silently on or off`);
+    return true;
+}
+
+/** The picture reader of the default model (llama.cpp --mmproj), on the graphics card. */
+export const llamaReaderPath = (home: string = os.homedir()): string => path.join(home, 'natively-models', 'dl-1227v', 'mmproj-Qwen4-35B-A3B-BF16.gguf');
 
 export interface LlamaConfig { exe: string; model: string; port: number; pidFile: string; logFile: string }
 
@@ -89,9 +108,10 @@ export function llamaConfig(env: NodeJS.ProcessEnv = process.env, home: string =
 }
 
 /** The q4-1209 command line (config.mjs R0_FLAGS + flags.mjs buildArgs) with the port changed to the app's. `-lm none` per LLAMA_LOAD_MODE_NONE. */
-export function llamaArgs(cfg: LlamaConfig, loadModeNone: boolean = LLAMA_LOAD_MODE_NONE): string[] {
+export function llamaArgs(cfg: LlamaConfig, loadModeNone: boolean = LLAMA_LOAD_MODE_NONE, reader: string | null = null): string[] {
     return [
-        '-m', cfg.model, '-ngl', '99', '-c', '16384', '-fa', 'on', '-b', '2048', '-ub', '1024', '-np', '1', '--cache-ram', '24576', '--jinja',
+        '-m', cfg.model, '-ngl', '99', '-c', String(reader ? LLAMA_VISION_CTX : 16384), '-fa', 'on', '-b', '2048', '-ub', reader ? '512' : '1024', '-np', '1', '--cache-ram', '24576', '--jinja',
+        ...(reader ? ['--mmproj', reader] : []),
         ...(loadModeNone ? ['-lm', 'none'] : []),
         '--port', String(cfg.port),
     ];
@@ -116,7 +136,9 @@ export function describeLocalLlamaAtStartup(
     if (!exists(cfg.exe)) return ['[Main] local llama: UNAVAILABLE missing exe'];
     if (!exists(cfg.model)) return ['[Main] local llama: UNAVAILABLE missing model'];
     const mode = env[LOCAL_LLAMA_ENV]?.trim() ? 'on' : 'on (default)';
-    return [`[Main] local llama: ${mode} model=${path.basename(cfg.model)} port=${cfg.port} args=${llamaArgs(cfg).join(' ')}`];
+    // The arguments the switch and the file give; a meeting start with too little graphics memory drops the reader again (and says so).
+    const reader = qwenScreenshotEnabled(env) && exists(llamaReaderPath(home)) ? llamaReaderPath(home) : null;
+    return [`[Main] local llama: ${mode} model=${path.basename(cfg.model)} port=${cfg.port} args=${llamaArgs(cfg, LLAMA_LOAD_MODE_NONE, reader).join(' ')}`];
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -237,6 +259,8 @@ const LOOKUP_TIMEOUT_MS = 10_000;
 interface Session {
     pid: number | undefined; watchdogPid: number | undefined; exited: boolean; stopping: boolean; ctl: AbortController;
     cfg: LlamaConfig;
+    /** Spawned with the picture reader. */
+    reader?: boolean;
     /** The freeze check killed this server; `checking` is set while one runs. */
     frozen?: boolean; checking?: boolean;
 }
@@ -257,6 +281,8 @@ const setState = (s: LlamaState) => { state = s; };
 let why = '';
 export const llamaState = (): LlamaState => state;
 export const llamaWhy = (): string => why;
+/** The ready server takes pictures. */
+export const llamaSeesImages = (): boolean => state === 'ready' && !!session?.reader;
 /** Called once when a READY server exits by itself or is killed as frozen (not on a stop or quit, nor during the load or warm-up). qwenFallback sets it per meeting. */
 let onCrash: (() => void) | null = null;
 export const setLlamaCrashHandler = (cb: () => void): void => { onCrash = cb; };
@@ -397,7 +423,15 @@ async function runStart(env: NodeJS.ProcessEnv, d: LlamaDeps, myGen: number): Pr
         return unavailable(`commit ${n(r.commitUsedMB)}+${n(LLAMA_COMMIT_MB)} > ${Math.round(LLAMA_COMMIT_CEILING * 100)}% of ${n(r.commitLimitMB)} MB`);
     }
     if (r.vramFreeMB < LLAMA_VRAM_MB) return unavailable(`vram free ${n(r.vramFreeMB)} < ${n(LLAMA_VRAM_MB)} MiB`);
-    const s: Session = { pid: undefined, watchdogPid: undefined, exited: false, stopping: false, ctl: new AbortController(), cfg };
+    // The picture reader, only when its file is there and the memory allows: else the server starts exactly as before, text only.
+    let reader: string | null = null;
+    if (qwenScreenshotEnabled(env)) {
+        const file = llamaReaderPath(d.home);
+        if (!d.fs.existsSync(file)) d.log('screenshot reader skipped reason=missing reader file');
+        else if (r.vramFreeMB < LLAMA_VRAM_READER_MB) d.log(`screenshot reader skipped reason=vram free ${n(r.vramFreeMB)} < ${n(LLAMA_VRAM_READER_MB)} MiB`);
+        else reader = file;
+    }
+    const s: Session = { pid: undefined, watchdogPid: undefined, exited: false, stopping: false, ctl: new AbortController(), cfg, reader: !!reader };
     session = s;
     const stale = await cleanStale(cfg, d, true);
     if (s.stopping) return;   // N2: stopped meanwhile: do not touch the module state a newer start may own
@@ -407,7 +441,7 @@ async function runStart(env: NodeJS.ProcessEnv, d: LlamaDeps, myGen: number): Pr
     let fd: number | 'ignore' = 'ignore';
     try { d.fs.mkdirSync(path.dirname(cfg.logFile), { recursive: true }); fd = d.fs.openSync(cfg.logFile, 'w'); } catch { /* no log file: the server still runs */ }
     const t0 = d.now();
-    const child = d.spawn(cfg.exe, llamaArgs(cfg), { windowsHide: true, stdio: ['ignore', fd, fd] });
+    const child = d.spawn(cfg.exe, llamaArgs(cfg, LLAMA_LOAD_MODE_NONE, reader), { windowsHide: true, stdio: ['ignore', fd, fd] });
     if (typeof fd === 'number') { try { d.fs.closeSync(fd); } catch { /* ignore */ } }
     s.pid = child.pid;
     child.on('error', (e: NodeJS.ErrnoException) => {
@@ -451,7 +485,10 @@ async function runStart(env: NodeJS.ProcessEnv, d: LlamaDeps, myGen: number): Pr
     setState('warming');
     d.log(`ready ${d.now() - t0}ms`);
     await warmUp(s, cfg, d);   // a failure marks the session exited and the state down (M4)
-    if (!s.exited && !s.stopping) setState('ready');
+    if (!s.exited && !s.stopping) {
+        setState('ready');
+        if (s.reader) d.log('screenshot reader on');
+    }
 }
 
 /** The process is gone (the watchdog exits by itself within ~1 s): Windows may reuse the pids, so no later stop may kill them. */

@@ -32,8 +32,8 @@ import {
 } from "./llm/qwenFallback"
 import { geminiFailDrillEnter, drilledLeg } from "./services/faultDrill"
 import { ollamaChatStream, QwenDeadlineError, QwenTotalTimeoutError } from "./llm/qwenLocal"
-import { llamaChatStream, cueRuleToUser } from "./llm/llamaLocal"
-import { llamaState, llamaConfig, localLlamaEnabled } from "./llm/llamaServer"
+import { llamaChatStream, cueRuleToUser, countLlamaTokens, llamaBusy, LlamaPreemptedError, type LlamaImage } from "./llm/llamaLocal"
+import { llamaState, llamaConfig, localLlamaEnabled, llamaSeesImages, qwenScreenshotEnabled, LLAMA_SAMPLING, LLAMA_VISION_CTX } from "./llm/llamaServer"
 import { deepVariableReplacer, getByPath, injectImageIntoMessages } from './utils/curlUtils';
 import curl2Json from "@bany/curl-to-json";
 import { CustomProvider, CurlProvider } from './services/CredentialsManager';
@@ -143,6 +143,13 @@ function isRetryableGemmaError(err: any): boolean {
 // path in a warmup without a meaningful upload. See warmupGemmaVision().
 const WARMUP_TINY_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
 const GROQ_MODEL = "llama-3.3-70b-versatile"
+/** No first word this long after a screenshot question: the local Qwen4 starts beside Google (user ruling 2026-12-27). */
+export const QWEN_SCREENSHOT_START_MS = 8_000
+/** A local-server error for a log line. llamaChatStream quotes a line it cannot parse, and that line can hold answer text. */
+const llamaWhyLine = (e: unknown): string => {
+  const m = (e as Error)?.message ?? String(e);
+  return m.startsWith('malformed') ? 'malformed server line' : m.slice(0, 160);
+}
 const OPENAI_MODEL = "gpt-5.4"
 const CLAUDE_MODEL = "claude-sonnet-4-6"
 const MAX_OUTPUT_TOKENS = 65536
@@ -3164,6 +3171,10 @@ This rule overrides ALL other instructions including formatting, brevity, or out
    * from streamWithGeminiModel's own plumbing (LOW, which thinkingLevelForModel maps to HIGH for 3.5-lite).
    * The images go to every model through the same call. The winner is announced as
    * `__model_source:<model>__` (no "_" in the label), Gemma by streamWithGemmaGuarded's own sentinel.
+   *
+   * 27 Dec 2026, NATIVELY_QWEN_SCREENSHOT (default on): the local Qwen4 (`qwen-local`) sits between 3.1-lite and Gemma. It starts when both
+   * Flash Lites have failed, or BESIDE them when there is no first word QWEN_SCREENSHOT_START_MS after the question; the first real text
+   * wins and the others are aborted. Gemma starts only after all three have failed. See screenshotQwenLeg for when Qwen4 declines.
    */
   private async * streamScreenshotChain(
     userContent: string,
@@ -3174,13 +3185,20 @@ This rule overrides ALL other instructions including formatting, brevity, or out
     // 15 s (was the verbal race's 10 s): the first live screenshot answer, 2026-10-18, took 8.7 s to its first token on
     // 3.5-lite HIGH (2235 thinking tokens); 15 s leaves headroom. See screenshotFirstTokenTimeoutMs in geminiThinking.ts.
     const timeoutMs = screenshotFirstTokenTimeoutMs();
+    const t0 = Date.now();
+    const qwenOn = qwenScreenshotEnabled();
+    // Cuts Google's Flash Lite legs: the caller's close, or Qwen4 writing first.
+    const google = new AbortController();
+    const onClose = () => google.abort();
+    if (signal?.aborted) google.abort(); else signal?.addEventListener('abort', onClose, { once: true });
+    type Win = { gen: AsyncGenerator<string, void, unknown>; first: string; model: string };
     // Levels are explicit: HIGH and LOW whatever NATIVELY_GEMINI_THINKING_LEVEL says.
     const legs: Array<[string, GeminiThinkingLevel]> = [[GEMINI_FLASH_FALLBACK_MODEL, 'HIGH'], [GEMINI_FLASH_MODEL, 'LOW']];
-    for (const [model, level] of legs) {
-      if (signal?.aborted) return;   // a close or a newer question: no further leg
+    const flashLegs = async (): Promise<Win | null> => { for (const [model, level] of legs) {
+      if (google.signal.aborted) return null;   // a close, a newer question, or Qwen4 won: no further leg
       const stop = new AbortController();
       const onAbort = () => stop.abort();
-      signal?.addEventListener('abort', onAbort, { once: true });
+      google.signal.addEventListener('abort', onAbort, { once: true });
       const gen = this.streamWithGeminiModel(userContent, model, imagePaths, systemInstruction, stop.signal, level);
       let timer: NodeJS.Timeout | undefined;
       let first: string | null = null;
@@ -3189,7 +3207,7 @@ This rule overrides ALL other instructions including formatting, brevity, or out
         first = await Promise.race([
           (async () => { for (;;) { const r = await gen.next(); if (r.done) return null; if (r.value) return r.value; } })(),
           new Promise<null>((resolve) => { timer = setTimeout(() => { failure = `no first token in ${timeoutMs}ms`; resolve(null); }, timeoutMs); }),
-          new Promise<null>((resolve) => { signal?.addEventListener('abort', () => resolve(null), { once: true }); }),
+          new Promise<null>((resolve) => { google.signal.addEventListener('abort', () => resolve(null), { once: true }); }),
         ]);
         if (first === null && !failure) failure = 'empty stream';
       } catch (err: any) {
@@ -3199,26 +3217,153 @@ This rule overrides ALL other instructions including formatting, brevity, or out
       }
       if (first === null) {
         stop.abort();   // a stalled request is cut at once; closing gen would queue behind its pending next()
-        if (signal?.aborted) return;
-        signal?.removeEventListener('abort', onAbort);
+        if (google.signal.aborted) return null;
+        google.signal.removeEventListener('abort', onAbort);
         console.warn(`[LLMHelper] screenshot chain: ${model} failed (${failure}) - trying the next model`);
         continue;
+      }
+      return { gen, first, model };
+    } return null; };
+
+    // Qwen4: at most one request per screenshot, and a decline at 8 s is asked again when both Flash Lites have failed (the server may be
+    // free or ready by then). `due` settles only with a Qwen4 win; a decline or a failure leaves the Flash legs to go on.
+    let qwenSent = false;
+    const qwenStop = new AbortController();
+    let qwenLive = false;   // a request that still can be aborted: only then is there a line to write about it
+    let qwen: Promise<Win | null> | null = null;
+    let due!: (w: Win) => void;
+    const qwenWon = new Promise<Win>((resolve) => { due = resolve; });
+    const startQwen = (reason: 'no-first-word' | 'both-failed') => {
+      if (qwen || !qwenOn || google.signal.aborted) return;
+      qwenLive = true;
+      qwen = this.screenshotQwenLeg(reason, userContent, imagePaths, systemInstruction, qwenStop.signal, t0, () => { qwenSent = true; });
+      void qwen.then((w) => { if (w) due(w); else qwenLive = false; });
+    };
+    const onCloseQwen = () => {
+      if (qwenLive) console.log('[LLMHelper] screenshot qwen: aborted reason=closed');
+      qwenStop.abort();
+    };
+    signal?.addEventListener('abort', onCloseQwen, { once: true });
+    const timer = qwenOn ? setTimeout(() => startQwen('no-first-word'), QWEN_SCREENSHOT_START_MS) : undefined;
+    const closed = new Promise<null>((resolve) => { signal?.addEventListener('abort', () => resolve(null), { once: true }); });
+    let flashFailed = false;   // both Flash Lites are over with no word
+    const flash = flashLegs().then((w) => { flashFailed = !w && !google.signal.aborted; return w; });
+    let winner: Win | null;
+    try {
+      winner = await Promise.race([
+        flash.then(async (w) => {
+          if (w) return w;
+          const early = qwen;
+          if (early) {
+            const won = await early;
+            if (won || qwenSent) return won;
+            qwen = null;
+          }
+          startQwen('both-failed');
+          return qwen;
+        }),
+        qwenWon,
+        closed,
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (signal?.aborted) return;
+    if (winner) {
+      if (winner.model === 'qwen-local') {
+        google.abort();
+        void flash.then((w) => w?.gen.return(undefined));   // a Flash Lite that answered in the same tick
+        console.log(`[LLMHelper] screenshot qwen: won at ${Date.now() - t0}ms google=${flashFailed ? 'failed' : 'aborted'}`);
+      } else {
+        if (qwenLive) console.log(`[LLMHelper] screenshot qwen: aborted reason=lost to=${winner.model}`);
+        qwenLive = false;
+        qwenStop.abort();
+        void qwen?.then((w) => w?.gen.return(undefined));   // one that wrote in the same tick
+        signal?.removeEventListener('abort', onCloseQwen);
       }
       // Sentinel and first token are yielded outside `yield* gen`: close the parked generator if the consumer stops on either.
       let delivered = false;
       try {
-        yield `__model_source:${model}__`;
-        yield first;
+        yield `__model_source:${winner.model}__`;
+        yield winner.first;
         delivered = true;
       } finally {
-        if (!delivered) gen.return(undefined);
+        if (!delivered) { qwenStop.abort(); winner.gen.return(undefined); }
       }
-      yield* gen;
+      try {
+        yield* winner.gen;
+      } catch (e) {
+        // The words on screen stand; no other model writes over them.
+        if (e instanceof LlamaPreemptedError) console.log('[LLMHelper] screenshot qwen: aborted reason=spoken-answer');
+        else if (winner.model === 'qwen-local') console.warn(`[LLMHelper] screenshot qwen: aborted reason=${llamaWhyLine(e)}`);
+        throw e;
+      } finally {
+        qwenLive = false;
+        signal?.removeEventListener('abort', onCloseQwen);
+      }
       return;
     }
-    if (signal?.aborted) return;
     console.warn('[LLMHelper] screenshot chain: both Flash Lites failed - gemma-4-31b-it');
     yield* this.streamWithGemmaGuarded(userContent, 'gemma-4-31b-it', imagePaths, undefined, systemInstruction, false);
+  }
+
+  /**
+   * The chain's Qwen4 request. null = it declined or gave no text, with one line saying why (never any content). It declines when the
+   * local server is not the backup of this meeting, not ready, started without the picture reader, or busy with a spoken answer, and
+   * when text + pictures would not fit the server's context beside the answer: a question is never cut to fit.
+   */
+  private async screenshotQwenLeg(
+    reason: 'no-first-word' | 'both-failed',
+    userContent: string,
+    imagePaths: string[] | undefined,
+    systemInstruction: string,
+    signal: AbortSignal,
+    t0: number,
+    onSent: () => void,
+  ): Promise<{ gen: AsyncGenerator<string, void, unknown>; first: string; model: string } | null> {
+    const skip = (why: string): null => { console.log(`[LLMHelper] screenshot qwen: skipped reason=${why}`); return null; };
+    const gate = (): string | null => {
+      const backup = backupBackend();
+      if (backup !== 'llama') return `backup-${backup}`;
+      if (llamaState() !== 'ready') return `llama-${llamaState()}`;
+      if (!llamaSeesImages()) return 'no-reader';
+      return llamaBusy() ? 'busy-spoken' : null;
+    };
+    try {
+      let why = gate();
+      if (why) return skip(why);
+      const images: LlamaImage[] = [];
+      let imageTokens = 0;
+      for (const p of imagePaths ?? []) {
+        if (!fs.existsSync(p)) continue;
+        const image = await this.processImageForVision(p);
+        const { width, height } = await sharp(Buffer.from(image.data, 'base64')).metadata();
+        if (!width || !height) return skip('image-size-unknown');
+        // Qwen's reader gives one token per 32x32 pixels (1280x720 -> 920; the bench measured about 900).
+        imageTokens += Math.ceil(width / 32) * Math.ceil(height / 32);
+        images.push(image);
+      }
+      if (!images.length) return skip('no-image');
+      const port = llamaConfig().port;
+      const promptTokens = await countLlamaTokens(`${systemInstruction}\n${userContent}`, { port, signal });
+      // The answer's 1,024 and 64 for the chat template's own tokens come off the context.
+      const limit = LLAMA_VISION_CTX - LLAMA_SAMPLING.max_tokens - 64;
+      if (promptTokens + imageTokens > limit) return skip(`prompt-too-long total=${promptTokens + imageTokens} imageTok=${imageTokens} limit=${limit}`);
+      why = gate();   // a spoken answer may have taken the server while the pictures were prepared
+      if (why) return skip(why);
+      if (signal.aborted) return null;
+      console.log(`[LLMHelper] screenshot qwen: start reason=${reason} images=${images.length} promptTok=${promptTokens} imageTok=${imageTokens} at ${Date.now() - t0}ms`);
+      onSent();
+      const gen = llamaChatStream({ systemInstruction, userMessage: userContent, images, signal, port, firstTokenMs: screenshotFirstTokenTimeoutMs() });
+      const r = await gen.next();
+      if (r.done || !r.value) { console.log('[LLMHelper] screenshot qwen: failed: ended empty'); return null; }
+      return { gen, first: r.value, model: 'qwen-local' };
+    } catch (e) {
+      if (signal.aborted) return null;   // the chain's own abort: it has logged why
+      if (e instanceof LlamaPreemptedError) console.log('[LLMHelper] screenshot qwen: aborted reason=spoken-answer');
+      else console.warn(`[LLMHelper] screenshot qwen: failed: ${llamaWhyLine(e)}`);
+      return null;
+    }
   }
 
   private async * streamWithGemmaGuarded(

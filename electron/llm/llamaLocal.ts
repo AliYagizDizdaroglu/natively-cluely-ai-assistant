@@ -35,9 +35,53 @@ const SILENCE_LAST_STEP_MS = 250;
 /** What ollamaChatStream's done info carries, plus the length of the reasoning text llama-server streamed and this leg never yields. */
 export type LlamaDoneInfo = QwenDoneInfo & { reasoningChars: number };
 
+export type LlamaImage = { mimeType: string; data: string };   // base64
+
+/**
+ * The server does one request at a time (-np 1). A SPOKEN request (no images) always has priority: it aborts every picture request in
+ * flight before it is sent, and while one is out no picture request should be started (llamaBusy).
+ */
+let spokenOut = 0;
+const pictureStops = new Set<() => void>();
+export const llamaBusy = (): boolean => spokenOut > 0;
+export class LlamaPreemptedError extends Error {
+    constructor() { super('the local model was needed for a spoken answer'); this.name = 'LlamaPreemptedError'; }
+}
+
+/** A token count takes milliseconds; without a limit a frozen server would hold the screenshot chain for ever. */
+export const LLAMA_TOKENIZE_MS = 3000;
+
+/** The server's own token count of a text (POST /tokenize). Throws on anything but a token list, and after LLAMA_TOKENIZE_MS. */
+export async function countLlamaTokens(content: string, a: { port?: number; signal?: AbortSignal; fetchImpl?: typeof fetch } = {}): Promise<number> {
+    const fetchImpl = a.fetchImpl ?? ((...args: Parameters<typeof fetch>) => globalThis.fetch(...args));
+    const ctl = new AbortController();
+    let late = false;
+    const timer = setTimeout(() => { late = true; ctl.abort(); }, LLAMA_TOKENIZE_MS);
+    const onStop = () => ctl.abort();
+    if (a.signal?.aborted) ctl.abort(); else a.signal?.addEventListener('abort', onStop, { once: true });
+    try {
+        const res = await fetchImpl(`http://127.0.0.1:${a.port ?? LLAMA_DEFAULT_PORT}/tokenize`, {
+            method: 'POST', signal: ctl.signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ content }),
+        });
+        if (!res.ok) throw new Error(`tokenize HTTP ${res.status}`);
+        const j = await res.json() as { tokens?: unknown };
+        if (!Array.isArray(j?.tokens)) throw new Error('tokenize answer has no token list');
+        return j.tokens.length;
+    } catch (e) {
+        if (!late) throw e;
+        void checkLlamaFrozen('no token count');
+        throw new Error(`no token count in ${LLAMA_TOKENIZE_MS}ms`);
+    } finally {
+        clearTimeout(timer);
+        a.signal?.removeEventListener('abort', onStop);
+    }
+}
+
 export type LlamaChatArgs = {
     systemInstruction: string;
     userMessage: string;
+    /** Pictures, sent after the text in the user turn. Their presence makes this a picture request (see llamaBusy). */
+    images?: LlamaImage[];
     /** The leg's stop signal; the request is aborted when it fires. */
     signal?: AbortSignal;
     firstTokenMs?: number;
@@ -68,14 +112,30 @@ export async function* llamaChatStream(a: LlamaChatArgs): AsyncGenerator<string,
     let totalHit = false;
     let silenceHit = false;
     const totalTimer = setTimeout(() => { totalHit = true; ctl.abort(); }, QWEN_TOTAL_MS);
-    const onStop = () => ctl.abort();
-    if (a.signal) { if (a.signal.aborted) ctl.abort(); else a.signal.addEventListener('abort', onStop, { once: true }); }
+    const images = a.images?.length ? a.images : null;
+    let preempted = false;
+    let release: () => void;
+    if (images) {
+        const stop = () => { preempted = true; ctl.abort(); };
+        pictureStops.add(stop);
+        release = () => { pictureStops.delete(stop); };
+    } else {
+        for (const stop of [...pictureStops]) stop();
+        spokenOut++;
+        let out = true;
+        release = () => { if (out) { out = false; spokenOut--; } };
+    }
+    // Released by the signal too: the hedge aborts a losing leg that sits at a yield and never pulls it again.
+    const onStop = () => { ctl.abort(); release(); };
+    if (a.signal) { if (a.signal.aborted) onStop(); else a.signal.addEventListener('abort', onStop, { once: true }); }
     try {
         const res = await fetchImpl(`http://127.0.0.1:${a.port ?? LLAMA_DEFAULT_PORT}/v1/chat/completions`, {
             method: 'POST', signal: ctl.signal, headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
                 stream: true, ...LLAMA_SAMPLING,
-                messages: [{ role: 'system', content: a.systemInstruction }, { role: 'user', content: a.userMessage }],
+                messages: [{ role: 'system', content: a.systemInstruction }, { role: 'user', content: images
+                    ? [{ type: 'text', text: a.userMessage }, ...images.map((i) => ({ type: 'image_url', image_url: { url: `data:${i.mimeType};base64,${i.data}` } }))]
+                    : a.userMessage }],
             }),
         });
         if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
@@ -129,11 +189,13 @@ export async function* llamaChatStream(a: LlamaChatArgs): AsyncGenerator<string,
             });
         }
     } catch (e) {
+        if (preempted) throw new LlamaPreemptedError();
         if (deadlineHit && !sawFirst) { void checkLlamaFrozen('missed first word'); throw new QwenDeadlineError(firstTokenMs); }
         if (silenceHit) { void checkLlamaFrozen('silence mid-answer'); throw new Error(`llama-server silent for ${silenceMs}ms mid-answer`); }
         if (totalHit) throw new QwenTotalTimeoutError(QWEN_TOTAL_MS);
         throw e;
     } finally {
+        release();
         clearTimeout(totalTimer);
         clearDeadline();
         a.signal?.removeEventListener('abort', onStop);
