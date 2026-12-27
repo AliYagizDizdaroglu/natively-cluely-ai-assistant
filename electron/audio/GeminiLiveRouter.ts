@@ -1,4 +1,5 @@
 import { EventEmitter } from 'events';
+import { drillOutFired } from '../services/drillOut';
 
 /**
  * GeminiLiveRouter — optional "Live Mode" pipeline (ear + router, never the mouth).
@@ -330,6 +331,7 @@ export type LiveConnectFn = (params: {
 
 /** Default connect via @google/genai — required lazily so tests never load the SDK. */
 const defaultConnect: LiveConnectFn = async ({ apiKey, model, config, callbacks }) => {
+  if (drillOutFired('ear')) throw new Error('drill: ear out');
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const { GoogleGenAI } = require('@google/genai');
   const ai = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });

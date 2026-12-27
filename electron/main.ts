@@ -169,6 +169,7 @@ import { routerDiag } from "./services/routerDiag"
 import { shouldFailOver, shouldRestartEar, EAR_FAILOVER_MODEL } from "./services/earFailover"
 import { createEarSilenceWatch, EAR_SILENCE_GRACE_MS, earSilenceTailMsFromEnv, describeEarSilenceAtStartup, type EarSilenceWatch } from "./services/earSilence"
 import { parseDrill, type SttDrillKind, muteChunk, armGeminiFailDrill, clearGeminiFailDrill, armGuardDrill, clearGuardDrill } from "./services/faultDrill"
+import { armDrillOut, clearDrillOut, drillDebugPort } from "./services/drillOut"
 import { ChipDeduper } from "./services/ChipDeduper"
 import { AnswerOutcomeTracker, isAnswerFailure } from "./services/answerOutcome"
 import { SttChannel } from "./audio/SttChannel"
@@ -2464,6 +2465,8 @@ export class AppState {
     }
 
     this.isMeetingActive = true;
+    // NATIVELY_DRILL_OUT (harness only): parts taken out for the whole meeting. Armed before anything asks Google.
+    if (process.env.NATIVELY_DRILL_OUT) armDrillOut(process.env.NATIVELY_DRILL_OUT, { packaged: app.isPackaged, harness: process.env.NATIVELY_AUTOSTART_MEETING === '1' });
     // Fresh meeting, fresh dedup history — a question asked in a previous
     // meeting must not suppress the same question in this one.
     this.chipDeduper.reset();
@@ -3133,6 +3136,7 @@ export class AppState {
     this.sttBackup?.reset();   // before the router stops: a meeting's end is not '4 Live down'
     this.stopRouterSession();
     this.clearFaultDrill();
+    clearDrillOut();
     this.earFailedOver = false;
     this.liveHold.cancel();
     this.fragmentHold.cancel();
@@ -4305,6 +4309,9 @@ async function initializeApp() {
     }
   });
 
+  // NATIVELY_DEBUG_PORT (harness only): the page port, for the runner's screen record. A switch of Chromium, so set before ready.
+  const debugPort = drillDebugPort(process.env.NATIVELY_DEBUG_PORT, { packaged: app.isPackaged, harness: process.env.NATIVELY_AUTOSTART_MEETING === '1' });
+  if (debugPort) app.commandLine.appendSwitch('remote-debugging-port', debugPort);
   // 2. Wait for app to be ready
   await app.whenReady()
 
@@ -4622,6 +4629,7 @@ async function initializeApp() {
     if (qwenQuitRelease(event, () => app.quit())) return;
     console.log("App is quitting, cleaning up resources...");
     appState.setQuitting(true);
+    clearDrillOut();   // a quit with a meeting open never reaches endMeeting: its totals are written here
 
     // A meeting still open at quit is written now (synchronous); recoverUnprocessedMeetings finishes it next start.
     try {
