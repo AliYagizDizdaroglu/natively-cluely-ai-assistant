@@ -61,7 +61,7 @@ export async function readScreen(port, { fetchImpl = fetch, Socket = WebSocket, 
 
 /** One roster item as the run's timeline records it. `private` is what every writer of a tracked file goes by (pass record, report). */
 export function timelineItem(item, startSec, clipSecs) {
-    return { id: item.id, level: item.level, topic: item.topic, kind: item.kind ?? 'spoken', q: item.q, startSec, clipSecs, ...(item.problem ? { problem: item.problem } : {}), ...(item.chain ? { chain: item.chain } : {}), ...(item.long ? { long: true } : {}), ...(item.group ? { group: item.group } : {}), ...(item.private ? { private: true } : {}) };
+    return { id: item.id, level: item.level, topic: item.topic, kind: item.kind ?? 'spoken', q: item.q, startSec, clipSecs, ...(item.problem ? { problem: item.problem } : {}), ...(item.chain ? { chain: item.chain } : {}), ...(item.long ? { long: true } : {}), ...(item.group ? { group: item.group } : {}), ...(item.private ? { private: true } : {}), ...(item.sealed ? { sealed: true } : {}) };
 }
 
 export function logSize(file) {

@@ -302,3 +302,5 @@ electron/test/golden/quick3*.wav
 electron/test/golden/quick3*-tts/
 electron/test/golden/quick3*-tts-local/
 electron/test/golden/interview60.screen.json
+# the Qwen shadow's per-call record (answer text), written to the cwd
+qwen-shadow.jsonl

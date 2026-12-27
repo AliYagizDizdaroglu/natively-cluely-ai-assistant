@@ -27,7 +27,7 @@ import { execFileSync } from 'child_process';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import net from 'net';
-import { INTERVIEW, WAV_NAME, WAV_PATH, clipPath, rosterLabel } from './roster.mjs';
+import { INTERVIEW, WAV_NAME, WAV_PATH, PRIVATE_RUN, clipPath, rosterLabel } from './roster.mjs';
 import { runsDirFor } from './privateRoster.mjs';
 import { modelStatus, readScreen, timelineItem, logSize as libLogSize, logSince as libLogSince, waitForLogLines, snapshotRun, sleep as libSleep, playStartFromStdout, playEndFromStdout, resolveEnvKey } from './interview60.lib.mjs';
 import { computeRun, computeRunFromFiles, evaluateGate } from './interview60.metrics.mjs';
@@ -51,9 +51,8 @@ const PROMPT_LOG = path.join(PROJ, 'verbal-prompts.log');
 const TIMELINE = path.join(HERE, 'interview60.timeline.json');
 const REPORT = path.join(HERE, 'interview60.report.md');
 const PUBLIC_RUNS_DIR = path.join(HERE, 'interview60.runs');
-const HAS_PRIVATE = INTERVIEW.some((i) => i.private);
-// NATIVELY_I60_RUNS_DIR overrides; with private items the default is outside the repo (privateRoster.mjs).
-const RUNS_DIR = runsDirFor(PUBLIC_RUNS_DIR, HAS_PRIVATE);
+// NATIVELY_I60_RUNS_DIR overrides; for the four sets with private audio the default is outside the repo (privateRoster.mjs).
+const RUNS_DIR = runsDirFor(PUBLIC_RUNS_DIR, PRIVATE_RUN);
 const PID_FILE = path.join(PUBLIC_RUNS_DIR, 'app.pid');   // a pid only: app:stop must find it whichever roster it was started with
 const ANSWERS = path.join(HERE, 'interview60.answers.json');
 const CHAINS = path.join(HERE, 'interview60.chains.json');
@@ -531,7 +530,10 @@ function report() {
     const m = computeRunFromFiles({ debugLog: DEBUG_LOG, diagLog: DIAG_LOG, timelinePath: TIMELINE, answersPath: ANSWERS });
     const g = evaluateGate(m);
     // The report is tracked by git: a private item (CV) is named by its id only.
-    const privateIds = new Set(JSON.parse(fs.readFileSync(TIMELINE, 'utf8')).items.filter((i) => i.private).map((i) => i.id));
+    const played = JSON.parse(fs.readFileSync(TIMELINE, 'utf8')).items;
+    const privateIds = new Set(played.filter((i) => i.private).map((i) => i.id));
+    const sealed = played.some((i) => i.sealed);   // a sealed set is reported as totals only, never by item
+    const unheard = m.items.filter((i) => i.heardBy === null);
     const routeCount = m.routes.reduce((a, r) => ({ ...a, [r.route]: (a[r.route] || 0) + 1 }), {});
 
     const md = `# 60-minute interview run
@@ -551,7 +553,7 @@ ${g.rows.map((r) => `- ${r.pass ? 'PASS' : 'FAIL'}  ${r.label}: ${r.value}   (be
 - hard failures: ${m.hardFails.length}
 
 ## Heard by neither detector
-${m.items.filter((i) => i.heardBy === null).map((i) => (privateIds.has(i.id) ? `- ${i.id}` : `- ${i.id}: ${i.q}`)).join('\n') || '(none — every spoken question was heard by at least one detector)'}
+${(sealed ? (unheard.length ? `${unheard.length} (sealed set: totals only)` : '') : unheard.map((i) => (privateIds.has(i.id) ? `- ${i.id}` : `- ${i.id}: ${i.q}`)).join('\n')) || '(none — every spoken question was heard by at least one detector)'}
 `;
     fs.writeFileSync(REPORT, md);
     console.log(md);
