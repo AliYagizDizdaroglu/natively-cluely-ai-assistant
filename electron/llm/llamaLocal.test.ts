@@ -2,7 +2,7 @@
 // SSE bodies; no server is started. Synthetic text only.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-const srv = vi.hoisted(() => ({ checkLlamaFrozen: vi.fn(async (_reason: string) => undefined) }));
+const srv = vi.hoisted(() => ({ checkLlamaFrozen: vi.fn(async (_reason: string) => undefined), noteLlamaPromptTooLong: vi.fn() }));
 vi.mock('./llamaServer', async (orig) => ({ ...(await orig<typeof import('./llamaServer')>()), ...srv }));
 
 import { llamaChatStream, llamaBusy, countLlamaTokens, LlamaPreemptedError, LLAMA_PICTURE_GRACE_MS, LLAMA_DEFAULT_PORT, LLAMA_SAMPLING, LLAMA_SILENCE_MS } from './llamaLocal';
@@ -362,6 +362,17 @@ describe('llamaChatStream with images', () => {
         expect(llamaBusy()).toBe(false);
         await expect(collect(run(sseFetch([], { status: 500 })))).rejects.toThrow('HTTP 500');
         expect(llamaBusy()).toBe(false);
+    });
+
+    it('a spoken request refused for its length is reported; a picture request and other errors are not', async () => {
+        const refuse = (body: string) => (async () => new Response(body, { status: 400 })) as unknown as typeof fetch;
+        const tooLong = JSON.stringify({ error: { code: 400, message: 'the request exceeds the available context size. try increasing it', type: 'exceed_context_size_error' } });
+        srv.noteLlamaPromptTooLong.mockClear();
+        await expect(collect(run(refuse(tooLong)))).rejects.toThrow('prompt too long for the server');
+        expect(srv.noteLlamaPromptTooLong).toHaveBeenCalledTimes(1);
+        await expect(collect(image(refuse(tooLong)))).rejects.toThrow('prompt too long for the server');
+        await expect(collect(run(refuse('{"error":{"message":"bad request"}}')))).rejects.toThrow('HTTP 400');
+        expect(srv.noteLlamaPromptTooLong).toHaveBeenCalledTimes(1);
     });
 
     it('countLlamaTokens: the server\'s own count; a bad answer throws', async () => {

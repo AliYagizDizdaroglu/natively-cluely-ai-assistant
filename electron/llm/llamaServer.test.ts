@@ -9,6 +9,7 @@ import { VERBAL_WHAT_TO_ANSWER_PROMPT } from './prompts';
 import {
     localLlamaEnabled, llamaConfig, llamaArgs, describeLocalLlamaAtStartup, LLAMA_LOAD_MODE_NONE, LLAMA_LOAD_TIMEOUT_MS, LLAMA_SAMPLING,
     qwenScreenshotEnabled, llamaSeesImages, LLAMA_VISION_CTX, LLAMA_VRAM_READER_MB, LLAMA_READER_RETRY_MS,
+    LLAMA_READER_FIXED_CHARS, setLlamaFixedContext, setLlamaTooLongHandler, noteLlamaPromptTooLong, waitForLlamaMemory, LLAMA_MEMORY_WAIT_MS,
     startLlama, stopLlama, killLlamaSync, llamaStartupCleanup, llamaState, llamaWhy, resetLlamaForTest, setLlamaCrashHandler, LLAMA_COMMIT_MB, LLAMA_COMMIT_CEILING, LLAMA_VRAM_MB, parseCommit, parseVram, probeResources, meetingResourcesLine, checkLlamaFrozen, FREEZE_HEALTH_TIMEOUT_MS, FREEZE_HEALTH_TRIES, FREEZE_HEALTH_GAP_MS, WATCHDOG_SRC, watchdogImageCheck, watchdogDecision, type LlamaDeps,
 } from './llamaServer';
 
@@ -1230,17 +1231,20 @@ describe('freeze check: a READY server that is alive but never answers', () => {
 
 // 27 Dec 2026: the screenshot reader (mmproj) behind NATIVELY_QWEN_SCREENSHOT (default on). With it the server answers pictures.
 describe('the screenshot reader', () => {
-    const MMPROJ = j('natively-models', 'dl-1227v', 'mmproj-Qwen4-35B-A3B-BF16.gguf');
+    const MMPROJ = j('natively-models', 'dl-1207gsq', 'mmproj-Qwen4-35B-A3B-BF16.gguf');
     const withReader = { files: [CFG.exe, CFG.model, MMPROJ] };
     const mem = (vramFreeMB: number) => async () => ({ commitUsedMB: 20_000, commitLimitMB: 60_000, vramFreeMB });
     const serverArgs = (w: World) => w.spawns.find((s) => s.file === CFG.exe)?.args;
     const TODAY = ['-m', CFG.model, '-ngl', '99', '-c', '16384', '-fa', 'on', '-b', '2048', '-ub', '1024', '-np', '1', '--cache-ram', '24576', '--jinja', '-lm', 'none', '--port', '8092'];
     const READER = ['-m', CFG.model, '-ngl', '99', '-c', '8192', '-fa', 'on', '-b', '2048', '-ub', '512', '-np', '1', '--cache-ram', '24576', '--jinja', '--mmproj', MMPROJ, '-lm', 'none', '--port', '8092'];
 
-    it('the switch: unset, empty, "1" on; "0" off; a typo throws', () => {
+    it('the switch: unset, empty, "1" on; "0" off; anything else counts as on, with one warning', () => {
         expect([{}, { NATIVELY_QWEN_SCREENSHOT: '' }, { NATIVELY_QWEN_SCREENSHOT: '1' }].map(qwenScreenshotEnabled)).toEqual([true, true, true]);
         expect(qwenScreenshotEnabled({ NATIVELY_QWEN_SCREENSHOT: ' 0 ' })).toBe(false);
-        expect(() => qwenScreenshotEnabled({ NATIVELY_QWEN_SCREENSHOT: 'off' })).toThrow(/NATIVELY_QWEN_SCREENSHOT="off"/);
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        expect([qwenScreenshotEnabled({ NATIVELY_QWEN_SCREENSHOT: 'off' }), qwenScreenshotEnabled({ NATIVELY_QWEN_SCREENSHOT: 'off' })]).toEqual([true, true]);
+        expect(warn.mock.calls.map((c) => c.join(' '))).toEqual(['[LLMHelper] NATIVELY_QWEN_SCREENSHOT="off" is not "1" or "0"; counted as on']);
+        warn.mockRestore();
     });
     it('the constants: 8192 context, 15,200 MiB with the reader, 13,900 without', () => {
         expect([LLAMA_VISION_CTX, LLAMA_VRAM_READER_MB, LLAMA_VRAM_MB]).toEqual([8192, 15_200, 13_900]);
@@ -1284,6 +1288,51 @@ describe('the screenshot reader', () => {
         expect(llamaSeesImages()).toBe(false);
         expect(lines(w)).toHaveLength(3);
     });
+    it('notes, mode files and CV too long for 8,192: today\'s arguments, one line with the size', async () => {
+        for (const [chars, args] of [[LLAMA_READER_FIXED_CHARS, READER], [LLAMA_READER_FIXED_CHARS + 1, TODAY]] as const) {
+            resetLlamaForTest();
+            setLlamaFixedContext(() => chars);
+            const w = world(withReader);
+            await startLlama(ON1, w.deps);
+            expect(serverArgs(w)).toEqual(args);
+            await stopLlama(w.deps);
+            if (args === TODAY) expect(lines(w)).toContain('screenshot reader skipped reason=fixed context 9,601 chars > 9,600 (a spoken prompt could pass 8,192 tokens)');
+        }
+        setLlamaFixedContext(() => { throw new Error('boom'); });
+        const w = world(withReader);
+        await startLlama(ON1, w.deps);
+        expect(serverArgs(w)).toEqual(TODAY);   // a size that cannot be read is not "small"
+        setLlamaFixedContext(() => 0);
+    });
+    it('a spoken prompt the server refuses as too long calls the handler, once, and only for a server with the reader', async () => {
+        const cb = vi.fn();
+        const w = world(withReader);
+        await startLlama(ON1, w.deps);
+        setLlamaTooLongHandler(cb);
+        noteLlamaPromptTooLong(); noteLlamaPromptTooLong();
+        expect(cb).toHaveBeenCalledTimes(1);
+        await stopLlama(w.deps);
+        const plain = world();
+        await startLlama(ON1, plain.deps);
+        setLlamaTooLongHandler(cb);
+        noteLlamaPromptTooLong();
+        expect(cb).toHaveBeenCalledTimes(1);
+    });
+    it('the wait for memory: returns when both checks pass, gives up at 12 s, ends on cancel', async () => {
+        const w = world({ resources: (() => { let n = 0; return async () => ({ commitUsedMB: 20_000, commitLimitMB: 60_000, vramFreeMB: n++ < 3 ? 13_899 : 13_900 }); })() });
+        await waitForLlamaMemory(() => false, w.deps);
+        expect(w.t()).toBe(4_000);
+        const never = world({ resources: async () => ({ commitUsedMB: 20_000, commitLimitMB: 60_000, vramFreeMB: 9_000 }) });
+        await waitForLlamaMemory(() => false, never.deps);
+        expect(never.t()).toBe(LLAMA_MEMORY_WAIT_MS);
+        const probeFails = world({ resources: async () => { throw new Error('no nvidia-smi'); } });
+        await waitForLlamaMemory(() => false, probeFails.deps);
+        expect(probeFails.t()).toBe(12_000);
+        const gone = world();
+        await waitForLlamaMemory(() => true, gone.deps);
+        expect(gone.t()).toBe(0);
+    });
+
     // the server fails only while it was started with the reader: 'warm' = its first request fails, 'exit' = it dies loading, 'hang' = never healthy
     function failing(how: 'warm' | 'exit' | 'hang', o: { always?: boolean; vram?: number[] } = {}) {
         let probe = 0;
@@ -1334,11 +1383,13 @@ describe('the screenshot reader', () => {
         expect(llamaState()).toBe('off');
     });
 
-    it('the startup line shows the arguments the switch and the file give; a bad switch refuses the start', () => {
+    it('the startup line shows the arguments the switch and the file give; a bad switch does not refuse the start', () => {
         const line = (env: NodeJS.ProcessEnv, exists: (p: string) => boolean) => describeLocalLlamaAtStartup(env, exists, HOME)[0];
         expect(line({}, () => true)).toContain(`args=${READER.join(' ')}`);
         expect(line({}, (p) => p !== MMPROJ)).toContain(`args=${TODAY.join(' ')}`);
         expect(line({ NATIVELY_QWEN_SCREENSHOT: '0' }, () => true)).toContain(`args=${TODAY.join(' ')}`);
-        expect(() => line({ NATIVELY_QWEN_SCREENSHOT: 'x' }, () => true)).toThrow(/NATIVELY_QWEN_SCREENSHOT/);
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        expect(line({ NATIVELY_QWEN_SCREENSHOT: 'x' }, () => true)).toContain(`args=${READER.join(' ')}`);
+        warn.mockRestore();
     });
 });
