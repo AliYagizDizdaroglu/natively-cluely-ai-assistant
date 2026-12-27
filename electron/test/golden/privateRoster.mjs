@@ -13,11 +13,11 @@ export const privateRoot = (env = process.env) => env.NATIVELY_PRIVATE_DIR?.trim
  * May the app have answered with the CV (or other personal context) in front of it? Then no answer, heard, prompt or grader
  * text of the run goes into a file of a repo or the lab: ids, verdicts, counts and times only. Fails closed: only a whole app
  * log (it starts with its session header; a rotated one has lost it) with no sign of the context says no.
- * `prompts` is the run's captured prompt log: a mode's custom context and reference files reach the answer with no app log
- * line (ModesManager), and show there only.
+ * `prompts` is the run's captured prompt log: a second sign of a mode's custom context and reference files, whose app log
+ * line (ModesManager) only builds from 27 Dec on write.
  */
 export const cvMayBeLoaded = (dbg, prompts = '') => !String(dbg ?? '').startsWith('=== Natively session started')
-    || /Knowledge mode ENABLED|Custom notes restored|<user_context> appended/.test(dbg)
+    || /Knowledge mode ENABLED|Custom notes restored|<user_context> appended|mode context injected/.test(dbg)
     || /<reference_file|<user_context>/.test(prompts);
 
 /** Why private content may not live in `dir`, or null. A folder that does not exist yet is judged by its path and its parents. */

@@ -350,6 +350,12 @@ export class ModesManager {
             totalChars += content.length;
         }
 
+        // State only, never content: the harness reads this to tell that a run may hold personal context.
+        if (parts.length) {
+            const custom = mode.customContext.trim() ? 'yes' : 'no';
+            console.log(`[ModesManager] mode context injected custom=${custom} files=${parts.length - (custom === 'yes' ? 1 : 0)}`);
+        }
+
         return parts.join('\n\n');
     }
 }
