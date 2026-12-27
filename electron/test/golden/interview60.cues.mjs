@@ -9,7 +9,8 @@
  *   node interview60.cues.mjs render                 → interview60.cues/<PYn>.png for every cue problem
  *   node interview60.cues.mjs schedule <timeline>    → spawned detached by run.mjs before playback:
  *                                                      shows each cue's page from its playedAt for the
- *                                                      cue's clip + gap − 5 s. Writes interview60.cues.log
+ *                                                      cue's clip + gap − 5 s, or for holdMs where the item has one
+ *                                                      (testset3 SCR1 stays up through SCR2). Writes interview60.cues.log
  *                                                      and interview60.cues.pid next to the timeline
  *                                                      (app:stop kills the pid; the display windows are
  *                                                      electron.exe of this checkout and die with the app).
@@ -25,6 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { CODING } from './problems.coding.mjs';
+import { SCREENS } from './testset3.screens.mjs';
 import { INTERVIEW } from './roster.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -45,7 +47,7 @@ const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, 
  */
 export async function renderProblemPage(problemId) {
     const sharp = require('sharp');
-    const p = CODING.find((c) => c.id === problemId);
+    const p = pageOf(problemId);
     if (!p) throw new Error(`unknown problem ${problemId}`);
     fs.mkdirSync(OUT, { recursive: true });
     const colWidth = 1100, colGap = 60, lh = 30, gap = 26, top = 40;
@@ -75,6 +77,22 @@ export async function renderProblemPage(problemId) {
     return { file, width, height };
 }
 
+/** The page of a cue: a coding problem or a testset3 screen. */
+export const pageOf = (id) => [...CODING, ...SCREENS].find((c) => c.id === id);
+
+/** How long a cue's page stays up from the start of its clip. */
+export const pageMs = (cue, item) => item?.holdMs ?? Math.round(cue.clipSecs * 1000) + (item?.gapMs ?? 150000) - 5000;
+
+/** Renders each page; a page that cannot be drawn is a log line and the others are still shown. */
+export async function renderPages(ids, log) {
+    const pages = {};
+    for (const id of ids) {
+        try { const r = await renderProblemPage(id); pages[id] = r.file; log(`rendered ${path.basename(r.file)} ${r.width}x${r.height}`); }
+        catch (e) { log(`RENDER FAILED: ${e.message} — nothing will be shown for ${id}`); }
+    }
+    return pages;
+}
+
 function showPage(png, ms, log, logFile) {
     const electron = require('electron'); // the binary path when required from node
     log(`show ${path.basename(png)} for ${Math.round(ms / 1000)} s`);
@@ -86,7 +104,9 @@ function showPage(png, ms, log, logFile) {
 const cueProblems = () => [...new Set(INTERVIEW.filter((i) => i.kind === 'screenshot' && i.problem).map((i) => i.problem))];
 
 const [cmd, a, b, c] = process.argv.slice(2);
-if (cmd === 'render') {
+if (!process.argv[1] || path.resolve(process.argv[1]) !== fileURLToPath(import.meta.url)) {
+    // imported (by a test): no command runs
+} else if (cmd === 'render') {
     for (const id of cueProblems()) { const r = await renderProblemPage(id); console.log(`wrote ${r.file} ${r.width}x${r.height}`); }
 } else if (cmd === 'show') {
     const r = await renderProblemPage(a);
@@ -102,21 +122,15 @@ if (cmd === 'render') {
     try { timeline = JSON.parse(fs.readFileSync(a, 'utf8')); } catch (e) { log(`TIMELINE UNREADABLE: ${e.message} — nothing will be shown`); process.exit(1); }
     const cues = (timeline.items ?? []).filter((i) => i.kind === 'screenshot' && i.problem);
     log(`scheduler pid ${process.pid}: ${cues.length} cues ${cues.map((x) => `${x.id}=${x.problem}@${new Date(x.playedAt).toISOString().slice(11, 19)}`).join(' ')}`);
-    const pages = {};
-    try {
-        for (const id of cueProblems()) { const r = await renderProblemPage(id); pages[id] = r.file; log(`rendered ${path.basename(r.file)} ${r.width}x${r.height}`); }
-    } catch (e) {
-        log(`RENDER FAILED: ${e.message} — nothing will be shown`);
-        process.exit(1);
-    }
+    const pages = await renderPages(cueProblems(), log);
     if (!cues.length) { log('no cues with a problem in the timeline — exiting'); process.exit(0); }
     let pending = cues.length;
     for (const x of cues) {
         const item = INTERVIEW.find((i) => i.id === x.id);
-        const ms = Math.round(x.clipSecs * 1000) + (item?.gapMs ?? 150000) - 5000;
+        const ms = pageMs(x, item);
         setTimeout(() => {
             if (pages[x.problem]) showPage(pages[x.problem], ms, log, logFile);
-            else log(`NO PAGE for ${x.id}: problem ${x.problem} is not a cue problem of the question bank`);
+            else log(`NO PAGE for ${x.id}: problem ${x.problem} has no rendered page`);
             if (--pending === 0) setTimeout(() => process.exit(0), 1000);
         }, Math.max(0, x.playedAt - Date.now()));
     }

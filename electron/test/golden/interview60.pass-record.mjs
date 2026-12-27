@@ -11,12 +11,17 @@
  * record is the durable copy. It is regenerated at the flight's DONE (ungraded) and again
  * by interview60.judge.mjs whenever a judge file is merged, so grades appear on their own.
  * Everything here is derived from the run folder — nothing is measured a second way.
+ *
+ * The record is committed to a public repo. When the app may have answered with the CV in front of it (privateRoster.mjs
+ * cvMayBeLoaded, read from the run's own log), or the run has any PRIVATE item, no heard, answer or grader text is written:
+ * ids, verdicts, counts and times only. A private item loses its question too. A sealed set gets no record and no index row.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { computeRun, evaluateGate } from './interview60.metrics.mjs';
 import { pairAnswers, pairsFromAnswers, keyPairs } from './interview60.judge.mjs';
+import { privateRoot, cvMayBeLoaded } from './privateRoster.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const RUNS_DIR = path.join(HERE, 'interview60.runs');
@@ -99,10 +104,16 @@ export function collectPass(runDir) {
         byId.get(pair.id).push({ key, pair });
     }
     const metricsById = new Map(m.items.map((i) => [i.id, i]));
+    const isPrivate = (it) => !!it.private || it.group === 'cv';
+    const promptsPath = path.join(runDir, 'verbal-prompts.log');
+    // All or nothing for a run with a private item: which turn's text ends up filed under which item is the pairing's
+    // guess (a CV question can replace, extend or finish an earlier turn), and a guess is no guard.
+    const textLeftOut = timeline.items.some(isPrivate) || cvMayBeLoaded(dbg, fs.existsSync(promptsPath) ? fs.readFileSync(promptsPath, 'utf8') : '');
+    const hidden = (a) => ({ n: a.n, hidden: true, source: a.source, offsetS: a.offsetS, grade: a.grade && { verdict: a.grade.verdict } });
     const questions = timeline.items.map((it) => {
         const spokeEnd = it.playedAt + Math.round((it.clipSecs ?? 0) * 1000);
         const mi = metricsById.get(it.id);
-        return {
+        const q = {
             id: it.id, level: it.level ?? null, kind: it.kind ?? 'spoken', long: !!it.long || it.level === 'long', words: wordsOf(it.q), q: it.q,
             clipSecs: it.clipSecs ?? null, detectMs: mi?.detectMs ?? null, coverage: mi?.coverage ?? null,
             inApp: (byId.get(it.id) ?? []).map(({ key, pair }, i) => ({
@@ -114,6 +125,8 @@ export function collectPass(runDir) {
             })),
             arms: [],
         };
+        if (!isPrivate(it)) return textLeftOut ? { ...q, inApp: q.inApp.map(hidden) } : q;
+        return { id: it.id, private: true, level: null, kind: q.kind, long: false, inApp: q.inApp.map(hidden), arms: [] };
     });
     const qById = new Map(questions.map((q) => [q.id, q]));
 
@@ -133,7 +146,10 @@ export function collectPass(runDir) {
             const grade = gradeOf(armJudge?.items?.[key]);
             grades.push(grade);
             const src = store[pair.id] ?? Object.values(store).find((v) => v?.id === pair.id) ?? {};
-            qById.get(pair.id)?.arms.push({ model, answer: pair.answer, ttft: typeof src.ttft === 'number' ? src.ttft : null, words: typeof src.words === 'number' ? src.words : wordsOf(pair.answer), grade });
+            const q = qById.get(pair.id);
+            // An arm can replay the app's own prompt, context and all.
+            if (q && textLeftOut) q.arms.push({ model, hidden: true, grade: grade && { verdict: grade.verdict } });
+            else q?.arms.push({ model, answer: pair.answer, ttft: typeof src.ttft === 'number' ? src.ttft : null, words: typeof src.words === 'number' ? src.words : wordsOf(pair.answer), grade });
         }
         const ttfts = Object.values(store).map((v) => v?.ttft);
         arms.push({ model, n: pairs.length, ...countVerdicts(grades), ttftP50: pct(ttfts, .5), ttftP90: pct(ttfts, .9), graded: !!armJudge, graderModel: graderOf(armJudge) });
@@ -174,6 +190,7 @@ function renderGrade(g) {
 export function renderPassRecord(p) {
     const { meta: t, summary: s } = p;
     const out = [];
+    const anyPrivate = p.questions.some((q) => q.private);
     out.push(`# Pass ${t.label} — ${t.dirName}`, '');
     out.push('| | |', '|---|---|');
     out.push(`| started | ${t.startedAt ?? 'unknown'}${t.durationMin != null ? ` (${t.durationMin} min)` : ''} |`);
@@ -189,7 +206,7 @@ export function renderPassRecord(p) {
     out.push(`| answers | ${answerLabel} (in-app)${s.arms.length ? ` · arms: ${s.arms.map((a) => a.model).join(', ')}` : ''} |`);
     out.push(`| commit | ${short(t.commit)} |`);
     out.push(`| grader | ${t.graded ? `${t.graderModel != null ? cell(t.graderModel) : `unrecorded (the judge file's default label says ${t.judgeModel ?? 'nothing'})`}, prompt ${t.graderPrompt ?? 'unstamped'}` : 'not graded yet'} |`);
-    out.push(`| run folder | ${t.runDir} |`, '');
+    out.push(`| run folder | ${anyPrivate ? t.dirName : t.runDir} |`, '');
 
     out.push('## Summary', '');
     out.push(`- Heard ${s.heard}/${s.items} · answered ${s.answered} · delivered ${s.delivered} · ${s.doubles} doubles · ${s.extends} extends · ${s.supersedes} supersedes · long whole ${s.longWhole} of ${s.longs} · TTFT p90 ${secs(s.ttftP90)} · detect p50 ${secs(s.detectP50)} · Live reconnects ${s.liveReconnects ?? '—'} · lost utterances ${s.lostUtterances ?? '—'}`);
@@ -209,17 +226,25 @@ export function renderPassRecord(p) {
 
     out.push('## Questions', '');
     for (const q of p.questions) {
+        if (q.private) {
+            out.push(`### ${q.id} · private`, '');
+            for (const a of q.inApp) out.push(`**In-app answer ${a.n}** → ${a.grade?.verdict ?? '_not graded_'}`, '');
+            for (const a of q.arms) out.push(`**Arm ${a.model}** → ${a.grade?.verdict ?? '_not graded_'}`, '');
+            continue;
+        }
         const tags = [q.level ?? 'unknown', q.kind !== 'spoken' ? q.kind : null, q.long ? 'long' : null, `${q.words} words`, q.clipSecs != null ? `clip ${q.clipSecs.toFixed(1)} s` : null,
             q.detectMs != null ? `first detection ${signed(q.detectMs / 1000)} from the end of the clip` : null,
             q.coverage != null ? `coverage ${Math.round(q.coverage * 100)} %` : null].filter(Boolean);
         out.push(`### ${q.id} · ${tags.join(' · ')}`, '', quote(q.q), '');
         if (!q.inApp.length) out.push('_No in-app answer was dispatched for this question._', '');
         for (const a of q.inApp) {
+            if (a.hidden) { out.push(`**In-app answer ${a.n}** — ${a.source}, ${signed(a.offsetS)}, text left out → ${a.grade?.verdict ?? '_not graded_'}`, ''); continue; }
             out.push(`**In-app answer ${a.n}** — ${a.source}, ${signed(a.offsetS)}${a.extended ? ', extended' : ''}${a.superseded ? ', superseded' : ''} → ${renderGrade(a.grade)}`, '');
             out.push(`heard: "${a.heard ?? ''}"${a.heardExtended ? `\nextended with: "${a.heardExtended}"` : ''}${a.heardSuperseded ? `\nsuperseded with: "${a.heardSuperseded}"` : ''}`, '');
             out.push(a.answer ? quote(a.answer) : '_no answer was delivered_', '');
         }
         for (const a of q.arms) {
+            if (a.hidden) { out.push(`**Arm ${a.model}** — text left out → ${a.grade?.verdict ?? '_not graded_'}`, ''); continue; }
             out.push(`**Arm ${a.model}** — TTFT ${secs(a.ttft)}${a.words != null ? `, ${a.words} words` : ''} → ${renderGrade(a.grade)}`, '');
             out.push(quote(a.answer), '');
         }
@@ -253,16 +278,25 @@ export function renderPassIndex(rows) {
     return out.join('\n') + '\n';
 }
 
+/** Where the run folders of rosters with private items are kept (privateRoster.mjs): their rows belong in the index too. */
+const privateRunDirs = () => [...new Set([path.join(privateRoot(), 'runs'), process.env.NATIVELY_I60_RUNS_DIR?.trim()].filter(Boolean).map((d) => path.resolve(d)))].filter((d) => d !== RUNS_DIR);
+
 /** Rows for every run folder that can be read; an unreadable one becomes a row that says so. */
-export function indexRows(runsDir = RUNS_DIR) {
-    if (!fs.existsSync(runsDir)) return [];
-    return fs.readdirSync(runsDir)
-        .filter((d) => fs.existsSync(path.join(runsDir, d, 'interview60.timeline.json')))
-        .map((d) => { try { return passRow(collectPass(path.join(runsDir, d))); } catch (e) { return { dirName: d, error: e?.message ?? String(e) }; } });
+/** A sealed set's run: nothing per item of it may reach the repo. */
+const isSealed = (runDir) => {
+    try { return readJson(path.join(runDir, 'interview60.timeline.json')).items.some((i) => i.sealed); } catch { return false; }
+};
+
+export function indexRows(runsDir = RUNS_DIR, extra = runsDir === RUNS_DIR ? privateRunDirs() : []) {
+    return [runsDir, ...extra].filter((dir) => fs.existsSync(dir)).flatMap((dir) => fs.readdirSync(dir)
+        .filter((d) => fs.existsSync(path.join(dir, d, 'interview60.timeline.json')) && !isSealed(path.join(dir, d)))
+        // A reader's error can quote the file it failed on, so only the fact is kept.
+        .map((d) => { try { return passRow(collectPass(path.join(dir, d))); } catch { return { dirName: d, error: 'unreadable run' }; } }));
 }
 
 /** Writes passes/<run>.md for one run and refreshes passes/INDEX.md over all runs. */
 export function writePassRecord(runDir, { passesDir = PASSES_DIR, runsDir = RUNS_DIR } = {}) {
+    if (isSealed(runDir)) return { recordPath: null, indexPath: null, graded: false };
     fs.mkdirSync(passesDir, { recursive: true });
     const p = collectPass(runDir);
     const recordPath = path.join(passesDir, `${p.meta.dirName}.md`);
@@ -285,7 +319,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         console.log(`PASS-RECORD  index refreshed: ${writePassIndex()}`);
     } else if (dir) {
         const r = writePassRecord(dir);
-        console.log(`PASS-RECORD  ${r.graded ? 'graded' : 'ungraded'} record written: ${r.recordPath}\nPASS-RECORD  index refreshed: ${r.indexPath}`);
+        console.log(r.recordPath ? `PASS-RECORD  ${r.graded ? 'graded' : 'ungraded'} record written: ${r.recordPath}\nPASS-RECORD  index refreshed: ${r.indexPath}` : 'PASS-RECORD  sealed set: nothing written');
     } else {
         console.log('usage: interview60.pass-record.mjs <run-dir> | --index');
         process.exit(2);

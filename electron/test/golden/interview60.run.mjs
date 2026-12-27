@@ -27,8 +27,9 @@ import { execFileSync } from 'child_process';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import net from 'net';
-import { INTERVIEW, TTS_LOCAL_DIR, WAV_NAME, rosterLabel } from './roster.mjs';
-import { logSize as libLogSize, logSince as libLogSince, waitForLogLines, snapshotRun, sleep as libSleep, playStartFromStdout, playEndFromStdout, resolveEnvKey } from './interview60.lib.mjs';
+import { INTERVIEW, WAV_NAME, WAV_PATH, PRIVATE_RUN, clipPath, rosterLabel } from './roster.mjs';
+import { runsDirFor } from './privateRoster.mjs';
+import { modelStatus, readScreen, timelineItem, logSize as libLogSize, logSince as libLogSince, waitForLogLines, snapshotRun, sleep as libSleep, playStartFromStdout, playEndFromStdout, resolveEnvKey } from './interview60.lib.mjs';
 import { computeRun, computeRunFromFiles, evaluateGate } from './interview60.metrics.mjs';
 import { parseProbeOffset, waitProbeSettled } from './probeWait.mjs';
 import { buildCaptureFiles, routerPreflight } from './routerCapture.mjs';
@@ -42,7 +43,6 @@ let lastProbeOffset = null;
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PROJ = path.resolve(HERE, '../../..');
-const TTS_DIR = path.join(HERE, TTS_LOCAL_DIR);
 const DEBUG_LOG = path.join(PROJ, 'natively_debug.log');
 const DIAG_LOG = path.join(PROJ, 'verbal-diag.log');
 // The exact system + user turn per answer, when NATIVELY_CAPTURE_PROMPTS=1 (llm/promptCapture).
@@ -50,14 +50,17 @@ const DIAG_LOG = path.join(PROJ, 'verbal-diag.log');
 const PROMPT_LOG = path.join(PROJ, 'verbal-prompts.log');
 const TIMELINE = path.join(HERE, 'interview60.timeline.json');
 const REPORT = path.join(HERE, 'interview60.report.md');
-const RUNS_DIR = path.join(HERE, 'interview60.runs');
-const PID_FILE = path.join(RUNS_DIR, 'app.pid');
+const PUBLIC_RUNS_DIR = path.join(HERE, 'interview60.runs');
+// NATIVELY_I60_RUNS_DIR overrides; for the four sets with private audio the default is outside the repo (privateRoster.mjs).
+const RUNS_DIR = runsDirFor(PUBLIC_RUNS_DIR, PRIVATE_RUN);
+const PID_FILE = path.join(PUBLIC_RUNS_DIR, 'app.pid');   // a pid only: app:stop must find it whichever roster it was started with
 const ANSWERS = path.join(HERE, 'interview60.answers.json');
 const CHAINS = path.join(HERE, 'interview60.chains.json');
 // Written by interview60.cues.mjs next to the timeline: the pages shown and whether each image loaded.
 const CUES_LOG = path.join(HERE, 'interview60.cues.log');
 const CUES_PID = path.join(HERE, 'interview60.cues.pid');
 const HTML = path.join(HERE, 'interview60.report.html');
+const SCREEN = path.join(HERE, 'interview60.screen.json');
 
 // Keys come from the environment first — a launcher can run `node --env-file=<path>` for a
 // checkout that has no .env, which is how a worktree runs this harness against another
@@ -92,8 +95,23 @@ const now = () => new Date().toISOString();
  * 0.67–0.89 s + SoundPlayer onset ~0.3 s). The residual is now the waveOut
  * onset after Load(), tens of milliseconds.
  */
+/** The same contract through a local video call (natively-lab/sp/night-1223/call): the sound reaches the speakers Opus-coded, as in a real one. */
+async function playInCall(wav, onStart) {
+    const r = await fetch(`${process.env.NATIVELY_I60_CALL_URL}/play`, { method: 'POST', body: JSON.stringify({ wav }) });
+    if (!r.ok) throw new Error(`call player refused: ${await r.text()}`);
+    let out = '', started = false;
+    for await (const b of r.body) {
+        out += Buffer.from(b).toString();
+        const t0 = playStartFromStdout(out);
+        if (t0 !== null && !started) { started = true; onStart(t0); }
+    }
+    if (!started || !/PLAYEND/.test(out)) throw new Error(`call player: ${out.slice(0, 200) || 'no output'}`);
+    return playEndFromStdout(out);
+}
+
 function playWav(wav, onStart) {
     if (!fs.existsSync(wav)) throw new Error(`missing wav ${wav}`);
+    if (process.env.NATIVELY_I60_CALL_URL) return playInCall(wav, onStart);
     const script = `$p = New-Object Media.SoundPlayer ${JSON.stringify(wav)}; $p.Load(); Write-Output ('PLAYSTART ' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()); $p.PlaySync(); Write-Output ('PLAYEND ' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())`;
     return new Promise((resolve, reject) => {
         const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -120,12 +138,12 @@ function computeOffsets() {
     const BYTES_PER_SEC = 24000 * 2;
     let t = 0;
     return INTERVIEW.map((item) => {
-        const b = fs.readFileSync(path.join(TTS_DIR, `${item.id}.wav`));
+        const b = fs.readFileSync(clipPath(item));
         const i = b.indexOf(Buffer.from('data', 'ascii'), 12);
         const clipSecs = b.readUInt32LE(i + 4) / BYTES_PER_SEC;
         const startSec = t;
         t += clipSecs + item.gapMs / 1000;
-        return { id: item.id, level: item.level, topic: item.topic, kind: item.kind ?? 'spoken', q: item.q, startSec, clipSecs, ...(item.problem ? { problem: item.problem } : {}), ...(item.chain ? { chain: item.chain } : {}), ...(item.long ? { long: true } : {}) };
+        return timelineItem(item, startSec, clipSecs);
     });
 }
 
@@ -138,7 +156,7 @@ function computeOffsets() {
  * Returns null when it matches, otherwise the reason.
  */
 function wavMismatch() {
-    const wav = path.join(HERE, WAV_NAME);
+    const wav = WAV_PATH;
     if (!fs.existsSync(wav)) return `${WAV_NAME} missing — build the audio first`;
     const BYTES_PER_SEC = 24000 * 2;
     const head = Buffer.alloc(4096);
@@ -157,16 +175,7 @@ function wavMismatch() {
     return `${WAV_NAME} holds ${(actual / 60).toFixed(1)} min but ${rosterLabel()} needs ${(expected / 60).toFixed(1)} min — rebuild the audio with the same NATIVELY_ROSTER / NATIVELY_SCENARIOS`;
 }
 
-async function modelAlive(model) {
-    try {
-        const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json', 'x-goog-api-key': KEY },
-            body: JSON.stringify({ contents: [{ parts: [{ text: 'hi' }] }], generationConfig: { maxOutputTokens: 1 } }),
-        });
-        return r.status;
-    } catch (e) { return `ERR ${e.message}`; }
-}
+const modelAlive = (model) => modelStatus(model, KEY);
 
 function electronRunning() {
     try {
@@ -195,7 +204,7 @@ function commandLineOf(pid) {
  * and killing node.exe by path prefix took those out too).
  */
 function appStop(opts) {
-    fs.mkdirSync(RUNS_DIR, { recursive: true });
+    fs.mkdirSync(PUBLIC_RUNS_DIR, { recursive: true });
     if (fs.existsSync(PID_FILE)) {
         const pid = Number(fs.readFileSync(PID_FILE, 'utf8').trim());
         // Windows recycles pids — the tracked pid can belong to an unrelated
@@ -269,6 +278,7 @@ function appStop(opts) {
  * whenReady; the same failure at 10:10 costs the flight day, and auto() runs this function.
  */
 async function appStart() {
+    fs.mkdirSync(PUBLIC_RUNS_DIR, { recursive: true });
     fs.mkdirSync(RUNS_DIR, { recursive: true });
     const startLog = path.join(RUNS_DIR, 'app-start.log');
     fs.writeFileSync(startLog, '');
@@ -395,7 +405,7 @@ async function preflight() {
     };
     console.log(`PREFLIGHT  ${now()}\n`);
 
-    const clips = INTERVIEW.filter((i) => fs.existsSync(path.join(TTS_DIR, `${i.id}.wav`))).length;
+    const clips = INTERVIEW.filter((i) => fs.existsSync(clipPath(i))).length;
     ok('all clips present', clips === INTERVIEW.length, `${clips}/${INTERVIEW.length}`);
 
     const s1 = await modelAlive('gemini-3.1-flash-lite');
@@ -464,7 +474,7 @@ async function appPass() {
     console.log(`APP PASS  ${now()}   ${rosterLabel()} as ONE continuous file`);
     console.log('  (single PlaySync — do not interrupt; the machine must stay audible)\n');
     let timeline = null;
-    const endedMs = await playWav(path.join(HERE, WAV_NAME), (t0) => {
+    const endedMs = await playWav(WAV_PATH, (t0) => {
         // t0 is the player's clock at PlaySync(). The timeline is written here, not
         // before the spawn, so every item sits on the real audio; the cue scheduler
         // starts from the same stamp.
@@ -486,6 +496,19 @@ async function appPass() {
     fs.writeFileSync(TIMELINE, JSON.stringify(timeline, null, 1));
     console.log(`\n  done ${timeline.endedAt}`);
     console.log(`  debug log grew ${timeline.endDebug - startDebug} bytes, diag ${timeline.endDiag - startDiag}`);
+    await snapshotScreen();
+}
+
+/** What the overlay shows, read before anything stops the app: only with NATIVELY_DEBUG_PORT, which opens the page port in the app. */
+async function snapshotScreen() {
+    fs.rmSync(SCREEN, { force: true });
+    const port = process.env.NATIVELY_DEBUG_PORT?.trim();
+    if (!port) return;
+    try {
+        const answers = await readScreen(port);
+        fs.writeFileSync(SCREEN, JSON.stringify(answers, null, 1));
+        console.log(`  screen: ${answers.length} answers read from the overlay`);
+    } catch (e) { console.log(`  SCREEN NOT READ — ${e.message}`); }
 }
 
 // ── REPORT ─────────────────────────────────────────────────────────────────
@@ -506,6 +529,11 @@ async function appPass() {
 function report() {
     const m = computeRunFromFiles({ debugLog: DEBUG_LOG, diagLog: DIAG_LOG, timelinePath: TIMELINE, answersPath: ANSWERS });
     const g = evaluateGate(m);
+    // The report is tracked by git: a private item (CV) is named by its id only.
+    const played = JSON.parse(fs.readFileSync(TIMELINE, 'utf8')).items;
+    const privateIds = new Set(played.filter((i) => i.private).map((i) => i.id));
+    const sealed = played.some((i) => i.sealed);   // a sealed set is reported as totals only, never by item
+    const unheard = m.items.filter((i) => i.heardBy === null);
     const routeCount = m.routes.reduce((a, r) => ({ ...a, [r.route]: (a[r.route] || 0) + 1 }), {});
 
     const md = `# 60-minute interview run
@@ -525,7 +553,7 @@ ${g.rows.map((r) => `- ${r.pass ? 'PASS' : 'FAIL'}  ${r.label}: ${r.value}   (be
 - hard failures: ${m.hardFails.length}
 
 ## Heard by neither detector
-${m.items.filter((i) => i.heardBy === null).map((i) => `- ${i.id}: ${i.q}`).join('\n') || '(none — every spoken question was heard by at least one detector)'}
+${(sealed ? (unheard.length ? `${unheard.length} (sealed set: totals only)` : '') : unheard.map((i) => (privateIds.has(i.id) ? `- ${i.id}` : `- ${i.id}: ${i.q}`)).join('\n')) || '(none — every spoken question was heard by at least one detector)'}
 `;
     fs.writeFileSync(REPORT, md);
     console.log(md);
@@ -617,9 +645,9 @@ async function auto(label = 'after') {
     // would silently mislabel stale data as belonging to THIS run. Skip any
     // of them older than this run's own start.
     const startedMs = JSON.parse(fs.readFileSync(TIMELINE, 'utf8')).startedMs;
-    const STALE_CHECKED = new Set([ANSWERS, CHAINS, HTML, REPORT, CUES_LOG]);
+    const STALE_CHECKED = new Set([ANSWERS, CHAINS, HTML, REPORT, CUES_LOG, SCREEN]);
     const skipped = [];
-    const files = [DEBUG_LOG, DIAG_LOG, PROMPT_LOG, TIMELINE, REPORT, ANSWERS, CHAINS, HTML, CUES_LOG].filter((f) => {
+    const files = [DEBUG_LOG, DIAG_LOG, PROMPT_LOG, TIMELINE, REPORT, ANSWERS, CHAINS, HTML, CUES_LOG, SCREEN].filter((f) => {
         if (!STALE_CHECKED.has(f) || !fs.existsSync(f)) return true;
         if (fs.statSync(f).mtimeMs < startedMs) { skipped.push(path.basename(f)); return false; }
         return true;

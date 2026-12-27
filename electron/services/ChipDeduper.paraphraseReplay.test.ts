@@ -18,7 +18,11 @@ const PINNED = ['2026-09-29T11-42-00-h40c L4295', '2026-11-11T10-01-46-b1-smoke 
 // a deliberate step: move this date and the three numbers together.
 const REPLAY_BEFORE = '2026-11-12';
 
-describe.skipIf(!present)('G1 paraphrase replay over the recorded runs', () => {
+// A folder that holds only other recordings (the flight worktree's) cannot prove anything here; one that holds some of the
+// calibrated window and not all of it fails the counts loudly.
+const calibrated = present && fs.readdirSync(RUNS).some((n) => n >= '2026-10-13' && n < REPLAY_BEFORE);
+
+describe.skipIf(!calibrated)('G1 paraphrase replay over the recorded runs', () => {
   it('flag off reproduces the recorded drops; flag on adds exactly the 2 pinned echoes', () => {
     let claims = 0, since = 0, agree = 0;
     const onlyOn: string[] = [];

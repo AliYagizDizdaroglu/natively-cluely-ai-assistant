@@ -42,6 +42,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { computeRun, computeRunFromFiles, evaluateGate, GATE } from './interview60.metrics.mjs';
+import { cvMayBeLoaded } from './privateRoster.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PROJ = path.resolve(HERE, '../../..');
@@ -49,6 +50,18 @@ const RUNS_DIR = path.join(HERE, 'interview60.runs');
 const exists = (f) => fs.existsSync(f);
 
 const [beforeDirArg, afterDirArg] = process.argv.slice(2);
+// This page is in the public repo and prints questions, heard text and answers throughout: it is not written for a run with
+// private items, or one whose app log does not show the CV off.
+const textOf = (file) => (exists(file) ? fs.readFileSync(file, 'utf8') : '');
+const sources = [beforeDirArg ? [path.resolve(beforeDirArg), path.resolve(beforeDirArg)] : [HERE, PROJ], ...(afterDirArg ? [[path.resolve(afterDirArg), path.resolve(afterDirArg)]] : [])];
+for (const [timelineDir, logDir] of sources) {
+    const timeline = textOf(path.join(timelineDir, 'interview60.timeline.json'));
+    const hasPrivate = !!timeline && JSON.parse(timeline).items.some((i) => i.private);
+    if (hasPrivate || cvMayBeLoaded(textOf(path.join(logDir, 'natively_debug.log')), textOf(path.join(logDir, 'verbal-prompts.log')))) {
+        console.error(`${logDir}: ${hasPrivate ? 'the run has private items' : 'the CV may have been loaded'}: no HTML report for it`);
+        process.exit(1);
+    }
+}
 const before = beforeDirArg
     ? computeRun(path.resolve(beforeDirArg))
     : computeRunFromFiles({

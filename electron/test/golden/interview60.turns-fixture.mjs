@@ -20,6 +20,8 @@ if (!runDir || !ttsDir) { console.error('usage: node interview60.turns-fixture.m
 const arg = (name, fallback) => { const i = process.argv.indexOf(name); return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : fallback; };
 
 const tl = JSON.parse(fs.readFileSync(path.join(runDir, 'interview60.timeline.json'), 'utf8'));
+// A fixture is committed to the public repo and holds question and heard text.
+if (tl.items.some((i) => i.private)) { console.error('this run has private items: no fixture from it'); process.exit(1); }
 const OFFSET = Number(arg('--offset-ms', 0));
 const dbg = fs.readFileSync(path.join(runDir, 'natively_debug.log'), 'utf8');
 const ts = (s) => Date.parse(s);

@@ -40,7 +40,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { INTERVIEW, rosterLabel, ROSTER_NAME } from './roster.mjs';
+import { INTERVIEW, rosterLabel, ROSTER_NAME, PRIVATE_RUN } from './roster.mjs';
+import { runsDirFor } from './privateRoster.mjs';
 
 export const LIVE_DEFAULT = 'gemini-3.1-flash-live-preview';
 export const LIVE_FALLBACK = 'gemini-2.5-flash-native-audio-latest';
@@ -316,7 +317,7 @@ export function flightPlan(env, capturedJson, dry, { promptsFile, roster = ROSTE
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PROJ = path.resolve(HERE, '../../..');
-const RUNS_DIR = path.join(HERE, 'interview60.runs');
+const RUNS_DIR = runsDirFor(path.join(HERE, 'interview60.runs'), PRIVATE_RUN);
 const LOG = path.join(HERE, 'interview60.run.flight.log');
 
 const log = (m) => {

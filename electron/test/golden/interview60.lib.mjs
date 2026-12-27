@@ -23,6 +23,47 @@ export function resolveEnvKey(name, env, projDir) {
     return text.match(new RegExp(`^${name}=(.+)$`, 'm'))?.[1]?.trim() || undefined;
 }
 
+/** HTTP status of a one-token request to `model`; a server that does not answer inside `timeoutMs` is "ERR …", i.e. not answering. */
+export async function modelStatus(model, key, { base = 'https://generativelanguage.googleapis.com', timeoutMs = 15_000 } = {}) {
+    try {
+        const r = await fetch(`${base}/v1beta/models/${model}:generateContent`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
+            body: JSON.stringify({ contents: [{ parts: [{ text: 'hi' }] }], generationConfig: { maxOutputTokens: 1 } }),
+            signal: AbortSignal.timeout(timeoutMs),
+        });
+        return r.status;
+    } catch (e) { return `ERR ${e.message}`; }
+}
+
+/** Every answer body of the overlay, in screen order. `display: contents` gives the body no box of its own, so the size is the bubble's. */
+export const SCREEN_EXPRESSION = `[...document.querySelectorAll('[data-answer-body]')].map((el, i) => { const b = el.parentElement.getBoundingClientRect(); return { order: i + 1, text: el.innerText ?? el.textContent, size: { w: Math.round(b.width), h: Math.round(b.height) } }; })`;
+
+/** Runs SCREEN_EXPRESSION in the app's overlay page over its DevTools port (127.0.0.1 only). Throws with the reason. */
+export async function readScreen(port, { fetchImpl = fetch, Socket = WebSocket, timeoutMs = 30_000 } = {}) {
+    const targets = await (await fetchImpl(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(timeoutMs) })).json();
+    const page = targets.find((t) => String(t.url).includes('window=overlay'));
+    if (!page) throw new Error('no overlay page on the debug port');
+    return new Promise((resolve, reject) => {
+        const ws = new Socket(page.webSocketDebuggerUrl);
+        const done = (fn, v) => { clearTimeout(timer); ws.close(); fn(v); };
+        const timer = setTimeout(() => done(reject, new Error('the overlay page did not answer')), timeoutMs);
+        ws.onopen = () => ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: SCREEN_EXPRESSION, returnByValue: true } }));
+        ws.onerror = () => done(reject, new Error('debug socket error'));
+        ws.onmessage = (m) => {
+            const j = JSON.parse(m.data);
+            if (j.id !== 1) return;
+            if (j.error || j.result?.exceptionDetails) return done(reject, new Error('the page refused the read'));
+            done(resolve, j.result.result.value);
+        };
+    });
+}
+
+/** One roster item as the run's timeline records it. `private` is what every writer of a tracked file goes by (pass record, report). */
+export function timelineItem(item, startSec, clipSecs) {
+    return { id: item.id, level: item.level, topic: item.topic, kind: item.kind ?? 'spoken', q: item.q, startSec, clipSecs, ...(item.problem ? { problem: item.problem } : {}), ...(item.chain ? { chain: item.chain } : {}), ...(item.long ? { long: true } : {}), ...(item.group ? { group: item.group } : {}), ...(item.private ? { private: true } : {}), ...(item.sealed ? { sealed: true } : {}) };
+}
+
 export function logSize(file) {
     try { return fs.statSync(file).size; } catch { return 0; }
 }
