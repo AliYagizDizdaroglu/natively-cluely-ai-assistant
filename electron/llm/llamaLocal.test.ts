@@ -5,7 +5,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 const srv = vi.hoisted(() => ({ checkLlamaFrozen: vi.fn(async (_reason: string) => undefined) }));
 vi.mock('./llamaServer', async (orig) => ({ ...(await orig<typeof import('./llamaServer')>()), ...srv }));
 
-import { llamaChatStream, LLAMA_DEFAULT_PORT, LLAMA_SAMPLING, LLAMA_SILENCE_MS } from './llamaLocal';
+import { llamaChatStream, llamaBusy, countLlamaTokens, LlamaPreemptedError, LLAMA_DEFAULT_PORT, LLAMA_SAMPLING, LLAMA_SILENCE_MS } from './llamaLocal';
 import { QwenDeadlineError, QwenTotalTimeoutError } from './qwenLocal';
 import { QWEN_FIRST_TOKEN_MS, QWEN_TOTAL_MS } from './qwenFallback';
 
@@ -250,5 +250,78 @@ describe('a frozen server: the leg asks llamaServer to check', () => {
         expect((await gen.next()).done).toBe(true);
         expect(got).toEqual(['a', 'b', 'c']);
         expect(srv.checkLlamaFrozen).not.toHaveBeenCalled();
+    });
+});
+
+// 27 Dec 2026: pictures, and the spoken answer's priority over them (-np 1: the server does one request at a time).
+describe('llamaChatStream with images', () => {
+    const IMG = [{ mimeType: 'image/jpeg', data: 'QUJD' }];
+    const image = (f: typeof fetch, extra: Record<string, unknown> = {}) => run(f, { images: IMG, ...extra });
+
+    it('sends text then image_url data URIs in the user turn, with the same sampling', async () => {
+        await collect(image(sseFetch([delta('Hi'), FINAL])));
+        expect(calls[0].body.messages).toEqual([
+            { role: 'system', content: 'SYS' },
+            { role: 'user', content: [{ type: 'text', text: 'USER' }, { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,QUJD' } }] },
+        ]);
+        expect(calls[0].body).toMatchObject({ stream: true, ...LLAMA_SAMPLING });
+    });
+
+    it('a spoken request aborts a picture request before its first word, and is busy until it ends', async () => {
+        const pic = image(sseFetch([], { hang: true }));
+        const picDone = pic.next();
+        await new Promise((r) => setImmediate(r));
+        expect(llamaBusy()).toBe(false);   // a picture is not "busy with a spoken answer"
+        const spoken = run(sseFetch([delta('a'), delta('b'), FINAL]));
+        const first = spoken.next();
+        await expect(picDone).rejects.toBeInstanceOf(LlamaPreemptedError);
+        expect(calls[0].signal!.aborted).toBe(true);
+        expect((await first).value).toBe('a');
+        expect(llamaBusy()).toBe(true);
+        await collect(spoken);
+        expect(llamaBusy()).toBe(false);
+    });
+
+    it('a spoken request cuts a picture answer that is already streaming', async () => {
+        const pic = image(sseFetch([delta('one')], { hang: true }));
+        expect((await pic.next()).value).toBe('one');
+        const spoken = collect(run(sseFetch([delta('s'), FINAL])));
+        await expect(pic.next()).rejects.toBeInstanceOf(LlamaPreemptedError);
+        expect(await spoken).toEqual(['s']);
+    });
+
+    it('a picture does not abort another picture or a spoken answer', async () => {
+        const spoken = run(sseFetch([delta('a'), FINAL]));
+        await spoken.next();
+        await collect(image(sseFetch([delta('p'), FINAL])));
+        expect(calls[0].signal!.aborted).toBe(false);
+        await collect(spoken);
+    });
+
+    it('busy ends when a parked spoken request is stopped by its signal, or closed by its consumer, or fails', async () => {
+        const ctl = new AbortController();
+        const parked = run(sseFetch([delta('a')], { hang: true }), { signal: ctl.signal });
+        await parked.next();
+        expect(llamaBusy()).toBe(true);
+        ctl.abort();   // the hedge aborts a loser and never pulls it again
+        expect(llamaBusy()).toBe(false);
+        const closed = run(sseFetch([delta('a')], { hang: true }));
+        await closed.next();
+        await closed.return(undefined);
+        expect(llamaBusy()).toBe(false);
+        await expect(collect(run(sseFetch([], { status: 500 })))).rejects.toThrow('HTTP 500');
+        expect(llamaBusy()).toBe(false);
+    });
+
+    it('countLlamaTokens: the server\'s own count; a bad answer throws', async () => {
+        const f = (body: string, status = 200) => (async (url: string, init: RequestInit) => {
+            calls.push({ url, body: JSON.parse(String(init.body)), signal: init.signal ?? undefined });
+            return new Response(body, { status });
+        }) as unknown as typeof fetch;
+        expect(await countLlamaTokens('abc', { port: 9000, fetchImpl: f('{"tokens":[1,2,3]}') })).toBe(3);
+        expect(calls[0].url).toBe('http://127.0.0.1:9000/tokenize');
+        expect(calls[0].body).toEqual({ content: 'abc' });
+        await expect(countLlamaTokens('abc', { fetchImpl: f('{}') })).rejects.toThrow(/tokenize/);
+        await expect(countLlamaTokens('abc', { fetchImpl: f('x', 500) })).rejects.toThrow(/tokenize HTTP 500/);
     });
 });

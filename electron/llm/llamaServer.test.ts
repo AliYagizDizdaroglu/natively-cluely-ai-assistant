@@ -8,6 +8,7 @@ import * as cp from 'child_process';
 import { VERBAL_WHAT_TO_ANSWER_PROMPT } from './prompts';
 import {
     localLlamaEnabled, llamaConfig, llamaArgs, describeLocalLlamaAtStartup, LLAMA_LOAD_MODE_NONE, LLAMA_LOAD_TIMEOUT_MS, LLAMA_SAMPLING,
+    qwenScreenshotEnabled, llamaSeesImages, LLAMA_VISION_CTX, LLAMA_VRAM_READER_MB,
     startLlama, stopLlama, killLlamaSync, llamaStartupCleanup, llamaState, llamaWhy, resetLlamaForTest, setLlamaCrashHandler, LLAMA_COMMIT_MB, LLAMA_COMMIT_CEILING, LLAMA_VRAM_MB, parseCommit, parseVram, probeResources, meetingResourcesLine, checkLlamaFrozen, FREEZE_HEALTH_TIMEOUT_MS, FREEZE_HEALTH_TRIES, FREEZE_HEALTH_GAP_MS, WATCHDOG_SRC, watchdogImageCheck, watchdogDecision, type LlamaDeps,
 } from './llamaServer';
 
@@ -100,13 +101,13 @@ describe('config: the startup lines', () => {
         expect(describeLocalLlamaAtStartup({ NATIVELY_QWEN_FALLBACK: '0' }, () => { throw new Error('must not touch the disk'); }, HOME)).toEqual(['[Main] local llama: off (qwen fallback off)']);
     });
     it('unset flag, both files present: "on (default)" with model basename, port and the exact args', () => {
-        const [line, ...rest] = describeLocalLlamaAtStartup({}, both, HOME);
+        const [line, ...rest] = describeLocalLlamaAtStartup({ NATIVELY_QWEN_SCREENSHOT: '0' }, both, HOME);
         expect(rest).toEqual([]);
         const cfg = llamaConfig({}, HOME);
         expect(line).toBe(`[Main] local llama: on (default) model=Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf port=8092 args=${llamaArgs(cfg).join(' ')}`);
     });
     it('flag "1", both files present: "on" (explicit), same fields', () => {
-        const [line, ...rest] = describeLocalLlamaAtStartup({ NATIVELY_LOCAL_LLAMA: '1' }, both, HOME);
+        const [line, ...rest] = describeLocalLlamaAtStartup({ NATIVELY_LOCAL_LLAMA: '1', NATIVELY_QWEN_SCREENSHOT: '0' }, both, HOME);
         expect(rest).toEqual([]);
         const cfg = llamaConfig({}, HOME);
         expect(line).toBe(`[Main] local llama: on model=Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf port=8092 args=${llamaArgs(cfg).join(' ')}`);
@@ -218,7 +219,7 @@ describe('lifecycle: start', () => {
     it('spawns, polls /health (503 x3 then 200), warms up, reaches ready; one line per transition', async () => {
         const w = world({ health: [503, 503, 503, 200] });
         expect(llamaState()).toBe('off');
-        await startLlama(ON1, w.deps);
+        await startLlama({ ...ON1, NATIVELY_QWEN_SCREENSHOT: '0' }, w.deps);   // the reader's own lines: 'the screenshot reader' below
         expect(llamaState()).toBe('ready');
         const sp = w.spawns.find((s) => s.file === CFG.exe)!;
         expect(sp.args).toEqual(llamaArgs(CFG));
@@ -1224,5 +1225,70 @@ describe('freeze check: a READY server that is alive but never answers', () => {
         w.deps.run = async () => { throw new Error('taskkill boom'); };
         await expect(checkLlamaFrozen('missed first word', w.deps)).resolves.toBeUndefined();
         expect(llamaState()).toBe('down');
+    });
+});
+
+// 27 Dec 2026: the screenshot reader (mmproj) behind NATIVELY_QWEN_SCREENSHOT (default on). With it the server answers pictures.
+describe('the screenshot reader', () => {
+    const MMPROJ = j('natively-models', 'dl-1227v', 'mmproj-Qwen4-35B-A3B-BF16.gguf');
+    const withReader = { files: [CFG.exe, CFG.model, MMPROJ] };
+    const mem = (vramFreeMB: number) => async () => ({ commitUsedMB: 20_000, commitLimitMB: 60_000, vramFreeMB });
+    const serverArgs = (w: World) => w.spawns.find((s) => s.file === CFG.exe)?.args;
+    const TODAY = ['-m', CFG.model, '-ngl', '99', '-c', '16384', '-fa', 'on', '-b', '2048', '-ub', '1024', '-np', '1', '--cache-ram', '24576', '--jinja', '-lm', 'none', '--port', '8092'];
+    const READER = ['-m', CFG.model, '-ngl', '99', '-c', '8192', '-fa', 'on', '-b', '2048', '-ub', '512', '-np', '1', '--cache-ram', '24576', '--jinja', '--mmproj', MMPROJ, '-lm', 'none', '--port', '8092'];
+
+    it('the switch: unset, empty, "1" on; "0" off; a typo throws', () => {
+        expect([{}, { NATIVELY_QWEN_SCREENSHOT: '' }, { NATIVELY_QWEN_SCREENSHOT: '1' }].map(qwenScreenshotEnabled)).toEqual([true, true, true]);
+        expect(qwenScreenshotEnabled({ NATIVELY_QWEN_SCREENSHOT: ' 0 ' })).toBe(false);
+        expect(() => qwenScreenshotEnabled({ NATIVELY_QWEN_SCREENSHOT: 'off' })).toThrow(/NATIVELY_QWEN_SCREENSHOT="off"/);
+    });
+    it('the constants: 8192 context, 15,200 MiB with the reader, 13,900 without', () => {
+        expect([LLAMA_VISION_CTX, LLAMA_VRAM_READER_MB, LLAMA_VRAM_MB]).toEqual([8192, 15_200, 13_900]);
+    });
+    it('file present and 15,200 MiB free: -c 8192 -ub 512 --mmproj, and the ready server sees images', async () => {
+        const w = world({ ...withReader, resources: mem(15_200) });
+        expect(llamaSeesImages()).toBe(false);
+        await startLlama(ON1, w.deps);
+        expect(serverArgs(w)).toEqual(READER);
+        expect(llamaSeesImages()).toBe(true);
+        expect(lines(w)).toContain('screenshot reader on');
+        await stopLlama(w.deps);
+        expect(llamaSeesImages()).toBe(false);
+    });
+    it('15,199 MiB free: today\'s arguments, the server still starts, one skip line with the figures', async () => {
+        const w = world({ ...withReader, resources: mem(15_199) });
+        await startLlama(ON1, w.deps);
+        expect(serverArgs(w)).toEqual(TODAY);
+        expect(llamaState()).toBe('ready');
+        expect(llamaSeesImages()).toBe(false);
+        expect(lines(w).filter((l) => l.startsWith('screenshot reader'))).toEqual(['screenshot reader skipped reason=vram free 15,199 < 15,200 MiB']);
+    });
+    it('below 13,900 MiB: unavailable as today', async () => {
+        const w = world({ ...withReader, resources: mem(13_899) });
+        await startLlama(ON1, w.deps);
+        expect(llamaState()).toBe('unavailable');
+        expect(llamaWhy()).toBe('UNAVAILABLE vram free 13,899 < 13,900 MiB');
+    });
+    it('the file missing: today\'s arguments and one skip line', async () => {
+        const w = world({ resources: mem(16_000) });
+        await startLlama(ON1, w.deps);
+        expect(serverArgs(w)).toEqual(TODAY);
+        expect(llamaSeesImages()).toBe(false);
+        expect(lines(w).filter((l) => l.startsWith('screenshot reader'))).toEqual(['screenshot reader skipped reason=missing reader file']);
+    });
+    it('switch "0": today\'s arguments and memory check, no line about the reader', async () => {
+        const w = world({ ...withReader, resources: mem(14_000) });
+        await startLlama({ ...ON1, NATIVELY_QWEN_SCREENSHOT: '0' }, w.deps);
+        expect(serverArgs(w)).toEqual(TODAY);
+        expect(llamaState()).toBe('ready');
+        expect(llamaSeesImages()).toBe(false);
+        expect(lines(w)).toHaveLength(3);
+    });
+    it('the startup line shows the arguments the switch and the file give; a bad switch refuses the start', () => {
+        const line = (env: NodeJS.ProcessEnv, exists: (p: string) => boolean) => describeLocalLlamaAtStartup(env, exists, HOME)[0];
+        expect(line({}, () => true)).toContain(`args=${READER.join(' ')}`);
+        expect(line({}, (p) => p !== MMPROJ)).toContain(`args=${TODAY.join(' ')}`);
+        expect(line({ NATIVELY_QWEN_SCREENSHOT: '0' }, () => true)).toContain(`args=${TODAY.join(' ')}`);
+        expect(() => line({ NATIVELY_QWEN_SCREENSHOT: 'x' }, () => true)).toThrow(/NATIVELY_QWEN_SCREENSHOT/);
     });
 });
