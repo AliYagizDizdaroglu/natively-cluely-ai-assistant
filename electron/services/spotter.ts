@@ -47,6 +47,8 @@ export interface Spotter {
     session(e: RouterSessionEvent): void;
     spot(e: SpotEvent): void;
     spotVoid(e: SpotVoidEvent): void;
+    /** Deepgram sends nothing, so no words will end an assumed stop: the voice comes back once that stop's turn is done. */
+    sttMuted(): void;
     report31(verdict: ReconcileVerdict, at: number): 'pass' | 'ignore';
     joinsTurn(turnId: number): number | undefined;
     reset(): void;
@@ -107,8 +109,8 @@ interface Turn {
 }
 
 interface Kept { key: string; stop: number | null; at: number; intent: SpotIntent | null; assumed: boolean }
-/** An assumed stop with no new words since. `heard`: what our detector says now; `done`: its turn was dispatched or closed. */
-interface Assumed { at: number; turnId: number | null; heard: boolean; stopped: boolean; final: boolean; done: boolean }
+/** An assumed stop with no new words since. `heard`: what our detector says now; `done`: its turn was dispatched or closed; `mute`: Deepgram will send no words. */
+interface Assumed { at: number; turnId: number | null; heard: boolean; stopped: boolean; final: boolean; done: boolean; mute?: true }
 
 export function createSpotter(deps: SpotterDeps): Spotter {
     let voices: Voice[] = [];
@@ -200,6 +202,16 @@ export function createSpotter(deps: SpotterDeps): Spotter {
         if (!now || now.stop !== null) return false;
         const stop = voices.at(-2)?.stop ?? null;
         return now.resumed === true || stop === null || at - stop > STALE_STOP_MS;   // a younger stop is the one 4 Live heard
+    };
+
+    /** The stretch already stopped: its own stop says nothing new, and noise does not hold the turn before its dispatch. */
+    const over = (a: Assumed, at: number): boolean => a.done || (a.turnId === null && at - a.at > ASSUMED_OPEN_MS);
+
+    /** The assumed stop is finished with: the voice is on again if the detector still hears. */
+    const resume = (at: number): void => {
+        const heard = assumed!.heard;
+        assumed = null;
+        if (heard) { voices.push({ start: at, stop: null, question: false, no: new Set(), resumed: true }); deps.resume(at); }
     };
 
     const assumeStop = (key: string, at: number): void => {
@@ -332,6 +344,7 @@ export function createSpotter(deps: SpotterDeps): Spotter {
     /** Does everything that is due, then arms the timer for the next. Safe to re-enter: state changes before each call out. */
     const pump = (): void => {
         const now = deps.now();
+        if (assumed?.mute && over(assumed, now)) resume(now);
         const life = (k: Kept): number => (k.assumed ? ASSUMED_OPEN_MS : KEEP_CALL_MS);
         for (const k of kept.filter((x) => now - x.at >= life(x))) callLine('question', k.key, null, k.stop === null ? null : k.at - k.stop, 'no', 'expired');
         kept = kept.filter((x) => now - x.at < life(x));
@@ -381,9 +394,7 @@ export function createSpotter(deps: SpotterDeps): Spotter {
             input(() => {
                 if (assumed) {
                     assumed.heard = active;
-                    // The stretch already stopped: its own stop says nothing new, and noise does not hold the turn before its dispatch.
-                    const over = assumed.done || (assumed.turnId === null && at - assumed.at > ASSUMED_OPEN_MS);
-                    if (active && over) assumed = null;
+                    if (active && over(assumed, at)) assumed = null;
                     else { if (!active) assumed.stopped = true; pass = false; return; }
                 }
                 if (active) { if (!speaking()) voices.push({ start: at, stop: null, question: false, no: new Set() }); return; }
@@ -396,11 +407,7 @@ export function createSpotter(deps: SpotterDeps): Spotter {
 
         words: (at) => input(() => {
             // Real words after an assumed stop: a new utterance, with the voice on again if the detector still hears.
-            if (assumed && (assumed.final || at - assumed.at >= ANSWERED_WORDS_MS)) {
-                const heard = assumed.heard;
-                assumed = null;
-                if (heard) { voices.push({ start: at, stop: null, question: false, no: new Set(), resumed: true }); deps.resume(at); }
-            }
+            if (assumed && (assumed.final || at - assumed.at >= ANSWERED_WORDS_MS)) resume(at);
             heardAt = at; newWordsAt ??= at;
             const t = currentTurn();
             if (t) { t.wordsAt = at; t.wordsFrom ??= at; t.at = at; }
@@ -491,6 +498,8 @@ export function createSpotter(deps: SpotterDeps): Spotter {
             calls.get(key)?.no.delete(key);
             calls.delete(key);
         }),
+
+        sttMuted: () => input(() => { if (assumed) assumed.mute = true; }),
 
         report31: (verdict, at) => safely<'pass' | 'ignore'>(() => {
             const t = currentTurn() ?? [...turns.values()].at(-1) ?? null;

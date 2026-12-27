@@ -16,6 +16,7 @@ function make() {
     const asked: { text: string; at: number; answer(r: DetectionResponse | null): Promise<void> }[] = [];
     const noEasy: number[] = [];
     const reopens: number[] = [];
+    const resumes: number[] = [];
     const logs: string[] = [];
     let onMarkedHook: (turn: number) => void = () => {};
     const deps: SpotterDeps = {
@@ -35,7 +36,7 @@ function make() {
         noEasyAnswer: (id) => { noEasy.push(id); },
         reopen: () => { reopens.push(now); },
         assumeStop: () => {},
-        resume: () => {},
+        resume: (at) => { resumes.push(at); },
         log: (l) => { logs.push(l); },
     };
     const s = createSpotter(deps);
@@ -74,7 +75,7 @@ function make() {
     };
     const voidCall = (id: string, at: number, gen = 1) => { go(at); s.spotVoid({ gen, id, at }); };
     const lines = (p: string) => logs.filter((l) => l.startsWith(p));
-    return { s, go, session, open, on, off, final, words, say, ruleNo, dispatch, answered, call, voidCall, marks, asked, noEasy, reopens, logs, lines, state, timers, hook: (f: (t: number) => void) => { onMarkedHook = f; } };
+    return { s, go, session, open, on, off, final, words, say, ruleNo, dispatch, answered, call, voidCall, marks, asked, noEasy, reopens, resumes, logs, lines, state, timers, hook: (f: (t: number) => void) => { onMarkedHook = f; } };
 }
 /** A spotter with a 4 Live session up since 0. */
 const up = () => { const h = make(); h.session('up', 0); return h; };
@@ -839,5 +840,41 @@ describe('T11 review: which question the call is', () => {
         h.open(2, 5800);
         h.call('question', 6500);
         expect(h.marks).toEqual([]);
+    });
+});
+
+describe('a muted Deepgram after an assumed stop', () => {
+    const stuck = () => { const h = up(); h.on(1000); h.open(1, 1000); h.words(5000); h.call('question', 6000); h.final(1, 9000); return h; };
+    const muted = (h: ReturnType<typeof make>, at: number) => { h.go(at); h.s.sttMuted(); };
+    it('the voice comes back at once when the turn is done, and the next call assumes a stop again', () => {
+        const h = stuck();
+        h.dispatch(1, 10_000);
+        muted(h, 12_000);
+        expect(h.resumes).toEqual([12_000]);
+        h.call('question', 20_000);
+        expect(h.lines('[Spot] assumed-stop')).toHaveLength(2);
+    });
+    it('before the dispatch it waits: the voice must not hold the question back', () => {
+        const h = stuck();
+        muted(h, 9500);
+        expect(h.resumes).toEqual([]);
+        h.dispatch(1, 10_000);
+        expect(h.resumes).toEqual([10_000]);
+    });
+    it('the detector reported its own stop since: nothing to bring back', () => {
+        const h = stuck();
+        h.dispatch(1, 10_000);
+        h.off(11_000);
+        muted(h, 12_000);
+        expect(h.resumes).toEqual([]);
+        expect(h.s.voice(true, 13_000)).toBe(true);
+    });
+    it('no assumed stop: nothing happens, and it is not remembered for a later one', () => {
+        const h = up();
+        h.on(1000); h.open(1, 1000);
+        muted(h, 2000);
+        h.words(5000); h.call('question', 6000); h.final(1, 6100); h.dispatch(1, 7000);
+        h.go(20_000);
+        expect(h.resumes).toEqual([]);
     });
 });

@@ -91,6 +91,9 @@ describe('main.ts: after the review', () => {
         expect(between('private onAssumedStop(', '\n  }')).toContain('this.sttBackup?.voice(false, at);');
         expect(between('private onSpotterResume(', '\n  }')).toContain('this.sttBackup?.voice(true, at);');
     });
+    it('Version 2: a silent socket reaches the spotter, unless NATIVELY_STT_MUTE_RESUME=0', () => {
+        expect(between('private createSTTProvider', 'private setupSystemAudioPipeline')).toContain("onMute: () => { if (process.env.NATIVELY_STT_MUTE_RESUME !== '0') this.spotter?.sttMuted(); },");
+    });
     it('Version 2: the backup gets the detector edge even when the spotter keeps it from the turn machine', () => {
         const body = between('private onInterviewerAudio', 'private turnTick');
         const at = body.indexOf('this.sttBackup?.voice(u.speaking, u.at);');

@@ -17,6 +17,8 @@ export interface SttBackupOpts {
     onTakeover: (t: Takeover) => void;
     /** The line changed; null = Deepgram is back (or there is nothing to say). */
     onStatus: (s: BackupStatus | null) => void;
+    /** A voice stop got no message and none has come since, and Deepgram's late copy of it is no longer waited for. */
+    onMute?: () => void;
     now: () => number;
     setTimer: (fn: () => void, ms: number) => () => void;
 }
@@ -76,6 +78,7 @@ export class SttBackup {
     private lastHeardAt = 0;
     private loose: string[] = [];    // finals outside any utterance (no app detector: suggest mode)
     private shown = '';
+    private cancelMute?: () => void;
 
     constructor(private readonly o: SttBackupOpts) { }
 
@@ -84,7 +87,7 @@ export class SttBackup {
         this.dropBacklog = () => (stt as { dropBacklog?: () => void }).dropBacklog?.();
         stt.on('socket', (s: { open: boolean }) => this.socket(s.open));
         stt.on('lost', () => { this.failed = true; this.down('socket-broke'); });
-        stt.on('alive', (a: { final?: boolean }) => { if (a.final) this.answered(); });
+        stt.on('alive', (a: { final?: boolean }) => { this.cancelMute?.(); if (a.final) this.answered(); });
         stt.on('unanswered', () => this.unanswered());
         stt.on('silent', () => { this.down('silent'); this.health('reconnecting'); });
         stt.on('reconnecting', () => this.health('reconnecting'));
@@ -198,6 +201,7 @@ export class SttBackup {
 
     private clear(): void {
         for (const u of this.list) u.cancel?.();
+        this.cancelMute?.();
         this.list = [];
         this.loose = [];
         this.taken = [];
@@ -227,6 +231,8 @@ export class SttBackup {
     /** One voice stop got no message: 4 Live's text stands in for what had stopped by then. Nothing else changes. */
     private unanswered(): void {
         const now = this.o.now();
+        this.cancelMute?.();
+        if (this.o.onMute) this.cancelMute = this.o.setTimer(this.o.onMute, AFTER_TAKEOVER_MS);
         for (const u of [...this.list]) {
             if (u.replied || u.taken || u.to === null || now - u.to < UNANSWERED_AGE_MS) continue;
             u.broke ??= 'silent';

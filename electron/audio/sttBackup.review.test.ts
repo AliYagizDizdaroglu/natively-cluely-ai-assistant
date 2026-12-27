@@ -179,3 +179,39 @@ describe('meeting end forgets a failed socket', () => {
         expect(m.ev).toEqual([]);
     });
 });
+
+describe('onMute: a stop left unanswered, and no message since', () => {
+    const mute = () => {
+        let n = 0;
+        const stt = new (require('node:events').EventEmitter)();
+        const b = new SttBackup({
+            now: () => Date.now(), setTimer: (f, ms) => { const t = setTimeout(f, ms); return () => clearTimeout(t); },
+            deliver: () => { }, onTakeover: () => { }, onStatus: () => { }, onMute: () => { n++; },
+        });
+        b.attach(stt);
+        return { b, stt, n: () => n };
+    };
+
+    it('fires 3 s after, once, and not before', () => {
+        const m = mute();
+        m.stt.emit('unanswered');
+        vi.advanceTimersByTime(2999);
+        expect(m.n()).toBe(0);
+        vi.advanceTimersByTime(20_000);
+        expect(m.n()).toBe(1);
+    });
+
+    for (const [name, stop] of [
+        ['any message of the socket, an interim too', (m: ReturnType<typeof mute>) => m.stt.emit('alive', { final: false })],
+        ['the meeting\'s end', (m: ReturnType<typeof mute>) => m.b.reset()],
+    ] as const) {
+        it(`does not fire after ${name}`, () => {
+            const m = mute();
+            m.stt.emit('unanswered');
+            vi.advanceTimersByTime(2000);
+            stop(m);
+            vi.advanceTimersByTime(20_000);
+            expect(m.n()).toBe(0);
+        });
+    }
+});

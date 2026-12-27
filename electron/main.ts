@@ -1600,6 +1600,7 @@ export class AppState {
         setTimer: (fn, ms) => { const t = setTimeout(fn, ms); return () => clearTimeout(t); },
         deliver: (segment) => onTranscript(segment),
         onTakeover: (t) => console.log(`[SttBackup] takeover reason=${t.reason} dg_words=${t.dgWords} live_words=${t.liveWords} added_words=${t.addedWords}`),
+        onMute: () => { if (process.env.NATIVELY_STT_MUTE_RESUME !== '0') this.spotter?.sttMuted(); },   // silent socket in noise: else no later assumed stop
         onStatus: (s) => this.broadcast('stt-status', { state: s?.state ?? 'connected', provider: sttProvider, channel: speaker, note: s?.note, standIn: s?.standIn } as SttStatusPayload),
       })
       : null;
