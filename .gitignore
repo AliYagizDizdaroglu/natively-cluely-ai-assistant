@@ -289,3 +289,16 @@ electron/test/golden/smalltalk25.wav
 electron/test/golden/smalltalk25-tts/
 electron/test/golden/smalltalk25-tts-local/
 electron/test/golden/*.stale-*.json
+
+# testset3 work: the stress60, testset3 and quick3 sets are built outside the repo or rebuilt from the lab; the screen
+# snapshot holds answer text. Never committed (testset3's wav holds CV clips).
+electron/test/golden/stress60*.wav
+electron/test/golden/stress60*-tts/
+electron/test/golden/stress60*-tts-local/
+electron/test/golden/testset3*.wav
+electron/test/golden/testset3*-tts/
+electron/test/golden/testset3*-tts-local/
+electron/test/golden/quick3*.wav
+electron/test/golden/quick3*-tts/
+electron/test/golden/quick3*-tts-local/
+electron/test/golden/interview60.screen.json

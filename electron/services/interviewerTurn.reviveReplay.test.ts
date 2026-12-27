@@ -44,29 +44,48 @@ describe.each([
 });
 
 // ---- RP3: no recorded whole-turn run gains a second answer -----------------------------------------------------
+// Pinned to the recordings it was calibrated on (the newest of them is 2026-12-04). Later runs were flown on a turn machine
+// with revive on: their flag-off arm replays classifications that app never made, so the arms differ with nothing wrong
+// (2026-12-27: g1-v1, g1p1-v1 and o1-v1). Re-pinning on newer runs is a deliberate step, after reading what differs.
+const RUNS_BEFORE = '2026-12-05';
 const RUNS = process.env.NATIVELY_RUNS_DIR ?? path.resolve(__dirname, '../test/golden/interview60.runs');
-const runs = fs.existsSync(RUNS) ? fs.readdirSync(RUNS).filter((n) => n >= '2026-10-12' && fs.existsSync(path.join(RUNS, n, 'natively_debug.log')) && fs.existsSync(path.join(RUNS, n, 'interview60.timeline.json'))) : [];
+const runs = fs.existsSync(RUNS) ? fs.readdirSync(RUNS).filter((n) => n >= '2026-10-12' && n < RUNS_BEFORE && fs.existsSync(path.join(RUNS, n, 'natively_debug.log')) && fs.existsSync(path.join(RUNS, n, 'interview60.timeline.json'))) : [];
 
-describe.skipIf(runs.length === 0)('RP3: every whole-turn run since 2026-10-12, flag on vs off', () => {
+/** The RP3 judgement of one run: items that gained something with the flag on. */
+function compareArms(items: { id: string; playedAt: number; clipSecs: number }[], off: ReturnType<typeof replayLogEvents>, on: ReturnType<typeof replayLogEvents>) {
+    const newDoubles: string[] = [], unexplained: string[] = [], reviveTwice: string[] = [], statementGains: string[] = [], revivedIds: string[] = [];
+    let revived = 0, differing = 0;
+    items.forEach((it, k) => {
+        const from = it.playedAt - 2000, to = (items[k + 1]?.playedAt ?? it.playedAt + it.clipSecs * 1000 + 90_000) - 2000;
+        const mine = (r: typeof on) => r.decisions.filter((o) => o.at >= from && o.at < to && o.d.kind === 'dispatch');
+        const a = mine(off), b = mine(on);
+        const rv = on.outcomes.filter((o) => o.at >= from && o.at < to && o.o.outcome === 'revived').length;
+        revived += rv;
+        if (rv > 0) revivedIds.push(it.id);
+        if (/^ST/.test(it.id) && b.length > a.length) statementGains.push(it.id);   // a statement item must never gain an answer
+        if (b.length > 1 && a.length <= 1) newDoubles.push(it.id);
+        if (rv > 1) reviveTwice.push(it.id);
+        if (JSON.stringify(a) !== JSON.stringify(b)) { differing++; if (rv === 0) unexplained.push(it.id); }
+    });
+    return { newDoubles, unexplained, reviveTwice, statementGains, revivedIds, revived, differing };
+}
+
+it('RP3 calibration: a planted double and a planted second revival are seen, two equal arms are clean', () => {
+    const items = [{ id: 'A01', playedAt: 10_000, clipSecs: 3 }];
+    const dispatch = (at: number) => ({ at, d: { kind: 'dispatch' } });
+    const arm = (ds: number[], revivals = 0) => ({ decisions: ds.map(dispatch), outcomes: Array.from({ length: revivals }, () => ({ at: 12_000, o: { outcome: 'revived' } })) }) as any;
+    expect(compareArms(items, arm([11_000]), arm([11_000]))).toMatchObject({ newDoubles: [], unexplained: [], reviveTwice: [], differing: 0 });
+    expect(compareArms(items, arm([11_000]), arm([11_000, 13_000]))).toMatchObject({ newDoubles: ['A01'], unexplained: ['A01'] });
+    expect(compareArms(items, arm([]), arm([11_000], 2)).reviveTwice).toEqual(['A01']);
+});
+
+describe.skipIf(runs.length === 0)('RP3: every calibrated whole-turn run since 2026-10-12, flag on vs off', () => {
     it.each(runs)('%s', (run) => {
         const ev = parseRunLog(fs.readFileSync(path.join(RUNS, run, 'natively_debug.log'), 'utf8'));
         const items = (JSON.parse(fs.readFileSync(path.join(RUNS, run, 'interview60.timeline.json'), 'utf8')).items) as { id: string; playedAt: number; clipSecs: number }[];
         const off = replayLogEvents(ev, { revive: false });
         const on = replayLogEvents(ev, { revive: true });
-        const newDoubles: string[] = [], unexplained: string[] = [], reviveTwice: string[] = [], statementGains: string[] = [], revivedIds: string[] = [];
-        let revived = 0, differing = 0;
-        items.forEach((it, k) => {
-            const from = it.playedAt - 2000, to = (items[k + 1]?.playedAt ?? it.playedAt + it.clipSecs * 1000 + 90_000) - 2000;
-            const mine = (r: typeof on) => r.decisions.filter((o) => o.at >= from && o.at < to && o.d.kind === 'dispatch');
-            const a = mine(off), b = mine(on);
-            const rv = on.outcomes.filter((o) => o.at >= from && o.at < to && o.o.outcome === 'revived').length;
-            revived += rv;
-            if (rv > 0) revivedIds.push(it.id);
-            if (/^ST/.test(it.id) && b.length > a.length) statementGains.push(it.id);   // a statement item must never gain an answer
-            if (b.length > 1 && a.length <= 1) newDoubles.push(it.id);
-            if (rv > 1) reviveTwice.push(it.id);
-            if (JSON.stringify(a) !== JSON.stringify(b)) { differing++; if (rv === 0) unexplained.push(it.id); }
-        });
+        const { newDoubles, unexplained, reviveTwice, statementGains, revivedIds, revived, differing } = compareArms(items, off, on);
         console.log(`RP3 ${run}: items=${items.length} dispatches off=${off.decisions.filter((o) => o.d.kind === 'dispatch').length} on=${on.decisions.filter((o) => o.d.kind === 'dispatch').length} revived=${revived} differing items=${differing} new doubles=${newDoubles.length} revived items=[${revivedIds.join(',')}]`);
         expect(statementGains).toEqual([]);
         expect(newDoubles).toEqual([]);            // no item gains a second answer
