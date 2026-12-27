@@ -100,7 +100,7 @@ describe('cvMayBeLoaded — only a log that shows it was off lets text out', () 
         expect(cvMayBeLoaded(start + 'x [LOG] [Main] dispatch: answer\n', '')).toBe(false);
     });
     it('is true for every sign that it was on', () => {
-        for (const line of ['[KnowledgeOrchestrator] Knowledge mode ENABLED', '[AppState] Custom notes restored', '[LLMHelper] <user_context> appended to the system prompt (9 chars)']) {
+        for (const line of ['[KnowledgeOrchestrator] Knowledge mode ENABLED', '[AppState] Custom notes restored', '[LLMHelper] <user_context> appended to the system prompt (9 chars)', '[ModesManager] mode context injected custom=no files=1']) {
             expect(cvMayBeLoaded(start + line + '\n', ''), line).toBe(true);
         }
         for (const block of ['<reference_file name="x">', '<user_context>']) expect(cvMayBeLoaded(start, block), block).toBe(true);
