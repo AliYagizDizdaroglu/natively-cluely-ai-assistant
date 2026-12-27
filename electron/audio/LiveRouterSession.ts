@@ -3,6 +3,7 @@ import { createHash } from 'crypto';
 import { resampleTo16kMono, type LiveConnectFn, type LiveSessionLike } from './GeminiLiveRouter';
 import { ROUTER_INSTRUCTION, ROUTER_BLOCK_B, ROUTER4_INSTRUCTION } from './routerInstruction';
 import { captureArchivePrompt } from '../llm/promptCapture';
+import { drillOutFired } from '../services/drillOut';
 
 export const ROUTER_MODEL = 'gemini-3.8-live';
 export const INSTRUCTION_SHA256 = 'e29bf3810128854c115214a50205ac7aa992e84bfcf35dd13147340a8cd41f3f';
@@ -64,6 +65,7 @@ const PAD_IDLE_MS = 150;      // no write for this long: capture sent nothing, t
 const SAMPLES_PER_MS = 16;    // 16 kHz mono int16
 
 const defaultConnect: LiveConnectFn = async ({ apiKey, model, config, callbacks }) => {
+  if (drillOutFired('router')) throw new Error('drill: router out');
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const { GoogleGenAI } = require('@google/genai');
   return new GoogleGenAI({ apiKey, apiVersion: 'v1beta' }).live.connect({ model, config, callbacks });

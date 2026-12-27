@@ -1,4 +1,5 @@
 import { IEmbeddingProvider } from './IEmbeddingProvider';
+import { drillOutFired } from '../../services/drillOut';
 
 export class GeminiEmbeddingProvider implements IEmbeddingProvider {
   readonly name = 'gemini';
@@ -11,6 +12,7 @@ export class GeminiEmbeddingProvider implements IEmbeddingProvider {
   }
 
   async embed(text: string): Promise<number[]> {
+    if (drillOutFired('embed')) throw new Error('Gemini embedding failed: Service Unavailable');
     const url = `https://generativelanguage.googleapis.com/v1beta/${this.model}:embedContent?key=${this.apiKey}`;
     const res = await fetch(url, {
       method: 'POST',

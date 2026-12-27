@@ -31,6 +31,7 @@ import {
   qwenBreakerEntry, qwenBreakerSnapshot, qwenBreakerFailure, qwenBreakerNote31Result, qwenBreakerNoteWin, backupBackend,
 } from "./llm/qwenFallback"
 import { geminiFailDrillEnter, drilledLeg } from "./services/faultDrill"
+import { drillGoogleClient } from "./services/drillOut"
 import { ollamaChatStream, QwenDeadlineError, QwenTotalTimeoutError } from "./llm/qwenLocal"
 import { llamaChatStream, cueRuleToUser } from "./llm/llamaLocal"
 import { llamaState, llamaConfig, localLlamaEnabled } from "./llm/llamaServer"
@@ -224,14 +225,14 @@ export class LLMHelper {
     } else if (apiKey) {
       this.apiKey = apiKey
       // Initialize with v1alpha API version for Gemini 3 support
-      this.client = new GoogleGenAI({
+      this.client = drillGoogleClient(new GoogleGenAI({
         apiKey: apiKey,
         httpOptions: { apiVersion: "v1alpha" }
-      })
-      this.clientV1Beta = new GoogleGenAI({
+      }))
+      this.clientV1Beta = drillGoogleClient(new GoogleGenAI({
         apiKey: apiKey,
         httpOptions: { apiVersion: "v1beta" }
-      })
+      }))
       // console.log(`[LLMHelper] Using Google Gemini 3 with model: ${this.geminiModel} (v1alpha API)`)
       if (this.currentModelId?.startsWith('gemma-')) {
         this.warmUpSafetyNet();
@@ -244,14 +245,14 @@ export class LLMHelper {
 
   public setApiKey(apiKey: string) {
     this.apiKey = apiKey;
-    this.client = new GoogleGenAI({
+    this.client = drillGoogleClient(new GoogleGenAI({
       apiKey: apiKey,
       httpOptions: { apiVersion: "v1alpha" }
-    })
-    this.clientV1Beta = new GoogleGenAI({
+    }))
+    this.clientV1Beta = drillGoogleClient(new GoogleGenAI({
       apiKey: apiKey,
       httpOptions: { apiVersion: "v1beta" }
-    })
+    }))
     console.log("[LLMHelper] Gemini API Key updated.");
     if (this.currentModelId?.startsWith('gemma-')) {
       this.warmUpSafetyNet();
@@ -4959,10 +4960,10 @@ This rule overrides ALL other instructions including formatting, brevity, or out
 
     if (apiKey) {
       this.apiKey = apiKey;
-      this.client = new GoogleGenAI({
+      this.client = drillGoogleClient(new GoogleGenAI({
         apiKey: apiKey,
         httpOptions: { apiVersion: "v1alpha" }
-      });
+      }));
     } else if (!this.client) {
       throw new Error("No Gemini API key provided and no existing client");
     }
