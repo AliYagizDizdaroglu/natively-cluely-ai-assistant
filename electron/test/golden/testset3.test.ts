@@ -162,37 +162,52 @@ describe('the audio of the private rosters', () => {
     it('refuses a run folder inside the repo for a roster with private items', () => {
         const r = node(['interview60.run.mjs', 'wav:check'], { ...withCv(), NATIVELY_I60_RUNS_DIR: path.join(HERE, 'interview60.runs') });
         expect(r.code).not.toBe(0);
-        expect(r.out).toContain('this roster has private items');
+        expect(r.out).toContain('must not be kept there');
     });
 });
 
-/** A public item, two CV items, then a public item: an answer filed under that last one may carry what was said before it. */
-function privateRun(name: string) {
-    const t0 = Date.parse('2026-12-27T08:00:00.000Z');
-    const items = [
-        { id: 'A04', level: 'main', kind: 'spoken', q: 'How does a bloom filter trade memory against false positives', startSec: 0, clipSecs: 3, playedAt: t0 },
-        { id: 'CV01', level: 'main', kind: 'spoken', q: cvItems[0].q, startSec: 30, clipSecs: 3, playedAt: t0 + 30_000, group: 'cv', private: true },
-        { id: 'CV02', level: 'main', kind: 'spoken', q: cvItems[1].q, startSec: 60, clipSecs: 3, playedAt: t0 + 60_000, group: 'cv', private: true },
-        { id: 'A09', level: 'main', kind: 'spoken', q: 'What is the difference between a process and a thread', startSec: 90, clipSecs: 3, playedAt: t0 + 90_000 },
-    ];
-    const at = (ms: number) => new Date(t0 + ms).toISOString();
-    const turn = (ms: number, q: string, answer: string) => [
-        `${at(ms)} [LOG] [Main] dispatch: answer source=live anchor=${JSON.stringify(q)} verdict=paraphrase question=${JSON.stringify(q)}`,
-        `${at(ms + 1500)} [LOG] [Answer] full: ${JSON.stringify(answer)}`,
-    ];
-    const log = [
-        ...turn(4_000, items[0].q, 'A bloom filter never misses a member.'),
-        ...turn(34_000, items[1].q, `${SECRET} answer one`),
-        ...turn(64_000, items[1].q, `${SECRET} answer two`),
-        ...turn(94_000, items[3].q, `${SECRET} late answer under a public id`),
-    ].join('\n') + '\n';
-    const dir = path.join(priv, 'runs', name);
-    write(path.join(dir, 'interview60.timeline.json'), JSON.stringify({ startedAt: at(0), startedMs: t0, startDebug: 0, startDiag: 0, endedAt: at(120_000), items }));
-    write(path.join(dir, 'natively_debug.log'), log);
+/** Planted words: in an app answer to a public question, and in one that answers a CV question. Neither may reach a repo file. */
+const DRAWN = 'QZXDRAWN';
+const T0 = Date.parse('2026-12-27T08:00:00.000Z');
+const at = (ms: number) => new Date(T0 + ms).toISOString();
+const HEADER = `=== Natively session started ${at(-60_000)} ===`;
+const ON = `${at(-50_000)} [LOG] [KnowledgeOrchestrator] Knowledge mode ENABLED`;
+const pub = (id: string, q: string, sec: number) => ({ id, level: 'main', kind: 'spoken', q, startSec: sec, clipSecs: 3, playedAt: T0 + sec * 1000 });
+const BLOOM = 'How does a bloom filter trade memory against false positives';
+const THREAD = 'What is the difference between a process and a thread';
+const cvRow = (n: number, sec: number) => ({ ...pub(`CV0${n}`, cvItems[n - 1].q, sec), group: 'cv', private: true });
+const dispatch = (ms: number, q: string, action = 'answer') => `${at(ms)} [LOG] [Main] dispatch: ${action} source=live anchor=${JSON.stringify(q)} verdict=paraphrase question=${JSON.stringify(q)}`;
+const full = (ms: number, answer: string) => `${at(ms)} [LOG] [Answer] full: ${JSON.stringify(answer)}`;
+const turn = (ms: number, q: string, answer: string) => [dispatch(ms, q), full(ms + 1500, answer)];
+
+function writeRun(name: string, items: any[], lines: string[], extra: Record<string, string> = {}, root = path.join(priv, 'runs')) {
+    const dir = path.join(root, name);
+    write(path.join(dir, 'interview60.timeline.json'), JSON.stringify({ startedAt: at(0), startedMs: T0, startDebug: 0, startDiag: 0, endedAt: at(120_000), items }));
+    write(path.join(dir, 'natively_debug.log'), lines.join('\n') + '\n');
     write(path.join(dir, 'verbal-diag.log'), '');
     write(path.join(dir, 'interview60.answers.gemini-x.json'), JSON.stringify(Object.fromEntries(items.map((i) => [i.id,
-        { id: i.id, model: 'gemini-x', question: i.q, spoken: i.id === 'A04' ? 'public arm' : `${SECRET} arm`, q: i.q, ttft: 1, words: 2 }]))));
+        { id: i.id, model: 'gemini-x', question: i.q, spoken: `${i.private ? SECRET : DRAWN} arm`, q: i.q, ttft: 1, words: 2 }]))));
+    for (const [f, text] of Object.entries(extra)) write(path.join(dir, f), text);
     return dir;
+}
+const publicItems = () => [pub('A04', BLOOM, 0), pub('A09', THREAD, 30)];
+const publicTurns = () => [...turn(4_000, BLOOM, `${DRAWN} from my resume`), ...turn(34_000, THREAD, `${DRAWN} again`)];
+/** A public item, two CV items, then a public item. */
+const privateRun = (name: string, context: 'on' | 'off' = 'on') => writeRun(name, [pub('A04', BLOOM, 0), cvRow(1, 30), cvRow(2, 60), pub('A09', THREAD, 90)], [
+    HEADER, ...(context === 'on' ? [ON] : []),
+    ...turn(4_000, BLOOM, `${DRAWN} A bloom filter never misses a member.`),
+    ...turn(34_000, cvItems[0].q, `${SECRET} answer one`),
+    ...turn(94_000, THREAD, `${SECRET} late answer under a public id`),
+]);
+
+/** Writes the record of one run into its own passes folder and returns record and index. */
+function record(run: string) {
+    const passes = path.join(tmp, 'passes', path.basename(run));
+    const r = node(['--input-type=module', '-e', `const p = await import('./interview60.pass-record.mjs');
+        p.writePassRecord(${JSON.stringify(run)}, { passesDir: ${JSON.stringify(passes)} });`]);
+    expect(r.code, r.out).toBe(0);
+    const read = (f: string) => (fs.existsSync(path.join(passes, f)) ? fs.readFileSync(path.join(passes, f), 'utf8') : '');
+    return { record: read(`${path.basename(run)}.md`), index: read('INDEX.md') };
 }
 
 describe('a private item never reaches a tracked file', () => {
@@ -200,6 +215,7 @@ describe('a private item never reaches a tracked file', () => {
         const row = timelineItem({ ...cvItems[0], standard: true }, 12, 3);
         expect(row).toMatchObject({ id: 'CV01', private: true, group: 'cv', kind: 'spoken', startSec: 12, clipSecs: 3 });
         expect(timelineItem({ id: 'A04', q: 'x', level: 'main' }, 0, 1)).not.toHaveProperty('private');
+        expect(timelineItem({ id: 'SA01', q: 'x', private: true, sealed: true }, 0, 1)).toMatchObject({ sealed: true });
     });
 
     it('the report (interview60.report.md is in git) names a private item by id only', () => {
@@ -217,33 +233,105 @@ describe('a private item never reaches a tracked file', () => {
         expect(r.out).not.toContain(SECRET);
     });
 
-    it('the pass record and the index keep a private item as id and verdict, and drop whatever was heard after it', () => {
-        const run = privateRun('2026-12-27T08-00-00-pass');
-        const passes = path.join(tmp, 'passes');
-        const r = node(['--input-type=module', '-e', `const p = await import('./interview60.pass-record.mjs');
-            p.writePassRecord(${JSON.stringify(run)}, { passesDir: ${JSON.stringify(passes)} });`]);
-        expect(r.code, r.out).toBe(0);
-        const record = fs.readFileSync(path.join(passes, '2026-12-27T08-00-00-pass.md'), 'utf8');
-        const index = fs.readFileSync(path.join(passes, 'INDEX.md'), 'utf8');
-        expect(record + index).not.toContain(SECRET);
-        expect(record).toContain('### CV01 · private');
-        expect(record).toContain('A bloom filter never misses a member.'); // known good: heard before any private clip
-        expect(record).toContain('after a private item, text left out');
-        expect(record).toContain('### A09 · main'); // the public item keeps its question, not what was heard or answered then
-        expect(record).toContain('public arm');
-        expect(record).not.toContain(priv); // the folder's path stays out too
+    it('the pass record and the index keep a private item as id and verdict', () => {
+        const { record: md, index } = record(privateRun('2026-12-27T08-00-00-pass'));
+        expect(md + index).not.toContain(SECRET);
+        expect(md + index).not.toContain(DRAWN);
+        expect(md).toContain('### CV01 · private');
+        expect(md).toContain('### A09 · main');
+        expect(md).toContain(BLOOM); // the question of a public item is the committed roster's own text
+        expect(md).not.toContain(priv);
         expect(index).toContain('2026-12-27T08-00-00-pass'); // the private run folder is indexed
     });
 
-    it('no HTML report and no replay fixture is made from such a run', () => {
-        const run = privateRun('2026-12-27T08-00-00-html');
+    it('with the CV loaded, no answer to a public question is written either (H1)', () => {
+        const { record: md } = record(writeRun('2026-12-27T08-00-00-on', publicItems(), [HEADER, ON, ...publicTurns()]));
+        expect(md).not.toContain(DRAWN);
+        expect(md).toContain('### A04 · main');
+        expect(md).toContain('text left out');
+        expect(md).toContain('gemini-x');
+    });
+
+    it('known good: a log that shows the CV off keeps the text of a public run', () => {
+        const { record: md } = record(writeRun('2026-12-27T08-00-00-off', publicItems(), [HEADER, ...publicTurns()]));
+        expect(md).toContain(`${DRAWN} from my resume`);
+        expect(md).toContain(`${DRAWN} arm`);
+        expect(md).not.toContain('text left out');
+    });
+
+    it('a mode context seen only in the captured prompts counts as loaded', () => {
+        const { record: md } = record(writeRun('2026-12-27T08-00-00-mode', publicItems(), [HEADER, ...publicTurns()], { 'verbal-prompts.log': '<reference_file name="x">' }));
+        expect(md).not.toContain(DRAWN);
+    });
+
+    // H2: the CV question replaces or extends a turn that was sent before the first CV clip; the log shows the CV off.
+    it.each([
+        ['supersede', [...turn(4_000, BLOOM, 'first answer'), dispatch(31_000, cvItems[0].q, 'supersede'), full(32_000, `${SECRET} replaces`)]],
+        ['extend', [...turn(4_000, BLOOM, 'first answer'), dispatch(31_000, cvItems[0].q, 'extend'), full(32_000, `${SECRET} extends`)]],
+        ['aborted-head', [dispatch(4_000, BLOOM), dispatch(31_000, cvItems[0].q, 'supersede'), full(32_000, `${SECRET} replaces an unfinished one`)]],
+    ])('a CV question that %ss an earlier turn leaves nothing of its answer', (name, lines) => {
+        const { record: md } = record(writeRun(`2026-12-27T08-00-00-h2-${name}`, [pub('A04', BLOOM, 0), cvRow(1, 30)], [HEADER, ...lines]));
+        expect(md).toContain('### A04 · main');
+        expect(md).not.toContain(SECRET);
+    });
+
+    it('a sealed run writes no record and no index row, and its report names no item (M3)', () => {
+        const items = [{ ...pub('SA01', `${SECRET} sealed question one`, 0), private: true, sealed: true }];
+        const run = writeRun('2026-12-27T08-00-00-sealed', items, [HEADER, ...turn(4_000, items[0].q, `${SECRET} sealed answer`)]);
+        const { record: md, index } = record(run);
+        expect(md + index).toBe('');
+        const other = record(writeRun('2026-12-27T08-00-00-after-sealed', publicItems(), [HEADER, ...publicTurns()]));
+        expect(other.index).toContain('after-sealed');
+        expect(other.index).not.toContain('08-00-00-sealed');
+        fs.copyFileSync(path.join(run, 'interview60.timeline.json'), path.join(golden, 'interview60.timeline.json'));
+        const r = node(['interview60.run.mjs', 'report']);
+        expect(r.code, r.out).toBe(0);
+        const report = fs.readFileSync(path.join(golden, 'interview60.report.md'), 'utf8');
+        expect(report).not.toContain('SA01');
+        expect(report).not.toContain(SECRET);
+    });
+
+    it('the index never quotes a file of a run it could not read (M1)', () => {
+        const runs = path.join(golden, 'interview60.runs');
+        write(path.join(runs, '2026-12-27T07-00-00-broken', 'interview60.timeline.json'), '{"items": QZXBROKEN}');
+        const r = node(['--input-type=module', '-e', `const p = await import('./interview60.pass-record.mjs'); console.log(p.renderPassIndex(p.indexRows()));`]);
+        fs.rmSync(path.join(runs, '2026-12-27T07-00-00-broken'), { recursive: true, force: true });
+        expect(r.code, r.out).toBe(0);
+        expect(r.out).toContain('unreadable run');
+        expect(r.out).not.toContain('QZXBR');
+    });
+
+    it('no HTML report and no replay fixture is made from a run with private items', () => {
+        const run = privateRun('2026-12-27T08-00-00-html', 'off');
         const html = node(['interview60.report-html.mjs', run]);
         expect(html.code, html.out).toBe(1);
-        expect(html.out).toContain('private items');
+        expect(html.out).toContain('no HTML report');
         const fx = node(['interview60.turns-fixture.mjs', run, path.join(cvDir, 'clips')]);
         expect(fx.code, fx.out).toBe(1);
         expect(fx.out).toContain('private items');
         expect(fs.readdirSync(golden).filter((f) => /turns\.json$/.test(f))).toEqual([]);
+    });
+
+    it('no HTML report either when the CV may be loaded (M2); a public run with it off still gets one', () => {
+        const on = node(['interview60.report-html.mjs', writeRun('2026-12-27T08-00-00-html-on', publicItems(), [HEADER, ON, ...publicTurns()])]);
+        expect(on.code, on.out).toBe(1);
+        expect(on.out).toContain('no HTML report');
+        const off = node(['interview60.report-html.mjs', writeRun('2026-12-27T08-00-00-html-off', publicItems(), [HEADER, ...publicTurns()])]);
+        expect(off.out).not.toContain('no HTML report');
+    });
+});
+
+describe('the four new sets never keep their run folder in the repo (H4)', () => {
+    it.each([['quick3', {}], ['testset3', { NATIVELY_I60_CV: 'off' }]])('%s, whose items are all public', (roster, extra) => {
+        const r = node(['interview60.run.mjs', 'wav:check'], { NATIVELY_ROSTER: roster, ...extra, NATIVELY_I60_RUNS_DIR: path.join(HERE, 'interview60.runs') });
+        expect(r.code).not.toBe(0);
+        expect(r.out).toMatch(/run folder .* is (inside a git checkout|inside OneDrive)/);
+    });
+    it('and default to the private folder', () => {
+        const code = `const r = await import('./roster.mjs'); console.log(r.PRIVATE_RUN);`;
+        for (const [env, want] of [[{ NATIVELY_ROSTER: 'quick3' }, 'true'], [{}, 'false']] as const) {
+            expect(node(['--input-type=module', '-e', code], env).stdout.trim()).toBe(want);
+        }
     });
 });
 
@@ -334,6 +422,7 @@ describe('what the harness writes beside itself is ignored by git', () => {
             for (const p of [`${set}.wav`, `${set}-nocv.wav`, `${set}-tts/A01.wav`, `${set}-tts-local/A01.wav`]) expect(ignored(`electron/test/golden/${p}`), p).toBe(true);
         }
         expect(ignored('electron/test/golden/interview60.screen.json')).toBe(true);
+        for (const p of ['qwen-shadow.jsonl', 'natively_debug.log.1']) expect(ignored(p), p).toBe(true);
         for (const p of ['interview60.timeline.json', 'interview60.answers.json', 'interview60.answers.gemini-x.json']) expect(ignored(`electron/test/golden/${p}`), p).toBe(true); // they hold private text
         for (const p of ['testset3.questions.mjs', 'testset3.screens.mjs', 'stress60.questions.mjs', 'testset3.test.ts']) expect(ignored(`electron/test/golden/${p}`), p).toBe(false);
     });

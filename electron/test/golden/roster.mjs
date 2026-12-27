@@ -96,7 +96,9 @@ async function outsideRoster(name) {
 }
 
 const OUTSIDE = ['testset3', 'quick3', 'cv', 'sealed'];
-const chosen = OUTSIDE.includes(ROSTER_NAME) ? await outsideRoster(ROSTER_NAME) : ROSTERS[ROSTER_NAME];
+/** testset3, quick3, cv and sealed: the run folder of each is private, whichever of their items are (privateRoster.mjs runsDirFor). */
+export const PRIVATE_RUN = OUTSIDE.includes(ROSTER_NAME);
+const chosen = PRIVATE_RUN ? await outsideRoster(ROSTER_NAME) : ROSTERS[ROSTER_NAME];
 if (!chosen) {
     throw new Error(`NATIVELY_ROSTER=${ROSTER_NAME} is not a roster. Known: ${[...Object.keys(ROSTERS), ...OUTSIDE].join(', ')}`);
 }

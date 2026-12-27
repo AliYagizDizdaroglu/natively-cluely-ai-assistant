@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { loadPrivateRoster, unsafePlace, runsDirFor } from './privateRoster.mjs';
+import { loadPrivateRoster, unsafePlace, runsDirFor, cvMayBeLoaded } from './privateRoster.mjs';
 
 /** Fixtures are made up and live in the temp folder; the real CV folder is never read here. */
 let tmp: string;
@@ -94,6 +94,56 @@ describe('loadPrivateRoster', () => {
     });
 });
 
+describe('cvMayBeLoaded — only a log that shows it was off lets text out', () => {
+    const start = '=== Natively session started 2026-12-27T08:00:00.000Z ===\n';
+    it('is false for a whole app log with no sign of the CV', () => {
+        expect(cvMayBeLoaded(start + 'x [LOG] [Main] dispatch: answer\n', '')).toBe(false);
+    });
+    it('is true for every sign that it was on', () => {
+        for (const line of ['[KnowledgeOrchestrator] Knowledge mode ENABLED', '[AppState] Custom notes restored', '[LLMHelper] <user_context> appended to the system prompt (9 chars)']) {
+            expect(cvMayBeLoaded(start + line + '\n', ''), line).toBe(true);
+        }
+        for (const block of ['<reference_file name="x">', '<user_context>']) expect(cvMayBeLoaded(start, block), block).toBe(true);
+    });
+    it('is true where it cannot be told: no log, a rotated log without the header, a header that is only quoted later', () => {
+        for (const log of ['', undefined, 'x [LOG] [Main] dispatch: answer\n', 'heard: ' + start]) expect(cvMayBeLoaded(log as any, ''), String(log)).toBe(true);
+    });
+});
+
+describe('the loader refuses what would only fail later', () => {
+    it('a clip with a header and no sound', () => {
+        const d = folder('silent');
+        const h = wav().subarray(0, 44); h.writeUInt32LE(0, 40);
+        fs.writeFileSync(path.join(d, 'clips', 'CV02.wav'), h);
+        expect(() => loadPrivateRoster(d, 'CV')).toThrow(/CV02: clip has no sound/);
+    });
+    it('a clips folder that is a link into a checkout', () => {
+        const d = folder('linked');
+        const repo = path.join(tmp, 'other-checkout');
+        fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+        fs.renameSync(path.join(d, 'clips'), path.join(repo, 'clips'));
+        fs.symlinkSync(path.join(repo, 'clips'), path.join(d, 'clips'), 'junction');
+        expect(() => loadPrivateRoster(d, 'CV')).toThrow(/inside a git checkout/);
+    });
+    it('a parent that is not asked earlier, or a standard item whose parent is not standard', () => {
+        const gone = cvItems(); (gone[1] as any).parent = 'CV09';
+        expect(() => loadPrivateRoster(folder('noparent', gone), 'CV')).toThrow(/CV02: parent CV09/);
+        const later = cvItems(); (later[0] as any).parent = 'CV02';
+        expect(() => loadPrivateRoster(folder('laterparent', later), 'CV')).toThrow(/CV01: parent CV02/);
+        const out = cvItems(); delete (out[0] as any).standard; (out[4] as any).standard = true; (out[1] as any).parent = 'CV01';
+        expect(() => loadPrivateRoster(folder('stdparent', out), 'CV')).toThrow(/CV02: parent CV01 is not one of the standard items/);
+    });
+    it('a screenshot item without a page', () => {
+        const items = cvItems(); Object.assign(items[0], { kind: 'screenshot', problem: 'NOPE' });
+        expect(() => loadPrivateRoster(folder('nopage', items), 'CV')).toThrow(/CV01: no page/);
+    });
+    it('and marks a sealed set as sealed', () => {
+        const d = folder('sealedmark', [{ id: 'SA01', q: 'made up', level: 'main', gapMs: 22000 }]);
+        expect(loadPrivateRoster(d, '')[0].sealed).toBe(true);
+        expect(loadPrivateRoster(folder('cvnotsealed'), 'CV')[0].sealed).toBeUndefined();
+    });
+});
+
 describe('runsDirFor — a run with private items never lands in a checkout, the lab or OneDrive', () => {
     const pub = path.join(__dirname, 'interview60.runs');
     it('keeps the public folder for a public run, and honours the override', () => {
@@ -104,6 +154,6 @@ describe('runsDirFor — a run with private items never lands in a checkout, the
         expect(runsDirFor(pub, true, { NATIVELY_PRIVATE_DIR: tmp })).toBe(path.join(tmp, 'runs'));
     });
     it('refuses an override inside a checkout for a private run', () => {
-        expect(() => runsDirFor(pub, true, { NATIVELY_I60_RUNS_DIR: pub })).toThrow(/private items/);
+        expect(() => runsDirFor(pub, true, { NATIVELY_I60_RUNS_DIR: pub })).toThrow(/must not be kept there/);
     });
 });
