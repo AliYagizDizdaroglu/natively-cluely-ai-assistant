@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { pageOf, pageMs, renderPages } from './interview60.cues.mjs';
-import { modelStatus, readScreen, timelineItem, SCREEN_EXPRESSION } from './interview60.lib.mjs';
+import { heardDetail, modelStatus, readScreen, timelineItem, SCREEN_EXPRESSION } from './interview60.lib.mjs';
 import { SCREENS } from './testset3.screens.mjs';
 
 /**
@@ -218,7 +218,7 @@ describe('a private item never reaches a tracked file', () => {
         expect(timelineItem({ id: 'SA01', q: 'x', private: true, sealed: true }, 0, 1)).toMatchObject({ sealed: true });
     });
 
-    it('the report (interview60.report.md is in git) names a private item by id only', () => {
+    it('the report (interview60.report.md is in git, stdout is the lab launcher log) names every item by id only (F6)', () => {
         const run = privateRun('2026-12-27T08-00-00-rep');
         fs.copyFileSync(path.join(run, 'interview60.timeline.json'), path.join(golden, 'interview60.timeline.json'));
         const project = path.resolve(golden, '../../..');
@@ -228,9 +228,20 @@ describe('a private item never reaches a tracked file', () => {
         expect(r.code, r.out).toBe(0);
         const md = fs.readFileSync(path.join(golden, 'interview60.report.md'), 'utf8');
         expect(md).toContain('- CV01\n');
-        expect(md).toContain('bloom filter'); // known good: a public item keeps its text
-        expect(md).not.toContain(SECRET);
-        expect(r.out).not.toContain(SECRET);
+        expect(md).toContain('- A04\n'); // a public item too: id only, whatever the roster
+        for (const text of [SECRET, BLOOM, THREAD]) {
+            expect(md).not.toContain(text);
+            expect(r.out).not.toContain(text);
+        }
+    });
+
+    it('the probe line says how much was heard, never what (F6)', () => {
+        expect(heardDetail(BLOOM)).toBe(`${BLOOM.length} characters heard`);
+        expect(heardDetail(null)).toBe('no [Main] Live question line appeared');
+        // preflight plays sound, so its call site is read, not run
+        const run = fs.readFileSync(path.join(HERE, 'interview60.run.mjs'), 'utf8');
+        expect(run).toContain("ok('app heard the clip via Live', !!heard, heardDetail(heard));");
+        expect(run).not.toMatch(/\$\{heard\b/);
     });
 
     it('the pass record and the index keep a private item as id and verdict', () => {

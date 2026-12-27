@@ -29,7 +29,7 @@ import { fileURLToPath } from 'url';
 import net from 'net';
 import { INTERVIEW, WAV_NAME, WAV_PATH, PRIVATE_RUN, clipPath, rosterLabel } from './roster.mjs';
 import { runsDirFor } from './privateRoster.mjs';
-import { modelStatus, readScreen, timelineItem, logSize as libLogSize, logSince as libLogSince, waitForLogLines, snapshotRun, sleep as libSleep, playStartFromStdout, playEndFromStdout, resolveEnvKey } from './interview60.lib.mjs';
+import { modelStatus, readScreen, timelineItem, logSize as libLogSize, logSince as libLogSince, waitForLogLines, snapshotRun, sleep as libSleep, playStartFromStdout, playEndFromStdout, resolveEnvKey, heardDetail } from './interview60.lib.mjs';
 import { computeRun, computeRunFromFiles, evaluateGate } from './interview60.metrics.mjs';
 import { parseProbeOffset, waitProbeSettled } from './probeWait.mjs';
 import { buildCaptureFiles, routerPreflight } from './routerCapture.mjs';
@@ -437,7 +437,7 @@ async function preflight() {
         const m = logSince(DEBUG_LOG, before).match(/\[Main\] Live question \((\w+), mode=(\w+)\): "([^"]*)"/);
         if (m) { heard = m[3]; mode = m[2]; }
     }
-    ok('app heard the clip via Live', !!heard, heard ? `"${heard.slice(0, 60)}"` : 'no [Main] Live question line appeared');
+    ok('app heard the clip via Live', !!heard, heardDetail(heard));
     ok('Live mode is AUTO (answers hands-free)', mode === 'auto',
         mode ? `mode=${mode}` : 'unknown — set Live to Auto, suggest mode will not answer unattended');
 
@@ -529,9 +529,8 @@ async function snapshotScreen() {
 function report() {
     const m = computeRunFromFiles({ debugLog: DEBUG_LOG, diagLog: DIAG_LOG, timelinePath: TIMELINE, answersPath: ANSWERS });
     const g = evaluateGate(m);
-    // The report is tracked by git: a private item (CV) is named by its id only.
+    // The report is tracked by git and stdout is the launcher log kept in the lab: an item is named by its id only, whatever the roster.
     const played = JSON.parse(fs.readFileSync(TIMELINE, 'utf8')).items;
-    const privateIds = new Set(played.filter((i) => i.private).map((i) => i.id));
     const sealed = played.some((i) => i.sealed);   // a sealed set is reported as totals only, never by item
     const unheard = m.items.filter((i) => i.heardBy === null);
     const routeCount = m.routes.reduce((a, r) => ({ ...a, [r.route]: (a[r.route] || 0) + 1 }), {});
@@ -553,7 +552,7 @@ ${g.rows.map((r) => `- ${r.pass ? 'PASS' : 'FAIL'}  ${r.label}: ${r.value}   (be
 - hard failures: ${m.hardFails.length}
 
 ## Heard by neither detector
-${(sealed ? (unheard.length ? `${unheard.length} (sealed set: totals only)` : '') : unheard.map((i) => (privateIds.has(i.id) ? `- ${i.id}` : `- ${i.id}: ${i.q}`)).join('\n')) || '(none — every spoken question was heard by at least one detector)'}
+${(sealed ? (unheard.length ? `${unheard.length} (sealed set: totals only)` : '') : unheard.map((i) => `- ${i.id}`).join('\n')) || '(none — every spoken question was heard by at least one detector)'}
 `;
     fs.writeFileSync(REPORT, md);
     console.log(md);
