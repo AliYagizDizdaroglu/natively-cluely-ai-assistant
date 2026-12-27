@@ -267,7 +267,7 @@ import { SettingsManager } from "./services/SettingsManager"
 import { PhoneMirrorService } from "./services/PhoneMirrorService"
 import { setVerboseLoggingFlag } from "./verboseLog"
 import { pickIntelligenceSurface } from "./services/intelligenceSurface"
-import { mentionsScreen } from "./services/screenReference"
+import { mentionsScreen, describeScreenAnnounceAtStartup } from "./services/screenReference"
 import { ReleaseNotesManager } from "./update/ReleaseNotesManager"
 import { OllamaManager } from './services/OllamaManager'
 import { normalizeLiveMode } from './services/liveMode'
@@ -4100,6 +4100,7 @@ async function initializeApp() {
     console.log(describeTurnRescueAtStartup())
     console.log(describeTurnFollowAtStartup())
     console.log(describeLateEchoParaphraseAtStartup())
+    console.log(describeScreenAnnounceAtStartup())
     console.log(describeAnswerQueueAtStartup())
     console.log(describeAnswerCapAtStartup())
     console.log(describeAnswerStallAtStartup())
