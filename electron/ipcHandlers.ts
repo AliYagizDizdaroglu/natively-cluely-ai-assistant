@@ -18,6 +18,7 @@ import { VERBAL_TYPED_PROMPT } from "./llm/prompts"
 import { selectedModelLabel } from "./llm/modelLabels"
 import { guardChatStream, guardChatText } from "./llm/answerGuardChat"
 import { SCREENSHOT_CHAIN_MODEL } from "./LLMHelper"
+import { extractDocumentText } from "./knowledge/DocumentReader"
 
 // R1 L3: a typed answer that was replaced or cut: its text so far is in no history or usage row.
 function logPartialChat(kind: 'aborted' | 'failed', text: string): void {
@@ -3527,10 +3528,7 @@ export function initializeIpcHandlers(appState: AppState): void {
 
       let content = '';
       if (ext === '.pdf') {
-        const pdfParse = require('pdf-parse');
-        const buffer = fs.readFileSync(filePath);
-        const data = await pdfParse(buffer);
-        content = data.text;
+        content = await extractDocumentText(filePath);
       } else if (ext === '.docx' || ext === '.doc') {
         const mammoth = require('mammoth');
         const result2 = await mammoth.extractRawText({ path: filePath });
