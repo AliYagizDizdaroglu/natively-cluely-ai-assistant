@@ -4,6 +4,7 @@ import {
     validateDetectionResponse,
     DetectionResponse,
 } from '../llm/prompts/questionDetection';
+import { drillOutFired } from './drillOut';
 
 interface DetectionInput {
     recentInterviewerTranscript: string;
@@ -86,7 +87,8 @@ export class GroqDetectionClient implements IDetectionClient {
         console.log(`[GroqDetectionClient] detect issued at wall=${t0}`);
 
         try {
-            const response = await fetch(this.endpoint, {
+            // NATIVELY_DRILL_OUT=groq (harness only): a 429 without a request, down the same path as a real one.
+            const response = drillOutFired('groq') ? new Response('{"error":{"message":"drill: out"}}', { status: 429 }) : await fetch(this.endpoint, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
