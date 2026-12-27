@@ -15,12 +15,14 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { INTERVIEW, TTS_GEMINI_DIR, WAV_NAME } from './roster.mjs';
+import { INTERVIEW, TTS_GEMINI_DIR, WAV_PATH, WAV_IS_SUPPLIED } from './roster.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PROJ = path.resolve(HERE, '../../..');
-const TTS_DIR = path.join(HERE, TTS_GEMINI_DIR);
-const OUT_WAV = path.join(HERE, WAV_NAME);
+// A supplied wav or a supplied private clip: nothing is rendered, and private text never goes to a speech service.
+if (WAV_IS_SUPPLIED || INTERVIEW.some((i) => i.private)) { console.error('this roster brings its own audio: nothing is rendered'); process.exit(1); }
+const TTS_DIR = path.resolve(HERE, TTS_GEMINI_DIR);
+const OUT_WAV = WAV_PATH;
 const SR = 24000;                 // Gemini TTS returns 24 kHz mono s16le
 const BYTES_PER_SEC = SR * 2;
 

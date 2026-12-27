@@ -21,18 +21,24 @@ import fs from 'fs';
 import path from 'path';
 import { execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
-import { INTERVIEW, TTS_LOCAL_DIR, WAV_NAME, TTS_NO_RENDER, rosterLabel } from './roster.mjs';
+import { INTERVIEW, TTS_LOCAL_DIR, WAV_PATH, WAV_IS_SUPPLIED, TTS_NO_RENDER, clipPath, rosterLabel } from './roster.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PROJ = path.resolve(HERE, '../../..');
-const TTS_DIR = path.join(HERE, TTS_LOCAL_DIR);
-const OUT_WAV = path.join(HERE, WAV_NAME);
+const TTS_DIR = path.resolve(HERE, TTS_LOCAL_DIR);
+const OUT_WAV = WAV_PATH;
 const SR = 24000;
 const BYTES_PER_SEC = SR * 2;
 const VOICE = process.env.SAPI_VOICE || 'Microsoft David Desktop';
 const RATE = Number(process.env.SAPI_RATE || 0);   // -10..10, 0 = normal
 
-fs.mkdirSync(TTS_DIR, { recursive: true });
+if (WAV_IS_SUPPLIED) {
+    console.error(`the wav of ${rosterLabel()} is made by its generator (noise) or sealed with its manifest: it is not built here`);
+    process.exit(1);
+}
+// A roster that is never rendered brings its own folders; nothing is created for it.
+if (!TTS_NO_RENDER) fs.mkdirSync(TTS_DIR, { recursive: true });
+fs.mkdirSync(path.dirname(OUT_WAV), { recursive: true });
 const words = (s) => (s.trim().match(/\S+/g) || []).length;
 
 /**
@@ -46,6 +52,8 @@ const words = (s) => (s.trim().match(/\S+/g) || []).length;
  * text without changing a single id.)
  */
 function speak(item) {
+    // A private clip is supplied with no text stamp beside it, and is never rendered.
+    if (item.private) return clipPath(item);
     const out = path.join(TTS_DIR, `${item.id}.wav`);
     const stamp = path.join(TTS_DIR, `${item.id}.txt`);
     const cachedText = fs.existsSync(stamp) ? fs.readFileSync(stamp, 'utf8') : null;
