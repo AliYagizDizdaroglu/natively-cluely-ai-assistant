@@ -1,0 +1,16 @@
+import fs from 'node:fs';
+const s = JSON.parse(fs.readFileSync('summary.json', 'utf8'));
+const pct = (a, p) => { if (!a.length) return null; const t = [...a].sort((x, y) => x - y); const i = (t.length - 1) * p, lo = Math.floor(i), hi = Math.ceil(i); return Math.round(t[lo] + (t[hi] - t[lo]) * (i - lo)); };
+const rows = ['high-r1', 'high-r2'].flatMap((n) => s[n].rows);
+const c = (f) => rows.filter(f).length;
+const ans = rows.filter((r) => r.outcome === 'answered');
+console.log('n', rows.length, 'answered', c((r) => r.outcome === 'answered'), 'error', c((r) => r.outcome === 'error'), 'nonanswer', c((r) => r.outcome !== 'answered' && r.outcome !== 'error'), 'holding', c((r) => r.holding), 'cut', c((r) => r.cut));
+for (const k of ['EASY', 'HARD']) console.log(k, 'n', c((r) => r.route === k), 'answered', c((r) => r.route === k && r.outcome === 'answered'), 'err', c((r) => r.route === k && r.outcome === 'error'), 'nonans', c((r) => r.route === k && r.outcome !== 'answered' && r.outcome !== 'error'));
+const st = rows.filter((r) => r.startMs != null).map((r) => r.startMs);
+console.log('start (all with start) p50/p90', pct(st, .5), pct(st, .9), 'n', st.length);
+console.log('answered start p50/p90', pct(ans.map((r) => r.startMs), .5), pct(ans.map((r) => r.startMs), .9), 'end p50/p90', pct(ans.map((r) => r.endMs), .5), pct(ans.map((r) => r.endMs), .9));
+const e2 = rows.filter((r) => r.endMs != null).map((r) => r.endMs);
+console.log('all end p50/p90', pct(e2, .5), pct(e2, .9), 'n', e2.length);
+console.log('thoughts ok p50', pct(ans.map((r) => r.thoughts ?? 0), .5), 'err p50', pct(rows.filter((r) => r.outcome === 'error').map((r) => r.thoughts ?? 0), .5));
+const d = [1739, 2596, 3851, 5046, 6327, 6587, 11541];
+console.log('detect n', d.length, pct(d, .5), pct(d, .9));

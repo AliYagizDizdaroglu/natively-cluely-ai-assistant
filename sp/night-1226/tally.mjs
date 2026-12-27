@@ -1,0 +1,6 @@
+// node tally.mjs <set>: per arm and round good(correct+on_topic=4)/weak/wrong(correctness 0) per grader; items whose arm means differ
+import fs from 'node:fs';const S=process.argv[2],K=JSON.parse(fs.readFileSync(`grade/key${S}.json`)),A={},I={};
+for(const f of fs.readdirSync('grade/verdicts')){const m=f.match(new RegExp(`^verdicts\\.${S}\\d+\\.(g\\d)\\.json$`));if(!m)continue;const j=JSON.parse(fs.readFileSync('grade/verdicts/'+f));for(const v of Array.isArray(j)?j:j.verdicts??j.items??Object.entries(j).map(([key,x])=>({key,...x}))){const k=K[v.key];if(!k){console.log('unknown key');continue;}const s=v.scores??v,c=(s.correctness===0||s.on_topic===0)?'wrong':s.correctness+s.on_topic>=4?'good':'weak';
+ for(const b of [`${k.arm} all ${m[1]}`,`${k.arm} r${k.r} ${m[1]}`]){(A[b]??={good:0,weak:0,wrong:0})[c]++;}((I[k.id]??={})[k.arm]??=[]).push(c==='good'?1:0);}}
+for(const k of Object.keys(A).sort())console.log(k.padEnd(14),`${A[k].good}/${A[k].weak}/${A[k].wrong}`);
+const mean=a=>a.reduce((x,y)=>x+y,0)/a.length;const arms=[...new Set(Object.values(K).map(k=>k.arm))];console.log('ids with uneven share good:',Object.entries(I).filter(([,v])=>arms.some(a=>v[a]&&mean(v[a])<1)).map(([i,v])=>i+' '+arms.map(a=>v[a]?mean(v[a]).toFixed(2):'-').join('/')).join(' | '));

@@ -1,0 +1,3 @@
+// node drops.mjs <run>: every late-report / unanswered-turn log line with the item playing then; quoted text -> word count
+import fs from 'node:fs';const d=process.argv[2],T=JSON.parse(fs.readFileSync(d+'/interview60.timeline.json','utf8')).items;
+for(const l of fs.readFileSync(d+'/natively_debug.log','utf8').split('\n')){if(!/late-?report|live-stale|no-router-turn|noToken|no first token/i.test(l))continue;const t=Date.parse(l.slice(0,24)),i=T.filter(x=>x.playedAt<=t).at(-1);console.log(i?.id,i?((t-i.playedAt-i.clipSecs*1000)/1000).toFixed(1):'',l.slice(25).replace(/"(?:[^"\\]|\\.)*"?/g,m=>`<${m.split(/\s+/).length}w>`).slice(0,190));}

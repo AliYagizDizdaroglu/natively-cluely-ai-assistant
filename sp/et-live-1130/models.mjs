@@ -1,0 +1,14 @@
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+const MAIN = 'C:/Users/sotka/OneDrive/Masaüstü/natively-cluely-ai-assistant';
+const HERE = 'C:/Users/sotka/OneDrive/Masaüstü/natively-lab/sp/et-live-1130';
+const { GoogleGenAI } = createRequire(`${MAIN}/package.json`)('@google/genai');
+const apiKey = fs.readFileSync(`${MAIN}/.env`, 'utf8').match(/^GEMINI_API_KEY=(.+)$/m)?.[1].trim().replace(/^["']|["']$/g, '');
+const ai = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
+const all = [];
+const pager = await ai.models.list({ config: { pageSize: 100 } });
+for await (const m of pager) all.push(m);
+const rows = all.map((m) => ({ name: m.name, methods: m.supportedActions ?? m.supportedGenerationMethods ?? [] }));
+fs.writeFileSync(`${HERE}/models.all.json`, JSON.stringify(rows, null, 1));
+console.log('total', rows.length);
+for (const r of rows) if (/live|extended|thinking|3\.[5-9]|native-audio/i.test(r.name)) console.log(r.name, JSON.stringify(r.methods));

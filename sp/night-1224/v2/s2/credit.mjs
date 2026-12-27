@@ -1,0 +1,17 @@
+// node credit.mjs <runDir>... : copy of a run's judge pairs where an answer that REPLACED an earlier one is also graded for the question that caused the replacement.
+// Rule, same for every version: superseded pair P (id a); the item c last played before the supersede dispatch; if c != a, c is a real question (not IGNORE) and has no pair of its own -> add a pair for c with P's answer. Ids only printed.
+import fs from 'node:fs';import path from 'node:path';
+const M=new Map((j=>Array.isArray(j)?j:j.items)(JSON.parse(fs.readFileSync('../../../night-1223/map.json'))).map(i=>[i.id,i]));
+for(const r of process.argv.slice(2)){const T=JSON.parse(fs.readFileSync(r+'/interview60.timeline.json')).items,J=JSON.parse(fs.readFileSync(r+'/interview60.judge.pairs.json')),P=J.items,add=[];
+const sup=fs.readFileSync(r+'/natively_debug.log','utf8').split('\n').map(l=>l.match(/^(\S+) \[LOG\] \[Main\] dispatch: supersede /)).filter(Boolean).map(m=>Date.parse(m[1])).filter(t=>t>=T[0].playedAt&&t<=T.at(-1).playedAt+30000);
+for(const t of sup){const c=T.filter(i=>i.playedAt+500<=t).at(-1),h=[...P].filter(p=>p.dispatchedAt&&Date.parse(p.dispatchedAt)<=t).sort((x,y)=>x.dispatchedAt<y.dispatchedAt?-1:1).at(-1);
+ if(!h||c.id===h.id||M.get(c.id)?.route==='IGNORE'||P.some(p=>p.id===c.id)){console.log('  no credit: supersede at',c.id,'head',h?.id);continue;}
+ const ref=c.q??M.get(c.id)?.q;if(!ref)throw new Error('no question text for '+c.id);
+ add.push({...h,key:c.id,id:c.id,level:c.level,topic:c.topic,kind:c.kind,question:ref,heard:h.heardSuperseded??h.heard,superseded:false,heardSuperseded:null,dispatchedAt:new Date(t).toISOString()});console.log('  credited',c.id,'(was filed under',h.id+')');}
+for(const h of P){if(!h.dispatchedAt||h.superseded)continue;const t=Date.parse(h.dispatchedAt),c=T.filter(i=>i.playedAt+500<=t).at(-1);   // rule 2: one answer to two items asked in one breath, filed under the first
+ if(!c||c.id===h.id||M.get(c.id)?.route==='IGNORE'||T.indexOf(c)-T.findIndex(i=>i.id===h.id)!==1||[...P,...add].some(p=>p.id===c.id))continue;
+ add.push({...h,key:c.id,id:c.id,level:c.level,topic:c.topic,kind:c.kind,question:c.q??M.get(c.id).q});console.log('  credited',c.id,'(joined, filed under',h.id+')');}
+const two=[];for(const h of [...P]){const m=/^(\w+)#2$/.exec(h.key);if(!m)continue;const f=P.find(p=>p.key===m[1]);if(!f)throw new Error('no first half for '+h.key);   // rule 3: a question answered in two pieces is graded as the reader sees it, both pieces in order
+ f.answer=`${f.answer}\n\n${h.answer}`;P.splice(P.indexOf(h),1);two.push(m[1]);}if(P.some(p=>/#/.test(p.key)))throw new Error('more than two pieces: '+P.filter(p=>/#/.test(p.key)).map(p=>p.key));console.log('  two pieces graded together:',two.join(' ')||'none');
+J.changed=[...new Set([...two,...add.map(p=>p.id)])];J.items=[...P,...add];const o=path.join(import.meta.dirname,'credited',path.basename(r));fs.mkdirSync(o,{recursive:true});const ch=new Set(J.changed);delete J.changed;fs.writeFileSync(o+'/interview60.judge.pairs.json',JSON.stringify(J));fs.mkdirSync(o+'-changed',{recursive:true});fs.writeFileSync(o+'-changed/interview60.judge.pairs.json',JSON.stringify({...J,items:J.items.filter(p=>ch.has(p.key))}));fs.copyFileSync(r+'/interview60.timeline.json',o+'/interview60.timeline.json');
+const need=[...M.values()].filter(i=>i.route!=='IGNORE').map(i=>i.id);const miss=a=>need.filter(id=>!a.some(p=>p.id===id));console.log(path.basename(r),'questions',need.length,'unanswered before:',miss(P).join(' ')||'none','| after:',miss(J.items).join(' ')||'none');}

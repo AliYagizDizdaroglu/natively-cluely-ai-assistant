@@ -1,0 +1,5 @@
+// node gen-flight.mjs <name> <label> <full sha>: a copy of live4-router/launch/launch-s4l.cmd (4 Live, call open, stress60) for another commit. Lives beside its tools: written into live4-router/launch.
+import fs from 'node:fs';const [k,label,sha]=process.argv.slice(2);if(!/^[0-9a-f]{40}$/.test(sha??''))throw new Error('sha');const D='../../live4-router/launch/';
+let t=fs.readFileSync(D+'launch-s4l.cmd','latin1');const rep=(a,b,n)=>{const c=t.split(a).length-1;if(n?c!==n:!c)throw new Error(`${c}x ${a}`);t=t.split(a).join(b);};
+rep('natively-l4-s4l-launcher-error','natively-l4-'+k+'-launcher-error');rep('s4l.launcher.log',k+'.launcher.log');rep('59f4489385c6c5ccf18a9dd863e59778848754ef',sha,1);rep('interview60.run.mjs auto stress-4l','interview60.run.mjs auto '+label,1);
+fs.writeFileSync(D+`launch-${k}.cmd`,t,'latin1');fs.writeFileSync(D+`register-${k}.ps1`,fs.readFileSync(D+'register-s4l.ps1','utf8').split('launch-s4l.cmd').join(`launch-${k}.cmd`).split('Natively-l4-s4l').join('Natively-l4-'+k));console.log('ok',k,label,sha.slice(0,8));

@@ -1,0 +1,21 @@
+# qt-thinking ledger
+
+## Deviations from PREREG rev2 (harness, 2026-12-15)
+- Routing label (c) is NOT run: there is no parser for its source. The report prints `c=not run (no parser)`; label (b) is used only when the 3 long-question turns calibrate to RH05/RH07/RH09. Routing is judged on label (a), with (b) reported beside it. PREREG text unchanged.
+- The blind KEY is written per batch root (`<OUT>/<batch>/blind/`), outside `grade/`, not the single `qt-thinking/blind/`.
+- 13:33 PREREG.md rev2 FROZEN sha256 fb1d94ddb8feb5084ced0c9782785b7b4f542cda152ba317891f62df9e236772 (recorded before Phase 0, per harness review).
+- 14:16 Probe try 1 ABORTED at preflight: "Broadcast restore failed: eye contact off" (Broadcast idles its effects with no camera reader; the qt harness has no reader, q4-1210 had one). Built-in-browser stand-in page refused (camera blocked in the pane). FIX (environment, no code change): the q4-1210 ffmpeg dshow reader of "Camera (NVIDIA Broadcast)" started by hand in the background (same command as q4-1210 env.mjs:72). Probe try 2 started.
+- 14:20 Probe try 2 STOP at P0: the /props template sha (32F281FE) differs from the GGUF extract sha (FA5C7FB06AB489F8).
+  - Re-extracted with gguf-template.cjs: the GGUF really is 11,670 chars, FA5C7FB06AB489F8.
+  - The server's own errors for the three refusal requests (V-a/b/c) cite the GGUF template's raise_exception lines 100, 106 and 111 at the same columns. So the template the server RUNS is the GGUF's, and the kwargs reach it (H1 refusals work). /props returns a re-serialized text (llama.cpp also logs "chat template supports preserving reasoning, enabled by default").
+  - ROOT CAUSE: P0 compares a server-normalized string with the raw GGUF string. The check is miscalibrated, not a real difference.
+- NEXT (after the usage reset at 17:30): an Opus subagent writes PREREG amendment A1. P0 passes when the V-a/b/c error texts cite the GGUF template's raise_exception lines and columns (line:col match against gguf-template.txt), and /props sha is only recorded. A fresh Opus re-checks it, the implementer changes p0() test-first, then probe try 3. Also record --reasoning-preserve (default on, same as the app) as a condition.
+- Camera reader (ffmpeg) stopped while waiting; restart it with the same command before probe try 3.
+- 14:21 Claude usage 90% of the 5-hour window: nothing new launched until 17:30.
+- 17:37 Usage reset (0%). A1 author (Opus) dispatched: PREREG-A1.md (P0 by error line:col vs gguf-template.txt; /props sha recorded only; reasoning-preserve + camera-reader notes).
+- 17:44 PREREG-A1 FROZEN after 3 Opus checks (REVISE, REVISE, FREEZE) sha256 b0e23a28c61c5cb08d9612def2e10b91c6e06c82609c97671d9413b1ea941e51. Calib a1-calib.cjs 18 cases as expected. Next: Sonnet implementer test-first (p0 by line:col + ref hash, client keeps decoded V error text, p0 after P1 final attempt, V bodies saved), Opus review, probe try 3.
+- 18:18 A1 harness change APPROVED by Opus after 1 fix round (202/202 tests; mutants killed). out/probe archived to out/probe-try2. Commit gate 28,988+18,400 < 54,105 MB; idle 8.5 h. Camera reader started. Probe try 3 starting.
+- 18:33 Probe try 3 OK (15:18-15:33, 86 records): P0 PASS (L111/L100/L106), P1 pass, P9 FAIL (LOW<HIGH 3/5, ratio 1.47: effort levels collapse) -> HIGH dropped; P4 no cap method -> CAP arms dropped. Kept OFF-a, LOW, OFF-b, LOW-ns; est 0.36 h. Full run starting.
+- 18:57 Full run DONE 15:37-15:57 (4 arms x 3 rounds x 11, stoppedAt null, voided 0, inconclusive none). Camera reader stopped. Best cap (timing only, written before export): NONE - every CAP arm was dropped at P4, so g2 = OFF-a + LOW only. Export next.
+- 18:58 Blind export DONE (harness/do-export.mjs; arms g1/cue-g1 = OFF-a,LOW,OFF-b,LOW-ns; g2/cue-g2 = OFF-a,LOW): g1 176 items/0 holes/8 files; g2 88/0/4; cue-g1 92/0/8; cue-g2 46/0/3. Arm-name leak check in out/*/grade/ (OFF-a|LOW|OFF-b|LOW-ns|CAP-): 0 files. KEY in out/<batch>/blind/. Grading next.
+- 19:14 Grading done (g1 8, g2 4, cue-g1 8, cue-g2 3 graders, 0 failed). TALLY: recommendation keep OFF; LOW = OFF on A in every class, 0 wrong; LOW RE/RH + LOW-ns RH UNSAFE by the deciding head-span leak rule (5 and 4 records, no tags; likely drafting, unregistered reading); LOW hard p90 first word 6,468 vs 1,659 ms (+4.8 s > +3 s). REPORT.md written.

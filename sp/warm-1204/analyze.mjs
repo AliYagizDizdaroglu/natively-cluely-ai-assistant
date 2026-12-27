@@ -1,0 +1,40 @@
+// warm-1204 analysis: reads results.jsonl (+ gpu.jsonl), prints the three bars and the reported extras. Numbers only.
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+const OUT = path.dirname(fileURLToPath(import.meta.url));
+const rows = fs.readFileSync(path.join(OUT, 'results.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+const q = (a, p) => { const s = a.filter((x) => x != null).sort((x, y) => x - y); if (!s.length) return null; return s[Math.min(s.length - 1, Math.ceil(p * s.length) - 1)]; };
+const sum = (a) => { const v = a.filter((x) => x != null); return `n=${v.length} p50=${q(v, 0.5)} p90=${q(v, 0.9)} min=${Math.min(...v)} max=${Math.max(...v)}`; };
+const R = rows.filter((r) => r.ph === 'R');
+const by = (k) => R.filter((r) => r.kind === k);
+console.log('R cold first token ms        ', sum(by('cold').map((r) => r.ttftMs)), '| prompt tok p50', q(by('cold').map((r) => r.promptTok), 0.5));
+console.log('R repeat-after-full          ', sum(by('repeat-after-full').map((r) => r.ttftMs)));
+const g3 = by('warm-gap3000').map((r) => r.ttftMs), g6 = by('warm-gap6000').map((r) => r.ttftMs);
+console.log('R warm then real, gap 3 s    ', sum(g3), '| warm read ms p50', q(by('warm-gap3000').map((r) => r.warmWallMs), 0.5));
+console.log('R warm then real, gap 6 s    ', sum(g6));
+console.log('R overlap (real at +1 s)     ', sum(by('overlap-1s').map((r) => r.ttftMs)));
+console.log('R errors', R.filter((r) => r.err || r.warmErr).length);
+const tps = (r) => (r.evalTok && r.evalMs ? (r.evalTok / r.evalMs) * 1000 : null);
+const coldTps = q(by('cold').map(tps), 0.5);
+console.log('BAR 1 reuse p90 <= 500 ms:', `gap3 p90 ${q(g3, 0.9)}`, `gap6 p90 ${q(g6, 0.9)}`, '->', q(g3, 0.9) != null && q(g3, 0.9) <= 500 && q(g6, 0.9) <= 500 ? 'PASS' : 'FAIL');
+const C = rows.filter((r) => r.ph === 'C');
+const dC = q(C.map((r) => r.deltaMs), 0.5);
+console.log('C cold(b)', sum(C.map((r) => r.coldB)), '| after cancelled warm', sum(C.map((r) => r.realB)), '| warm aborted', C.filter((r) => r.warmAborted).length, '/', C.length);
+console.log('BAR 3 cancel median delta <= 300 ms:', dC, '->', dC != null && dC <= 300 ? 'PASS' : 'FAIL');
+const L = rows.filter((r) => r.ph === 'L');
+const W = L.filter((r) => r.kind === 'warm');
+const fpsW = W.map((r) => r.fps), fpsS = W.map((r) => r.stallFps);
+const lTps = q(W.filter((r) => r.stallEvalTok).map((r) => (r.stallEvalTok / r.stallEvalMs) * 1000), 0.5);
+console.log('L camera-only fps', L.find((r) => r.kind === 'camera-only')?.fps, '| qwen idle fps', L.find((r) => r.kind === 'qwen-idle')?.fps, '| load', JSON.stringify(L.find((r) => r.kind === 'load')?.ps));
+console.log('L warm fps', sum(fpsW), '| stall-answer fps', sum(fpsS));
+console.log('L warm read ms', sum(W.map((r) => r.warmWallMs)), '| temps', sum(W.map((r) => r.tempC)));
+console.log('L stall first token ms', sum(W.map((r) => r.stallTtftMs)), '| errors', W.filter((r) => r.warmErr || r.stallErr).length);
+console.log('tok/s cold R p50', coldTps?.toFixed(1), '| L stall p50', lTps?.toFixed(1));
+const minFps = Math.min(...fpsW.filter((x) => x != null));
+console.log('BAR 2 load: min warm fps >= 20:', minFps, '| tok/s ratio >= 0.90:', lTps && coldTps ? (lTps / coldTps).toFixed(2) : null, '->', minFps >= 20 && lTps / coldTps >= 0.9 ? 'PASS' : 'FAIL');
+console.log('L ps end', JSON.stringify(L.find((r) => r.kind === 'ps-end')?.ps));
+try {
+  const g = fs.readFileSync(path.join(OUT, 'gpu.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((x) => x.tempC != null);
+  console.log('GPU samples', g.length, '| temp max', Math.max(...g.map((x) => x.tempC)), '| used MB max', Math.max(...g.map((x) => x.usedMB)), 'of', g[0]?.totalMB, '| ollama shared MB max', Math.max(...g.map((x) => x.procs?.ollama?.shMB ?? 0)));
+} catch (e) { console.log('gpu.jsonl unreadable', e.message); }

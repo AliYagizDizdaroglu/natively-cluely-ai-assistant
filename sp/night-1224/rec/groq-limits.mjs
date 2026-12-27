@@ -1,0 +1,3 @@
+// one tiny call per detector model; prints status and rate-limit headers only. Run through run-with-main-env.mjs
+for (const m of ['openai/gpt-oss-20b']) { const r = await fetch('https://api.groq.com/openai/v1/chat/completions', { method: 'POST', headers: { authorization: 'Bearer ' + process.env.GROQ_API_KEY, 'content-type': 'application/json' }, body: JSON.stringify({ model: m, max_tokens: 5, messages: [{ role: 'user', content: 'hi' }] }) });
+  console.log(m, r.status); for (const [k, v] of r.headers) if (/ratelimit|retry/.test(k)) console.log(' ', k, v); if (!r.ok) console.log((await r.text()).replace(/org_\w+/g, 'org').slice(0, 300)); }

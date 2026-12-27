@@ -1,0 +1,11 @@
+# Rulings on DESIGN-v2-review2.md (session, 25 Dec 02:00)
+- M1, M2, M3, M5 and S1-S11: accepted as the review writes them.
+- M4: accepted, with one change: the lab run runs WITHOUT 3.1 open (3.1's daily time is scarce; g1 already proves 4 Live + 3.1 on one key). It still counts as Live use: probe before each flight. One V1 flight per Groq day.
+- M5 cost: Groq is scored on the 30 rejected questions + 50 non-questions only (~51k tokens), after g1, at most 8k tokens a minute.
+- Rule 5 (ignore an unsupported 3.1 report) flies in SHADOW first: logged "would-ignore", the report passes. A switch constant turns it on later, by evidence.
+- `router-refuse` is a unit test, not a drill. `router-mute` stays a drill.
+- Lab lines are written by someone who has NOT seen the instruction; the real text rule is run over them first; two voices.
+- Fail of the lab run is not the end (PLAN-V2-night.md: navigate): cause, one change, other fresh lines; marks never lowered.
+- Priority when in conflict: reliability > answer quality > speed > simplicity.
+- MEASURED 01:56: Groq free limit is 100 requests/day (1 back per 14.4 min), not only 200k tokens. V1 uses ~197 calls per flight, so its Groq dies mid-interview. In V2 the Groq budget is precious: ask only per rule 2, never twice for one turn; when it answers 429 treat as "none" at once. M5's Groq scoring moves to a day without a V1 flight.
+- MEASURED (lab a1): noisy calls 0.71-0.85 s after our stop. The 0.8 s minimum (stop -> call) becomes 0.6 s. A stop-less question marks the open turn if it has words.

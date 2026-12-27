@@ -1,0 +1,10 @@
+# T11: in noise, 4 Live's question call counts as the end of speech (Version 2 only)
+Evidence (smoke v2s, item C01, steady noise): speech ended 48.38; 4 Live's question call 49.74 (+1.36 s); Deepgram's final 50.83 (no Finalize had been sent); our detector's stop 52.28; dispatch 53.48 (+5.1 s). The call was `kept why=no-stop` though its turn opened 0.2 s later. Google ends a turn after 800 ms of silence, so a call means that its detector heard the end about 1.0-1.3 s earlier.
+Rule: a `question` spot (spoken ones too) that arrives while OUR detector still says "speaking" and has seen no usable stop for this utterance is an ASSUMED STOP:
+1. main sends Deepgram the same Finalize it sends at a voice stop, at once.
+2. The turn machine gets a voice stop at (call time - 1000 ms), once per utterance, so that its normal gate and the finished/unfinished check apply; nothing is dispatched without words. The detector's own later stop, and noise energy that goes on, must not reopen, hold, supersede or double the turn; real new WORDS after it still count as a continuation exactly as today.
+3. The call marks the turn: the open one, or the one that opens within 3 s after the call and whose voice began before it (today it stays `kept`).
+4. Log `[Spot] assumed-stop turn= id=`.
+Not for "no" calls. Not when the detector is quiet (then today's rule). Version 1 byte-identical.
+Look first at how interviewerTurn.ts treats voice energy without words (supersede-swallow fix a367ad8, noise fix, "stuck" handling) and reuse it. Tests first, seen failing: the C01 timeline above (expected dispatch about 0.2-0.5 s after the final that answers the Finalize); the same with the detector's stop arriving later; noise going on for 20 s; a lead-in ("no") then the question in noise; a two-part question in noise; the call arriving with no words at all (nothing dispatched, the existing timeouts apply); a call during the USER's or another turn's noise. Then the simulation in review-T47-sim: nothing worse.
+Rules: COMMON.md. You own spotter.ts, interviewerTurn.ts (smallest possible), main.ts wiring for this, and tests. Report T11-report.md.

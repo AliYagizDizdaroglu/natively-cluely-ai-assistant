@@ -1,0 +1,6 @@
+// which Helium ids/levels answer on this key; token counts and timing only
+import fs from 'node:fs';
+const k = fs.readFileSync('C:/Users/sotka/OneDrive/Masaüstü/natively-cluely-ai-assistant/.env', 'utf8').match(/^GEMINI_API_KEY=(.+)$/m)[1].trim().replace(/^["']|["']$/g, '');
+const one = async (m, lvl) => { const t0 = Date.now(); const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, { method: 'POST', headers: { 'x-goog-api-key': k, 'content-type': 'application/json' }, body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'In two sentences: why can a hash map lookup degrade to O(n)?' }] }], generationConfig: lvl ? { thinkingConfig: { thinkingLevel: lvl } } : {} }) }); const j = await r.json(); const u = j.usageMetadata ?? {};
+  console.log(m, lvl ?? 'default', r.status, `${Date.now() - t0}ms`, r.ok ? `in ${u.promptTokenCount} out ${u.candidatesTokenCount} think ${u.thoughtsTokenCount ?? 0} ver ${j.modelVersion} finish ${j.candidates?.[0]?.finishReason}` : `${j.error?.status}: ${(j.error?.message ?? '').slice(0, 260).replace(/\s+/g, ' ')}`); };
+await Promise.all([one('gemini-helium', 'MINIMAL'), one('gemini-helium', 'LOW'), one('gemini-helium'), one('gemini-4-helium', 'MINIMAL'), one('gemini-helium', 'BOGUS')]);

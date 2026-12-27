@@ -1,0 +1,4 @@
+// raw events of named items, beside the clip's pause times. Kinds, times, names, lengths only.
+import fs from 'node:fs'; const man = JSON.parse(fs.readFileSync('clips/manifest.json'));
+for (const s of process.argv.slice(2)) { const [arm, id] = s.split(':'); for (const f of fs.readdirSync('raw').filter((f) => new RegExp(`^${arm}-p\\d\\.json$`).test(f))) { const i = JSON.parse(fs.readFileSync('raw/' + f)).items.find((x) => x.id === id); if (!i) continue; const m = man.find((x) => x.id === id);
+  console.log(arm, id, 'pauses', JSON.stringify(m.pauses), 'end', m.end, '\n  ', i.ev.map((e) => e.k === 'va' ? `va ${/START/.test(e.x) ? 'start' : 'end'}@${e.t}` : e.k === 'tool' ? `${e.name}@${e.t}[${e.args.status ?? ''} ${e.args.relation ?? ''} qlen ${e.args.question?.length ?? 0}]` : e.k === 'f' ? `transcript@${e.t}(${e.x.length}ch)` : `${e.k}@${e.t}`).join(' | ')); } }

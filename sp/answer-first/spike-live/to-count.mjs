@@ -1,0 +1,4 @@
+import fs from 'node:fs';
+const D='C:/Users/sotka/OneDrive/Masaüstü/natively-lab/sp/answer-first/spike-live/runs/';
+for (const f of ['B0-r1','T-r1','B0-r2','T-r2']) { const r=JSON.parse(fs.readFileSync(D+f+'.json','utf8')); let to=[]; for (const it of r.items){ const t=it.events.filter(e=>e.kind==='outputTx').map(e=>e.text).join('').trim(); if(/^to\s+\w+/i.test(t)) to.push(it.id);} const noneFrom = r.items.findIndex(i=>!i.events.some(e=>e.kind==='outputTx')); console.log(f,'To-openers (any item)',to.length,to.join(',')); }
+const r=JSON.parse(fs.readFileSync(D+'T-r2.json','utf8')); console.log('T-r2 close events', r.items.flatMap(i=>i.events).filter(e=>e.kind==='close').length, 'reconnects', r.reconnects);

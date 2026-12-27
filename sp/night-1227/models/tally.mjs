@@ -1,0 +1,8 @@
+import fs from 'node:fs';const K=JSON.parse(fs.readFileSync('grade/keyM.json')),I={},V={};let seen=0;
+for(const f of fs.readdirSync('grade/verdicts').filter(f=>/\.M\d\.g/.test(f))){const g=f.match(/\.(g\d)\./)[1],j=JSON.parse(fs.readFileSync('grade/verdicts/'+f));for(const v of Array.isArray(j)?j:j.verdicts??j.items??Object.entries(j).map(([key,x])=>({key,...x}))){const k=K[v.key];if(!k)throw new Error('key '+v.key);const s=v.scores??v;const c=s.correctness===0||s.on_topic===0?2:s.correctness+s.on_topic===4?0:1;(I[k.id]??={})[k.arm]??={};I[k.id][k.arm][g]=c;seen++;}}
+console.log('verdicts',seen,'expected',2*Object.keys(K).length);
+const T=(arms,ids)=>arms.map(a=>a+' '+['g1','g2'].map(g=>[0,1,2].map(c=>ids.filter(i=>I[i][a]?.[g]===c).length).join('/')).join(' | ')).join('\n  ');
+const all=['high35dec','qwen4','low31'],ids=Object.keys(I).filter(i=>all.every(a=>I[i][a]));console.log('same',ids.length,'questions, good/weak/wrong, grader1 | grader2\n  '+T(all,ids));
+const m=[...all,'med35'],i2=ids.filter(i=>I[i].med35);console.log('the',i2.length,'with MEDIUM\n  '+T(m,i2));const i3=ids.filter(i=>I[i].high35&&I[i].med35);console.log('the',i3.length,'with tonight HIGH\n  '+T([...m,'high35'],i3));
+const sc=(i,a)=>['g1','g2'].reduce((n,g)=>n+(2-I[i][a][g]),0);for(const [a,b,s] of [['qwen4','low31',ids],['qwen4','high35dec',ids],['med35','high35dec',i2]]){let x=0,y=0;for(const i of s){const d=sc(i,a)-sc(i,b);d>0?x++:d<0?y++:0;}console.log(a,'vs',b,'better',x,'worse',y,'equal',s.length-x-y);}
+for(const [n,f] of [['mains',i=>!/F$|EF/.test(i)],['follow-ups',i=>/F$|EF/.test(i)]])console.log(n,ids.filter(f).length+'\n  '+T(all,ids.filter(f)));

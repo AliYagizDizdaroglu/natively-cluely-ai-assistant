@@ -1,0 +1,7 @@
+// node combine.mjs <runDirCredited> <old|new> <mainKeyLetter> <changedKeyLetter|-> : scores over all 82 questions. Changed items take their verdict from the changed set. Ids/numbers only.
+import fs from 'node:fs';const [d,side,A,B]=process.argv.slice(2),G=import.meta.dirname+'/../../grade/';const M=(j=>Array.isArray(j)?j:j.items)(JSON.parse(fs.readFileSync(G+'../../night-1223/map.json'))).filter(i=>i.route!=='IGNORE');
+const load=(L)=>{const key=JSON.parse(fs.readFileSync(G+`key${L}.json`)),V={};for(const g of ['g1','g2'])for(const p of ['1','2']){const j=JSON.parse(fs.readFileSync(G+`verdicts/verdicts.${L}${p}.${g}.json`)),a=Array.isArray(j)?j:j.verdicts??j.items??Object.entries(j).map(([k,v])=>({key:k,...v}));for(const v of a)if(key[v.key]?.['P'+p]===side)(V[v.key]??={})[g]=v;}return V;};
+const c=v=>{const s=v.scores??v;return s.correctness===0||s.on_topic===0?'wrong':s.correctness===2&&s.on_topic===2?'good':'weak'};
+const a=load(A),b=B&&B!=='-'?load(B):{};const T={g1:{},g2:{}},L={weak:new Set(),wrong:new Set(),none:new Set()};
+for(const i of M){const v=b[i.id]??a[i.id];if(!v){L.none.add(i.id);for(const g of ['g1','g2'])T[g].none=(T[g].none??0)+1;continue;}for(const g of ['g1','g2']){const k=c(v[g]);T[g][k]=(T[g][k]??0)+1;if(k!=='good')L[k].add(i.id);}}
+const f=t=>['good','weak','wrong','none'].map(k=>t[k]??0).join('/');console.log(d,'good/weak/wrong/none of',M.length,':',f(T.g1),'|',f(T.g2));for(const k of ['weak','wrong','none'])console.log('  ',k,[...L[k]].join(' ')||'-');

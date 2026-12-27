@@ -1,0 +1,10 @@
+const fs = require('fs');
+const raw = JSON.parse(fs.readFileSync(__dirname + '/inkling-raw.json', 'utf8'));
+const P = JSON.parse(fs.readFileSync('C:/Users/sotka/OneDrive/Masaüstü/natively-cluely-ai-assistant/electron/test/golden/interview60.runs/2026-11-25T03-37-44-b1-final/interview60.prompts.json', 'utf8'));
+const ids = Object.keys(P), ans = ids.filter((i) => raw[i]?.text?.trim());
+const pct = (a, p) => a.slice().sort((x, y) => x - y)[Math.min(a.length - 1, Math.floor(a.length * p))];
+const T = ans.map((i) => raw[i].ttftMs), TT = ans.map((i) => raw[i].totalMs);
+const leak = ans.filter((i) => /<\|[a-z_0-9]+\|>/.test(raw[i].text)), reasons = {};
+ans.forEach((i) => reasons[raw[i].doneReason] = (reasons[raw[i].doneReason] || 0) + 1);
+const w = ans.map((i) => raw[i].text.trim().split(/\s+/).length);
+console.log(JSON.stringify({ prompts: ids.length, answered: ans.length, empty: ids.filter((i) => !ans.includes(i)), errors: ids.filter((i) => raw[i]?.error), ttft: [pct(T, .5), pct(T, .9), Math.max(...T)], total: [pct(TT, .5), pct(TT, .9), Math.max(...TT)], leak, reasons, wordsP50: pct(w, .5), wordsMax: Math.max(...w), backtick: ans.filter((i) => raw[i].text.includes('`')).length, cueSentinel: ans.filter((i) => /__CUES__|__MORE__/.test(raw[i].text)).length, evalMax: Math.max(...ans.map((i) => raw[i].evalCount)) }));

@@ -1,0 +1,5 @@
+// node invent.mjs <run>...: 3.1's reports (mark/drop/answer source=live) per section, by verdict, and what IGNORE items got. Ids/numbers only.
+import fs from 'node:fs';const M=new Map((j=>Array.isArray(j)?j:j.items)(JSON.parse(fs.readFileSync(new URL('../night-1223/map.json',import.meta.url)))).map(i=>[i.id,i]));
+for(const d of process.argv.slice(2)){const T=JSON.parse(fs.readFileSync(d+'/interview60.timeline.json')).items,C={},L=[];
+for(const l of fs.readFileSync(d+'/natively_debug.log','utf8').split('\n')){const m=/dispatch: (\w+) source=live .*?verdict=(\S+)(?: reason=(\S+))?/.exec(l);if(!m)continue;const t=Date.parse(l.slice(0,24)),i=T.filter(x=>x.playedAt<=t).at(-1);if(!i)continue;const S=i.id[0],k=`${m[1]}/${m[2]}`;((C[S]??={})[k]??=0);C[S][k]++;if('E'===S)L.push(`${i.id}:${k}${m[3]?'/'+m[3]:''}@${((t-i.playedAt)/1000-i.clipSecs).toFixed(1)}`);}
+console.log('##',d.split('/').pop());for(const S of ['C','E'])console.log(' ',S,JSON.stringify(C[S]??{}));console.log('  E:',L.join(' '));}

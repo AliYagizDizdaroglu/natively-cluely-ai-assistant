@@ -1,0 +1,8 @@
+#!/bin/bash
+# 27 Dec pair: k1 = night/n27-v1 (V1 + scroll + timings + Deepgram backup); k2 = same build, 3.1 backup after 0.5 s, Qwen after 3 s. bash pair27.sh prep | go
+N="/c/Users/sotka/OneDrive/Masaüstü/natively-lab/sp/night-1227"; R="$N/../night-1224/rec"; H="$N/../live4-router/launch"; W="/c/Users/sotka/OneDrive/Masaüstü/natively-cluely-ai-assistant/.claude/worktrees/whole-turn/.claude/wt-n5"; G="$W/electron/test/golden"
+prep(){ cd "$N/../night-1226"; ./mkfly.sh $(cat "$N/flight/sha.txt") k1 k1-v1 v1 || exit 2; ./mkfly.sh $(cat "$N/flight/sha.txt") k2 k2-v1 v1 || exit 2
+cd "$H"; node -e 'const fs=require("fs"),f="launch-k2.cmd";let t=fs.readFileSync(f,"latin1");for(const [a,b] of [["set NATIVELY_VERBAL_HEDGE_TRIGGER_MS=\r\n","set NATIVELY_VERBAL_HEDGE_TRIGGER_MS=500\r\n"],["set I60_PROBE_DEADLINE_MIN=35\r\n","set I60_PROBE_DEADLINE_MIN=35\r\nset NATIVELY_QWEN_START_MS=3000\r\n"]]){if(t.split(a).length!==2)throw new Error("anchor "+a.trim());t=t.replace(a,b);}fs.writeFileSync(f,t,"latin1");'; node guards-k2.mjs; diff <(sed 's/k1/kX/g' launch-k1.cmd) <(sed 's/k2/kX/g' launch-k2.cmd); }
+clean(){ D=$(ls -d "$G/interview60.runs/"*"$1" 2>/dev/null | tail -1); [ -n "$D" ] || { echo "NO RUN FOLDER $1"; exit 1; }; echo "run $D"; cd "$W"; cmp -s "$D/interview60.report.md" "$G/interview60.report.md" && git checkout -- electron/test/golden/interview60.report.md; git status --short | grep -v '^??' | head -5; }
+go(){ until [ "$(date +%Y%m%d%H%M)" -ge 202612271101 ]; do sleep 20; done; for k in k1 k2; do cd "$R"; bash fly27.sh $k "2026-12-27 $([ $k = k1 ] && echo 13:30 || echo 15:00)" 2>&1 | tail -8 | cut -c1-200; clean $k-v1; echo "- $(date +%H:%M) $k LANDED" >> "$N/LEDGER.md"; done; echo PAIR DONE; }
+$1

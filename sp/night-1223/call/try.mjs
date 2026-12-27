@@ -1,0 +1,2 @@
+import path from 'node:path'; const base='http://127.0.0.1:8099'; for(let i=0;i<60;i++){try{if((await(await fetch(base+'/health')).json()).ready)break;}catch{}await new Promise(r=>setTimeout(r,500));}
+const r=await fetch(base+'/play',{method:'POST',body:JSON.stringify({wav:path.resolve(process.argv[2])})});console.log((await r.text()).trim().replace(/\n/g,' | '));await new Promise(r=>setTimeout(r,5500));console.log(JSON.stringify((await(await fetch(base+'/health')).json()).last));

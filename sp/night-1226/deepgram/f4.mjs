@@ -1,0 +1,5 @@
+// numbers only: 4 Live arm: is the transcript there when the tool call comes? pieces per utterance? tr: interim cadence.
+import fs from 'fs';const q=(a,p)=>{a=[...a].sort((x,y)=>x-y);return a.length?a[Math.min(a.length-1,Math.floor(p*a.length))]:'-';};
+for(const f of ['s1','s2','s3']){const r=JSON.parse(fs.readFileSync('raw/'+f+'.json'));for(const a of r.arms){const e=r.ev.filter(x=>x.arm===a);
+ if(a!=='tr'){const tool=e.filter(x=>x.k==='tool'),fs_=e.filter(x=>x.k==='f');const d=tool.map(t=>{const p=fs_.filter(x=>Math.abs(x.t-t.t)<4000).sort((m,n)=>Math.abs(m.t-t.t)-Math.abs(n.t-t.t))[0];return p?p.t-t.t:null;});const g=d.filter(x=>x!==null);console.log(f,a,'tools',tool.length,'with transcript within 4 s',g.length,'transcript minus call ms p50/p90/max',q(g,.5),q(g,.9),Math.max(...g),'spoke',e.filter(x=>x.k==='spoke').length?1:0,'swaps',e.filter(x=>x.k==='swap').length,'CUT',e.filter(x=>x.k==='CUT').length);}
+ else{const i=e.filter(x=>x.k==='i');const g=[];for(let k=1;k<i.length;k++){const d=i[k].t-i[k-1].t;if(d<8000)g.push(d);}const len=i.map(x=>x.x.length);console.log(f,a,'interim gaps p50/p90',q(g,.5),q(g,.9),'finals',e.filter(x=>x.k==='f').length);}}}

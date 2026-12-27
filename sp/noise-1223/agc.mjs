@@ -1,0 +1,8 @@
+// False voice-offs in speech squashed by call volume control. Level domain: above -60 dBFS, range compressed towards the clip's 90th percentile by ratio R, with an optional noise bed. Numbers only.
+import fs from 'node:fs';import {run} from './vadlib.mjs';const dir='C:/Users/sotka/OneDrive/Masaüstü/natively-cluely-ai-assistant/electron/test/golden/scenario50-tts-local/';
+const lev=f=>{const w=fs.readFileSync(f),r=w.readUInt32LE(24),o=w.indexOf('data',12,'ascii')+8,n=r*.02|0,out=[];for(let p=o;p+n*2<=w.length;p+=n*2){let s=0;for(let i=0;i<n;i++)s+=w.readInt16LE(p+i*2)**2;const q=Math.sqrt(s/n);out.push(q?20*Math.log10(q/32768):-100);}return out;};
+const F=fs.readdirSync(dir).filter(x=>x.endsWith('.wav')).map(x=>[x,fs.statSync(dir+x).size]).sort((a,b)=>b[1]-a[1]).slice(0,40).map(x=>lev(dir+x[0]));const N={w:5,p:.02,m:10};
+const stops=(L,c)=>{const pad=[...Array(50).fill(-100),...L,...Array(100).fill(-100)];return run(pad,c).filter(([,v])=>!v).length;};
+for(const R of [1,2,3,4,6]){let same=0,oS=0,nS=0,oL=0,nL=0,lost=0,sec=0;for(const l of F){const top=[...l].sort((a,b)=>a-b)[Math.floor(.9*l.length)],C=l.map(v=>v<-60?v:top-(top-v)/R),oo=stops(C,null),nn=stops(C,N);oS+=oo;nS+=nn;same+=oo===nn;
+  const D=C.filter((v,k)=>l[k]>-45),X=[...D,...D,...D];oL+=stops(X,null);nL+=stops(X,N);const tr=run([...Array(50).fill(-100),...X,...Array(100).fill(-100)],N);let on=null,sp=0;for(const [t,v] of tr){if(v)on=t;else sp+=t-on;}lost+=X.length*20-sp;sec+=X.length*20;}
+ console.log(`squash ${R}:1  real clips: stops old ${oS} new ${nS}, clips identical ${same}/${F.length} | worst case (all pauses removed, x3): stops old ${oL} new ${nL}, speech time missed ${(100*lost/sec).toFixed(1)}%`);}

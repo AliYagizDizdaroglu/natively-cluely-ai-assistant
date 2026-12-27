@@ -1,0 +1,7 @@
+// last send after the true end, today's app replay; arm C wrong join; and a check that no key sits in any saved file (keys compared in-process, counts only)
+import fs from 'node:fs'; import { man } from './common.mjs'; import { replayAll } from './replay.mjs';
+const q = (v, p) => { v = [...v].sort((a, b) => a - b); return Math.round(v[Math.ceil(p * v.length) - 1]); };
+for (const [name, o] of [['rule', {}], ['yes', { rule: () => true }]]) { const a = replayAll(o), D = man.filter((m) => a[m.id]?.all.at(-1)?.t >= m.end - 300).map((m) => a[m.id].all.at(-1).t - m.end); console.log('app', name, 'n', D.length, 'last send after end p50/p90/max', q(D, .5), q(D, .9), q(D, 1)); }
+for (const f of ['C-p1', 'C-p2']) for (const i of JSON.parse(fs.readFileSync(`raw/${f}.json`)).items) if (i.id[0] === 'S') { const t = i.ev.filter((e) => e.k === 'tool'); if (t.length < 2 || t.at(-1).args.relation === 'continues') console.log('C wrong join', i.id, t.length, 'call(s)'); }
+const keys = [process.env.DEEPGRAM_API_KEY, process.env.GEMINI_API_KEY].map((k) => k?.trim().replace(/^["']|["']$/g, '')).filter(Boolean); let hits = 0, n = 0;
+const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = `${d}/${e.name}`; if (e.isDirectory()) walk(p); else if (!p.endsWith('.wav')) { n++; const s = fs.readFileSync(p, 'utf8'); if (keys.some((k) => s.includes(k))) hits++; } } }; walk('.'); console.log('files checked', n, 'containing a key', hits, 'keys compared', keys.length);

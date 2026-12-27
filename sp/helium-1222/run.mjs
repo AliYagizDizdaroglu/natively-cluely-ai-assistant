@@ -1,0 +1,21 @@
+// helium-1222 bench (exploration tier). Arm on the 126 captured app prompts (q4-1206 data), streamed REST, app filter chain applied.
+//   node run.mjs <arm> [--limit n]   arms below. Resumes: finished ids are kept. 503/429/timeouts: 4 tries (5/15/30 s), then recorded as failed (a rerun retries them).
+// Vendor settings for Helium: no temperature/top_p/top_k. The baseline is the app's front model as shipped (temp 0.4, HIGH). Prints ids and numbers only.
+import fs from 'node:fs';
+import { loadAppChain } from '../q4-1206/harness/lib/app-chain.mjs';
+const ARMS = { 'hel-min': ['gemini-helium', { thinkingConfig: { thinkingLevel: 'MINIMAL' } }], 'hel-low': ['gemini-helium', { thinkingConfig: { thinkingLevel: 'LOW' } }], 'g35-high': ['gemini-3.5-flash-lite', { temperature: 0.4, thinkingConfig: { thinkingLevel: 'HIGH' } }] };
+const arm = process.argv[2]; if (!ARMS[arm]) throw new Error('arm: ' + Object.keys(ARMS)); const [model, gen] = ARMS[arm];
+const lim = Number(process.argv[process.argv.indexOf('--limit') + 1]) || Infinity, D = '../q4-1206/harness/data';
+const k = fs.readFileSync('C:/Users/sotka/OneDrive/Masaüstü/natively-cluely-ai-assistant/.env', 'utf8').match(/^GEMINI_API_KEY=(.+)$/m)[1].trim().replace(/^["']|["']$/g, '');
+const items = ['b1', 'h40d', 's50m'].flatMap((r) => Object.entries(JSON.parse(fs.readFileSync(`${D}/prompts.${r}.json`, 'utf8'))).map(([id, p]) => ({ r, id, p })));
+const { post } = await loadAppChain(); const F = `out.${arm}.json`, out = fs.existsSync(F) ? JSON.parse(fs.readFileSync(F, 'utf8')) : {}; const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function call(p) { const t0 = Date.now(); let first = null, raw = '', u = {}, fin = null;
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`, { method: 'POST', signal: AbortSignal.timeout(60000), headers: { 'x-goog-api-key': k, 'content-type': 'application/json' }, body: JSON.stringify({ systemInstruction: { parts: [{ text: p.system }] }, contents: [{ role: 'user', parts: [{ text: p.user }] }], generationConfig: { maxOutputTokens: 65536, ...gen } }) });
+  if (!res.ok) { const j = await res.json().catch(() => ({})); throw Object.assign(new Error(`HTTP ${res.status}`), { quota: /per day|PerDay/i.test(JSON.stringify(j)) }); }
+  const dec = new TextDecoder(); let buf = ''; for await (const v of res.body) { buf += dec.decode(v, { stream: true }); let i; while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (!l.startsWith('data:')) continue; const j = JSON.parse(l.slice(5)); if (j.usageMetadata) u = j.usageMetadata; const c = j.candidates?.[0]; if (c?.finishReason) fin = c.finishReason; for (const x of c?.content?.parts ?? []) if (x.text && !x.thought) { first ??= Date.now() - t0; raw += x.text; } } }
+  return { first, total: Date.now() - t0, raw, fin, inTok: u.promptTokenCount, cached: u.cachedContentTokenCount ?? 0, outTok: u.candidatesTokenCount, think: u.thoughtsTokenCount ?? 0 }; }
+let stop = null; const q = items.filter((x) => !(out[`${x.r}:${x.id}`]?.spoken)).slice(0, lim);
+async function worker() { while (q.length && !stop) { const x = q.shift(), key = `${x.r}:${x.id}`; let tries = 0; for (;;) { tries++; try { const a = await call(x.p); out[key] = { r: x.r, id: x.id, ...a, spoken: (await post(a.raw)).spoken, tries }; break; } catch (e) { if (e.quota) { stop = 'daily quota'; break; } if (tries >= 4) { out[key] = { r: x.r, id: x.id, err: String(e.message).slice(0, 60), tries }; break; } await sleep([5000, 15000, 30000][tries - 1]); } } fs.writeFileSync(F, JSON.stringify(out)); } }
+await Promise.all([worker(), worker(), worker()]);
+const v = Object.values(out), ok = v.filter((x) => x.spoken), f = ok.map((x) => x.first).sort((a, b) => a - b), m = (g) => Math.round(ok.reduce((s, x) => s + g(x), 0) / ok.length), Q = (p) => f[Math.ceil(p * f.length) - 1];
+console.log(arm, JSON.stringify({ ok: ok.length, failed: v.filter((x) => x.err).length, empty: v.filter((x) => !x.err && !x.spoken).length, stop, p50: Q(0.5), p90: Q(0.9), words: m((x) => x.spoken.split(/\s+/).length), inTok: m((x) => x.inTok), cached: m((x) => x.cached), outTok: m((x) => x.outTok), think: m((x) => x.think), firstTry: ok.filter((x) => x.tries === 1).length }));

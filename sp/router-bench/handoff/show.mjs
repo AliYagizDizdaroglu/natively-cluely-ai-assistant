@@ -1,0 +1,7 @@
+import fs from 'node:fs';const [v,r]=process.argv.slice(2);const R=fs.readdirSync('raw').filter(f=>f.startsWith(v+'.'+r+'.')&&f.endsWith('.json')).sort().flatMap(f=>JSON.parse(fs.readFileSync('raw/'+f)));
+// app guards: question >= 20 words, first word after Q+2000, or < 8 / > 80 words -> handed to Gemini. For t*: speech is reported apart
+const fate=(x)=>!x.words?'silent':x.hard?'hard':x.qWords>=20||x.first>2000||x.words<8||x.words>80?'guard':'SHOWN';const g=(re)=>R.filter(x=>re.test(x.id)),n=(L,f)=>L.filter(x=>fate(x)===f).length,ids=(L,f)=>L.map(f).join(' ')||'none';
+for(const [k,re] of [['easy',/^RE/],['HARD',/^RH/],['easy follow-ups',/^EF/]]){const L=g(re);console.log(v,r,k.padEnd(15),'n',L.length,'shown',n(L,'SHOWN'),'| said hard',n(L,'hard'),'| guard',n(L,'guard'),'| silent',n(L,'silent'));}
+console.log('  HARD shown:',ids(g(/^RH/).filter(x=>fate(x)==='SHOWN'),x=>x.id+' '+x.words+'w@'+x.first+' '+x.kind),'; easy not shown:',ids(g(/^RE/).filter(x=>fate(x)!=='SHOWN'),x=>x.id+':'+fate(x)));
+console.log('  early:',ids(R.filter(x=>x.early.length),x=>x.id+JSON.stringify(x.early)),'; extra:',ids(R.filter(x=>x.extra.length),x=>x.id+JSON.stringify(x.extra)),v[0]==='t'?'; spoke: '+ids(R.filter(x=>x.kind==='speech'),x=>x.id):'');
+const l=g(/^RE/).filter(x=>fate(x)==='SHOWN'),q=(k,p)=>{const s=l.map(x=>x[k]).sort((a,b)=>a-b);return s[Math.ceil(p*s.length)-1]};console.log('  easy shown: first p50',q('first',.5),'full p50',q('last',.5),'p90',q('last',.9),'max',q('last',1));

@@ -1,0 +1,51 @@
+# TOOLING.report: 6-path simulation (REGISTER-6paths.md rev 2a, sha256 80fa2266...1fbd verified at start and at the end; no model was called)
+
+Files (et-relcheck\grade6p\): lib6p.mjs, build-blind-6p.mjs, launch-grader-6p.mjs, compose-6p.mjs, cal-6p.mjs. grade4s\ is imported (lib4s, score-4s.launchProblem), never edited (cal checks their mtimes).
+Every tool re-hashes the 4-source prereg, the 7 pinned files AND the registration, and refuses on any change (a changed registration = re-read it and conform the tools).
+Output is ids and numbers only; no question or answer text outside the packets.
+
+## lib6p.mjs
+- Live rows for ALL 47 items (`liveRowsAll`, copy-derived from lib4s.liveRows, which skips follow-ups): same detector text, same outcome mapping. Mains identical to lib4s on bare-r1/low-r1/medium-r1/low-r2/medium-r2 (0 mismatch in outcome/start/end/text/raw outcome); an `answer` row without finite start/end throws.
+- A' (`loadAprime`): full sha256 pinned (65f0da8d...64e9bc64); thinking-level gate reads the flight CODE at the flight's commit (999b5152, via `git -C MAIN show`, not the filename): captured-high arm = `--thinking HIGH` on ANSWER_MODELS[1] = gemini-3.5-flash-lite; the answers' model field and the flight's arms list are checked; follow-ups without an answer must be exactly EF02, EF07.
+- REAL labels (`realRoutes`): in-window lines by q_at (startedMs..endedMs), grouped by turn, superseded=yes lines dropped (a missing `superseded=` = not superseded), LAST remaining line per turn (N4 closed by "drop, then last"), item = play-window of q_at, last window inclusive to endedMs (N3). Refuses unless every item has exactly one turn; a q_at-less line whose timestamp is inside the flight is refused. `checkRealExpectations` pins 18/16/13 and the 13 invalid ids.
+- Real data: 48 route lines = 47 turns, one per item; easy-answer 18, hard 16, invalid 13 (the registered ids). RH09 (turn 22, two lines) reads hard. REAL vs ORACLE differs on one non-invalid item: EF01 HARD->EASY.
+- `loadGradeSet` (shared by 4s and 6p): all verdict files valid -> launch audit (lib4s `launchProblem`) -> key (sha vs build record) -> source labels.
+
+## build-blind-6p.mjs
+- Batch (not graded in grade4s), 234 answers = 6 files of 39: bare-r1/low-r1/medium-r1 follow-ups 16 each (48); bare-r2/low-r2/medium-r2 all 47 each (141); A' follow-ups 14; A mains as anchors 31.
+- Same normaliser, FNV seeded shuffle with new seed `blind:6path:et-relcheck:v1`, random keys (k + 6 hex, none reused from the 4s key), shape of the 4s packets (source "answers-pass", id = key). Follow-up question and heard = `[Earlier question] <parent I.text>` newline `[Follow-up question] <I.text>`; mains unchanged.
+- Key map -> keyhold\key-6p.json; build-record-6p.json records key sha, packet shas, seed, A / A' / Live run shas, the REAL map sha and the verbal-diag.log sha, BEFORE any grader.
+- Reuse checks: grade4s record is the real bare-r1 export, its key sha matches, its 8 verdict files exist, and the r1 run files still hash as at its export.
+- bare-r2 gates: files absent -> REFUSED; written < 120 s ago -> REFUSED; not all 47 played -> REFUSED; no `bare-r2` entry in summary.json (the recorded analyze.mjs summary line, a proxy) -> REFUSED. `--dry-without-bare-r2` writes only into grade6p\dry\ (default) and does not read bare-r2.
+- Status at the build: the real run is REFUSED (bare-r2.json was 28 s old, in production). Not built for real. Dry build: 187 answers, 5 files (38+38+37+37+37), batch per source: bare-r1 16, low-r1 16, medium-r1 16, low-r2 47, medium-r2 47, A' 14, anchors 31 (key sha b828615a...).
+
+## launch-grader-6p.mjs (not run)
+- Machine-derived from launch-grader-4s.mjs (a scripted text transform; only the tag/dir/file names and header differ): same imports of followup-turn\R, same argv (`claude -p --model claude-opus-5-5 --output-format json --permission-mode dontAsk --tools Read,Write,Edit --strict-mcp-config --setting-sources project,local`), same dispatch text (rd-grader-dispatch.txt, sha ad35cdef...), same probe gate (cwdprobe-1, -2 pinned, -3 alias read), tags `6p-N.g1|g2`, N = 1..6, attempt > 2 refused, a real launch needs pins + build record + key sha + packet sha.
+- Probes must be re-run in grade6p (the gate binds a probe record to THIS launcher file's sha12, 53c9eab1f000); grade4s's probe records do not carry over.
+- Verified on a scratch sibling: `--plan`, `--dry-run` (argv, permission rules, dispatch audit), probe `--dry-run`; refusals: tag 6p-7, `--model-id opus`, attempt 3, a real launch on a dry export.
+
+## compose-6p.mjs
+- Loads A, A', the 124 grade4s verdicts (launch audit re-run), the 234 grade6p verdicts (launch audit), checks the graded (source,id) set equals the registered batch exactly, binds the Live run files to both build records by sha, then composes 6 paths x r1/r2 x ORACLE/REAL = 24 combinations. A dry export composes only the combinations that do not need bare-r2 (8 skipped) and is marked NOT A RESULT.
+- Prints: A/A' row once; REAL-invalid ids by group; REAL-vs-ORACLE differences; per combination: slot sources, correct/weak/wrong with per-grader acceptable/wrong beside, on EASY, HARD, FOLLOW-UP, ALL (n per cell); the pair (both-ok, live-only, RESCUED, BOTH-MISS, n/a, ids); latency (Live start/end p50/p90 over `answer` outcomes only; error / nonanswer / silent counted and listed by id; A/A' ttft/total on its own instrument flagged NOT comparable; hand-off not simulated); invalid items mapped (P1-P5 REAL -> ORACLE flagged, with count and HARD-slot count; P6 REAL -> A/A'); P6 n/a; play windows with the REAL turn per item; anchor agreement per item and grader slot; the in-app reference row; the registration's limits. JSON to compose-6p.result.json.
+
+## cal-6p.mjs (CAL PASS 96/96)
+- Known-answer sources (bare all-correct on EASY and all-wrong on HARD/follow-ups; low correct except RE05; medium weak; A correct on 4/11 HARD; A' on 10/14): P3 shows exactly 20/0/0, 0/0/11, 0/0/16 in every rep and label; P1, P2, P4, P5, P6 cell values as hand-computed; REAL with 2 planted misroutes (RH01, RE05) moves exactly those 2 slots and the P4 cells by exactly their effect, P3 not at all; REAL-invalid (RH03, RE09): P4 -> ORACLE route + flagged, P6 -> A; rescue (rescued 4+10, both-miss 7+4, both-ok 20, n/a 2), weak Live slot rescued, live-only; grader disagreement = weak, on_topic 1 not acceptable, one grader's 0 = wrong; latency p50/p90 against an independent percentile, non-answers listed not counted, routed items carry the source run's latency; missing grade / Live row / REAL route / grader -> throws naming the item; anchors with 2 planted differences.
+- Watched failing (mutants): invalidP6ToAA off, rescueNAForAA off (N2, two tests), latencyAnswerOnly off (N1), route lines first-instead-of-last, superseded not dropped, last window not ending at endedMs: each guard test FAILS under its mutant.
+- Real files: route counts 18/16/13 and invalid ids; A' gate accepts HIGH/3.5-lite and refuses LOW, a missing `--thinking`, ANSWER_MODELS[0], a missing arm, a wrong sha, flight code saying LOW.
+- End to end in a scratch dir (fake bare-r2 = a copy of bare-r1 aged 600 s; the real grade6p\blind and keyhold untouched): refusals for bare-r2 absent / 30 s old / 2 items unplayed / no summary entry; 234 answers in 6 files of 39; per-source composition; follow-up labels (110 follow-up packets); no source label inside a packet; rebuild deterministic; no-overwrite; synthetic verdicts -> compose: damage planted on low-r2 lands only on the low-r2 paths (key un-mapping right); refusals for a missing verdict file (key not opened), out-of-range score, extra key, malformed JSON, missing key, no launches.jsonl, a changed run file, a key map that breaks the registered batch; launch audit passes a clean synthetic log and refuses an edited verdict and memory LOADED; `--skip-launch-audit` refused on the real dir.
+
+## Not mechanical / for the controller
+- "analyze.mjs summary line recorded" for bare-r2: checked only as a summary.json `bare-r2` entry (a proxy); the re-run decision (notplayed / abnormal close) and the bare-r2 code diff vs the harness sha stay with the controller (the build prints sessions, retries, abnormal closes).
+- "Memory ABSENT in every transcript" is enforced from the launcher's record; the controller still runs check-grader-memory.
+- Table groups are my reading: EASY / HARD = the 31 mains by I.route, FOLLOW-UP = the 16 items with a parent, ALL = 47, under both labels. P1-P3 are routing-independent, so REAL-invalid mapping has no effect there (still printed with its count).
+- Anchor agreement compares grader SLOTS (g1 vs g1, g2 vs g2) across two batches; slot identity across batches is nominal, as the two graders are separate sessions.
+- A non-answer whose holding turns are all empty is graded as `(no answer)` (as in grade4s). Latency over `answer` outcomes uses the Live clip-end instrument; A/A' ttft is flagged not comparable.
+- The ids 18/16/13 and the invalid list are pinned in code from the registration; if the registration is amended the sha check fires first.
+- grade6p\dry\ holds the dry-export test artifacts (187 answers); harmless, delete at will; never read by a real composition.
+
+## fix round 1 (review TOOLING-review.md: APPROVED WITH FIXES)
+- F1 fixed: `--allow-fresh` is refused unless BOTH --out-dir and --key-dir are given and lie outside grade6p. Cal cases watched FAIL first (96/100; the unfixed run even wrote a stray keyhold, removed), pass after: only one dir given -> refused; dirs inside grade6p -> refused, nothing written; both outside -> still works.
+- F2 fixed: build refuses when r1 and r2 of a family differ in systemSha12 (case: bare-r2 with a changed value -> refused, nothing written; watched FAIL first); prints all systemSha12 values (all 0953e9230613 now). Controller still checks the code diff.
+- F3 noted: the superseded=yes drop rule is dormant on the real log (all 343 Router lines superseded=no); proven only by calibration.
+- F4 done: compose prints "groups EASY/HARD = I.route under both labels; REAL changes the slot, not the group".
+- F5: no change. Re-run: cal-6p CAL PASS 100/100; `--dry-without-bare-r2` build: 187 answers, 5 files, same key sha b828615a....

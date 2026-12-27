@@ -1,0 +1,2 @@
+import fs from 'node:fs';const f=process.argv[2],b=fs.readFileSync(f),o=b.indexOf('data',12,'ascii')+8,r=b.readUInt32LE(24),c=b.readUInt16LE(22),n=Math.round(r*.02),S=[];let s=null,last=0;
+for(let i=0;o+(i+1)*n*c*2<=b.length;i++){let x=0;for(let k=0;k<n;k++)x+=b.readInt16LE(o+(i*n+k)*c*2)**2;const v=Math.sqrt(x/n)>60,t=i*.02;if(v){if(s===null)s=t;last=t;}else if(s!==null&&t-last>1){S.push([s,last]);s=null;}}if(s!==null)S.push([s,last]);console.log(S.map(([a,z])=>`${a.toFixed(1)}-${z.toFixed(1)}`).join('  '));

@@ -1,0 +1,4 @@
+import fs from 'node:fs';const r=JSON.parse(fs.readFileSync(`raw/${process.argv[2]}.json`)),its=(j=>Array.isArray(j)?j:j.items)(JSON.parse(fs.readFileSync('../../night-1223/map.json')));
+const T=new Map(JSON.parse(fs.readFileSync('C:/Users/sotka/OneDrive/Masaüstü/natively-cluely-ai-assistant/.claude/worktrees/whole-turn/.claude/wt-n5/electron/test/golden/interview60.runs/2026-12-23T01-42-02-stress-4l/interview60.timeline.json')).items.map(i=>[i.id,i.clipSecs]));
+for(const i of its.filter(i=>i.startSec*1000<r.to&&i.startSec*1000>=r.from))console.log(i.id,i.route,'start',i.startSec,'end',(i.startSec+T.get(i.id)).toFixed(1));
+for(const e of r.ev)console.log((e.t/1000).toFixed(2),e.arm,e.k,e.name??'',e.k==='va'?e.x:e.args?Object.entries(e.args).map(([k,v])=>k==='category'?v:k+':'+v.split(' ').length+'w').join(' '):e.x?e.x.split(' ').length+'w':'');

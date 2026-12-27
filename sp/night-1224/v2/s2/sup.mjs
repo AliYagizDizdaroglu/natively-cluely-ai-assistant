@@ -1,0 +1,4 @@
+import fs from 'node:fs';
+for(const r of process.argv.slice(2)){const T=JSON.parse(fs.readFileSync(r+'/interview60.timeline.json')).items;const s0=T[0].playedAt,e0=T.at(-1).playedAt+30000;const out={};const ids={};
+for(const l of fs.readFileSync(r+'/natively_debug.log','utf8').split('\n')){const m=l.match(/^(\S+) \[LOG\] \[Main\] dispatch: (answer|extend|supersede) source=(\w+)/);if(!m)continue;const t=Date.parse(m[1]);if(t<s0||t>e0)continue;out[m[2]]=(out[m[2]]??0)+1;if(m[2]!=='answer'){const n=T.filter(i=>i.playedAt+500<=t);const c=n.at(-1),p=n.at(-2);const gap=((c.playedAt-(p.playedAt+p.clipSecs*1000))/1000).toFixed(1);(ids[m[2]]??=[]).push(`${c.id}(${c.level}${c.chain?' of '+c.chain:''}, ${((t-c.playedAt)/1000-c.clipSecs).toFixed(1)}s after its end, gap ${gap})`)}}
+console.log('==',r,JSON.stringify(out));for(const[k,v]of Object.entries(ids))console.log(' ',k,v.join('\n    '))}

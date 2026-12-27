@@ -1,0 +1,1 @@
+import {pathToFileURL} from 'node:url';const m=await import(pathToFileURL(process.argv[2]).href);const a=Object.values(m).find(Array.isArray);console.log(a.filter(x=>/^E/.test(x.id)||x.expect==='ignore').map(x=>x.id+':'+(x.talk||x.expect||'question')).join(' '));

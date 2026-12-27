@@ -1,0 +1,11 @@
+// per item: good count (0-2 graders) for the four runs, with who wrote it. Ids/numbers only.
+import fs from 'node:fs';const G='../../grade/',R='C:/Users/sotka/OneDrive/Masaüstü/natively-cluely-ai-assistant/.claude/worktrees/whole-turn/.claude/wt-n5/electron/test/golden/interview60.runs/';
+const M=(j=>Array.isArray(j)?j:j.items)(JSON.parse(fs.readFileSync('../../../night-1223/map.json'))).filter(i=>i.route!=='IGNORE');
+const load=(L,side)=>{const key=JSON.parse(fs.readFileSync(G+`key${L}.json`)),V={};for(const g of ['g1','g2'])for(const p of ['1','2']){const j=JSON.parse(fs.readFileSync(G+`verdicts/verdicts.${L}${p}.${g}.json`)),a=Array.isArray(j)?j:j.verdicts??j.items??Object.entries(j).map(([k,v])=>({key:k,...v}));for(const v of a)if(key[v.key]?.['P'+p]===side)(V[v.key]??={})[g]=v.scores??v;}return V;};
+const s=v=>!v?null:(['g1','g2'].reduce((t,g)=>t+(v[g].correctness+v[g].on_topic),0));   // 0..8, 8 = good twice
+const who=(d)=>{const j=JSON.parse(fs.readFileSync(R+d+'/interview60.judge.answeredBy.json'));const o=j.items??j;return id=>{const x=JSON.stringify(Array.isArray(o)?o.find(i=>i.key===id):o[id]??o.answeredBy?.[id]??'');return /gemini-4/.test(x)?'4L':/3\.5/.test(x)?'35':/3\.1/.test(x)?'31':/qwen/i.test(x)?'Q':'?'}};
+const runs=[['g1','2026-12-25T01-41-33-g1-v1',{...load('V','old'),...load('R','old')}],['v2f2','2026-12-25T04-06-33-v2f2-v2',{...load('V','new'),...load('R','new')}],['g1p1','2026-12-25T15-48-31-g1p1-v1',load('Q','old')],['v2p1','2026-12-25T14-51-45-v2p1-v2',load('Q','new')]].map(([n,d,v])=>({n,v,w:who(d)}));
+const S={};for(const r of runs)for(const i of M){const x=s(r.v[i.id]),w=r.w(i.id);const k=r.n+' '+w;(S[k]??=[0,0]);S[k][0]++;S[k][1]+=x===8;}
+console.log('good-by-both-graders by writer:',Object.entries(S).map(([k,[n,g]])=>`${k} ${g}/${n}`).join(' | '));
+console.log('id  g1  v2f2 | g1p1 v2p1  (0..8, writer)');for(const i of M){const c=runs.map(r=>[s(r.v[i.id]),r.w(i.id)]);if(c.some(x=>x[0]!==8))console.log(i.id,i.route.padEnd(4),c.map(x=>`${x[0]??'-'}${x[1]}`.padEnd(5)).join(' '))}
+const pair=(a,b)=>{let u=0,d=0;for(const i of M){const x=s(runs[a].v[i.id])??0,y=s(runs[b].v[i.id])??0;if(y>x)u++;if(y<x)d++}return `V2 better ${u}, worse ${d}`};console.log('last night:',pair(0,1),'| tonight:',pair(2,3),'| V1 night to night (noise):',pair(0,2).replace('V2','later'),'| V2:',pair(1,3).replace('V2','later'));

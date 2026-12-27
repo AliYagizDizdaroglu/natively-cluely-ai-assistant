@@ -1,0 +1,8 @@
+// one blind batch: 3.1-lite LOW, 3.5-lite MEDIUM/HIGH (tonight), 3.5-lite HIGH (10 Dec), Qwen4 (Q-r1). Same app filter for all. Same question = same part.
+import fs from 'node:fs';import crypto from 'node:crypto';import{loadAppChain}from'../../q4-1206/harness/lib/app-chain.mjs';
+const{post}=await loadAppChain();const src=JSON.parse(fs.readFileSync('../../night-1224/grade/pairs/Q1.json')),Q=JSON.parse(fs.readFileSync('../../q4-1206/harness/data/questions.json'));
+const P=6,items=Array.from({length:P},()=>[]),key={},n={};const add=async(arm,id,t,done)=>{const o=n[arm]??={ok:0,empty:0};const sp=done?t:(await post(t)).spoken;if(!sp?.trim()){o.empty++;return;}o.ok++;const[ro,i]=id.split(':'),q=Q[ro][i],pa=/F$/.test(i)?Q[ro][i.slice(0,-1)]:null;if(!q)throw new Error('question '+id);const k='K'+crypto.randomBytes(5).toString('hex');key[k]={arm,id};items[crypto.createHash('sha256').update('M'+id).digest()[0]%P].push({key:k,question:pa?`${q} [follow-up to: ${pa}]`:q,answer:sp});};
+for(const a of['low31','med35','high35'])for(const x of JSON.parse(fs.readFileSync(`out/${a}.json`)))if(x.text)await add(a,x.id,x.text);
+for(const x of JSON.parse(fs.readFileSync('../../night-1226/gemma/out/Q-r1.json')).reqs)if(x.id!=='warm'&&!x.err)await add('qwen4',x.id,x.text);
+const g=JSON.parse(fs.readFileSync('../../q4-1210/night/out/gem-r1.json'));for(const r of g.records??g)await add('high35dec',`${r.roster}:${r.id}`,r.spoken,true);
+items.forEach((a,i)=>{a.sort((x,y)=>x.key<y.key?-1:1);fs.writeFileSync(`grade/pairs/M${i+1}.json`,JSON.stringify({model:'blind',rubric:src.rubric,items:a},null,1));});fs.writeFileSync('grade/keyM.json',JSON.stringify(key));console.log(JSON.stringify(n),'parts',items.map(a=>a.length).join('/'));

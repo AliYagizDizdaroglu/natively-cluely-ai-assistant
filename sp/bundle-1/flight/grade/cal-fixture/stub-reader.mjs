@@ -1,0 +1,1 @@
+import fs from 'node:fs'; import path from 'node:path'; const run = process.argv[2]; process.stdout.write(fs.readFileSync(path.join(run, '..', 'reader.out.txt'), 'utf8')); process.exit(Number(fs.readFileSync(path.join(run, '..', 'reader.exit.txt'), 'utf8')));
