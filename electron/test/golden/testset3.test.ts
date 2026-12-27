@@ -180,14 +180,18 @@ const dispatch = (ms: number, q: string, action = 'answer') => `${at(ms)} [LOG] 
 const full = (ms: number, answer: string) => `${at(ms)} [LOG] [Answer] full: ${JSON.stringify(answer)}`;
 const turn = (ms: number, q: string, answer: string) => [dispatch(ms, q), full(ms + 1500, answer)];
 
-function writeRun(name: string, items: any[], lines: string[], extra: Record<string, string> = {}, root = path.join(priv, 'runs')) {
+function writeRun(name: string, items: any[], lines: string[], extra: Record<string, string | null> = {}, root = path.join(priv, 'runs')) {
     const dir = path.join(root, name);
     write(path.join(dir, 'interview60.timeline.json'), JSON.stringify({ startedAt: at(0), startedMs: T0, startDebug: 0, startDiag: 0, endedAt: at(120_000), items }));
     write(path.join(dir, 'natively_debug.log'), lines.join('\n') + '\n');
     write(path.join(dir, 'verbal-diag.log'), '');
     write(path.join(dir, 'interview60.answers.gemini-x.json'), JSON.stringify(Object.fromEntries(items.map((i) => [i.id,
         { id: i.id, model: 'gemini-x', question: i.q, spoken: `${i.private ? SECRET : DRAWN} arm`, q: i.q, ttft: 1, words: 2 }]))));
-    for (const [f, text] of Object.entries(extra)) write(path.join(dir, f), text);
+    // the harness always captures the prompts, so a run that shows the CV off has them; null = the file is missing
+    for (const [f, text] of Object.entries({ 'verbal-prompts.log': 'a system prompt\n', ...extra })) {
+        if (text === null) fs.rmSync(path.join(dir, f), { force: true });
+        else write(path.join(dir, f), text);
+    }
     return dir;
 }
 const publicItems = () => [pub('A04', BLOOM, 0), pub('A09', THREAD, 30)];
@@ -262,6 +266,21 @@ describe('a private item never reaches a tracked file', () => {
     it('a mode context seen only in the captured prompts counts as loaded', () => {
         const { record: md } = record(writeRun('2026-12-27T08-00-00-mode', publicItems(), [HEADER, ...publicTurns()], { 'verbal-prompts.log': '<reference_file name="x">' }));
         expect(md).not.toContain(DRAWN);
+    });
+
+    it.each([['missing', null], ['empty', '']])('a %s prompt log counts as loaded: no text in the record, no HTML report (P1)', (name, prompts) => {
+        const run = writeRun(`2026-12-27T08-00-00-prompts-${name}`, publicItems(), [HEADER, ...publicTurns()], { 'verbal-prompts.log': prompts });
+        expect(record(run).record).not.toContain(DRAWN);
+        const html = node(['interview60.report-html.mjs', run]);
+        expect(html.code, html.out).toBe(1);
+        expect(html.out).toContain('no HTML report');
+    });
+
+    it('only a known verdict word is printed, whatever a judge file holds (P2)', () => {
+        const judge = JSON.stringify({ items: { A04: { verdict: `${DRAWN} in the verdict` }, A09: { verdict: 'weak' } } });
+        const { record: md, index } = record(writeRun('2026-12-27T08-00-00-verdict', publicItems(), [HEADER, ON, ...publicTurns()], { 'interview60.judge.json': judge }));
+        expect(md + index).not.toContain(DRAWN);
+        expect(md).toContain('weak'); // known good: the judge file was read
     });
 
     // H2: the CV question replaces or extends a turn that was sent before the first CV clip; the log shows the CV off.

@@ -57,7 +57,8 @@ const sources = [beforeDirArg ? [path.resolve(beforeDirArg), path.resolve(before
 for (const [timelineDir, logDir] of sources) {
     const timeline = textOf(path.join(timelineDir, 'interview60.timeline.json'));
     const hasPrivate = !!timeline && JSON.parse(timeline).items.some((i) => i.private);
-    if (hasPrivate || cvMayBeLoaded(textOf(path.join(logDir, 'natively_debug.log')), textOf(path.join(logDir, 'verbal-prompts.log')))) {
+    const prompts = textOf(path.join(logDir, 'verbal-prompts.log'));   // always captured by the harness: missing or empty = unknown
+    if (hasPrivate || !prompts || cvMayBeLoaded(textOf(path.join(logDir, 'natively_debug.log')), prompts)) {
         console.error(`${logDir}: ${hasPrivate ? 'the run has private items' : 'the CV may have been loaded'}: no HTML report for it`);
         process.exit(1);
     }

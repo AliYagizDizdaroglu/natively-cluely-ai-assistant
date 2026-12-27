@@ -39,7 +39,7 @@ const RANK = { acceptable: 3, weak: 2, wrong: 1, error: 0 };
 function gradeOf(v) {
     if (!v) return null;
     const num = (x) => (typeof x === 'number' ? x : null);
-    return { correctness: num(v.correctness), on_topic: num(v.on_topic), delivery: num(v.delivery), verdict: v.verdict ?? 'error', reason: String(v.reason ?? '') };
+    return { correctness: num(v.correctness), on_topic: num(v.on_topic), delivery: num(v.delivery), verdict: Object.hasOwn(RANK, v.verdict) ? v.verdict : 'error', reason: String(v.reason ?? '') };
 }
 
 /**
@@ -108,7 +108,9 @@ export function collectPass(runDir) {
     const promptsPath = path.join(runDir, 'verbal-prompts.log');
     // All or nothing for a run with a private item: which turn's text ends up filed under which item is the pairing's
     // guess (a CV question can replace, extend or finish an earlier turn), and a guess is no guard.
-    const textLeftOut = timeline.items.some(isPrivate) || cvMayBeLoaded(dbg, fs.existsSync(promptsPath) ? fs.readFileSync(promptsPath, 'utf8') : '');
+    // the harness always captures the prompts, so a missing or empty log means unknown, not "no context"
+    const prompts = fs.existsSync(promptsPath) ? fs.readFileSync(promptsPath, 'utf8') : '';
+    const textLeftOut = timeline.items.some(isPrivate) || !prompts || cvMayBeLoaded(dbg, prompts);
     const hidden = (a) => ({ n: a.n, hidden: true, source: a.source, offsetS: a.offsetS, grade: a.grade && { verdict: a.grade.verdict } });
     const questions = timeline.items.map((it) => {
         const spokeEnd = it.playedAt + Math.round((it.clipSecs ?? 0) * 1000);
