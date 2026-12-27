@@ -17,7 +17,7 @@ export interface SttBackupOpts {
     onTakeover: (t: Takeover) => void;
     /** The line changed; null = Deepgram is back (or there is nothing to say). */
     onStatus: (s: BackupStatus | null) => void;
-    /** A voice stop got no message and none has come since, and Deepgram's late copy of it is no longer waited for. */
+    /** No message for 6 s after a voice stop or a socket's opening, or for 12 s after its latest one. */
     onMute?: () => void;
     now: () => number;
     setTimer: (fn: () => void, ms: number) => () => void;
@@ -31,6 +31,8 @@ const WAIT_CAP_MS = 12000;      // a text waiting for a final or a failure that 
 const UNANSWERED_AGE_MS = 2500; // a stop this old was covered by the unanswered one (3 s after the detector's edge)
 const LATE_FLUSH_MS = 10000;    // after a takeover, Deepgram's own late copy of the same words is dropped this long
 const AFTER_TAKEOVER_MS = 3000; // Deepgram's late finals of a taken utterance are dropped this long
+const MUTE_AFTER_MS = 6000;     // nothing since a stop or an opening: the silence watch's 3 s, then the late finals' 3 s
+const QUIET_AFTER_MS = 12000;   // nothing since a message: healthy gaps reach 1.7 s in speech, 9.5 s in quiet (17 flights, 2026-12-27)
 
 const WORD = /[\p{L}\p{N}']+/gu;
 const wordsOf = (t: string): string[] => t.toLowerCase().match(WORD) ?? [];
@@ -87,7 +89,7 @@ export class SttBackup {
         this.dropBacklog = () => (stt as { dropBacklog?: () => void }).dropBacklog?.();
         stt.on('socket', (s: { open: boolean }) => this.socket(s.open));
         stt.on('lost', () => { this.failed = true; this.down('socket-broke'); });
-        stt.on('alive', (a: { final?: boolean }) => { this.cancelMute?.(); if (a.final) this.answered(); });
+        stt.on('alive', (a: { final?: boolean }) => { this.armMute(QUIET_AFTER_MS); if (a.final) this.answered(); });
         stt.on('unanswered', () => this.unanswered());
         stt.on('silent', () => { this.down('silent'); this.health('reconnecting'); });
         stt.on('reconnecting', () => this.health('reconnecting'));
@@ -136,6 +138,7 @@ export class SttBackup {
         }
         if (!u || u.to !== null) return;
         u.to = at;
+        this.armMute();
         if (!u.broke && this.lastFinalAt > at) { u.replied = true; u.pending = null; this.answeredFrom = u.from; }
         this.expire(u, u.pending !== null ? WAIT_CAP_MS : u.held.length ? HELD_FOR_MS : FORGET_MS);
     }
@@ -214,6 +217,13 @@ export class SttBackup {
         this.failed = false;
         this.dg = 'ok';
         this.announce();
+        this.armMute();
+    }
+
+    /** While the socket is failed, 4 Live's words are delivered without it; its successor's opening arms again. */
+    private armMute(ms = MUTE_AFTER_MS): void {
+        this.cancelMute?.();
+        if (this.o.onMute) this.cancelMute = this.o.setTimer(() => { if (!this.failed) this.o.onMute!(); }, ms);
     }
 
     /** A final of Deepgram: every stopped utterance it still had whole is answered. */
@@ -231,8 +241,6 @@ export class SttBackup {
     /** One voice stop got no message: 4 Live's text stands in for what had stopped by then. Nothing else changes. */
     private unanswered(): void {
         const now = this.o.now();
-        this.cancelMute?.();
-        if (this.o.onMute) this.cancelMute = this.o.setTimer(this.o.onMute, AFTER_TAKEOVER_MS);
         for (const u of [...this.list]) {
             if (u.replied || u.taken || u.to === null || now - u.to < UNANSWERED_AGE_MS) continue;
             u.broke ??= 'silent';

@@ -972,6 +972,7 @@ describe('Version 2 in noise with a silent Deepgram socket', () => {
     type Live = { fire(e: string, a?: unknown): void };
     let lives: Live[] = [];
     let autoOpen = true;
+    let openAfter = 200;
     const path = require.resolve('@deepgram/sdk');
     const prior = require.cache[path];
     beforeAll(() => {
@@ -982,7 +983,7 @@ describe('Version 2 in noise with a silent Deepgram socket', () => {
                     const h: Record<string, ((a?: unknown) => void)[]> = {};
                     const live = { on: (e: string, cb: (a?: unknown) => void) => { (h[e] ??= []).push(cb); }, send() { }, keepAlive() { }, finalize() { }, requestClose() { }, disconnect() { }, getReadyState: () => 1, fire: (e: string, a?: unknown) => (h[e] ?? []).forEach((f) => f(a)) };
                     lives.push(live);
-                    if (autoOpen) setTimeout(() => live.fire('open'), 200);
+                    if (autoOpen) setTimeout(() => live.fire('open'), openAfter);
                     return live;
                 } } }),
                 LiveTranscriptionEvents: { Open: 'open', Close: 'close', Error: 'error', Transcript: 'Results' },
@@ -997,6 +998,7 @@ describe('Version 2 in noise with a silent Deepgram socket', () => {
     const boot = async (o: { v?: 1 | 2; muteResume?: boolean } = {}) => {
         lives = [];
         autoOpen = true;
+        openAfter = 200;
         const stt = new DeepgramStreamingSTT('k');
         stt.on('error', () => { });
         const a = app({ backup: true, stt, muteResume: o.muteResume });
@@ -1038,6 +1040,52 @@ describe('Version 2 in noise with a silent Deepgram socket', () => {
         expect(a.committed[1].replace).toBe(false);
     });
 
+    /** `gap` ms from the first call to the second; returns how long after its call the second answer went out. */
+    const second = async (a: Booted, gap: number) => {
+        await a.message(Q1); await a.wait(gap);
+        const called = Date.now();
+        await a.message(Q2); await a.wait(20_000);
+        return a.dispatchedAt[1] - called;
+    };
+
+    it('a question waiting when the voice is due back is not held by it', async () => {
+        for (const gap of [5650, 5800, 5990]) {
+            const a = await noisy();
+            expect(await second(a, gap)).toBeLessThan(1000);
+            expect(a.committed).toHaveLength(2);
+        }
+    });
+
+    it('a call that lands as the voice comes back: answered without waiting for another question', async () => {
+        for (const gap of [6000, 6010, 6019]) {
+            const a = await noisy();
+            await a.message(Q1); await a.wait(gap); await a.message(Q2); await a.wait(20_000);
+            expect(a.committed).toHaveLength(2);
+            await a.message(Q3); await a.wait(20_000);
+            expect(a.committed).toHaveLength(3);
+        }
+    });
+
+    it('a call while a slow, silent replacement socket connects: it and every later question are answered', async () => {
+        for (const gap of [10_100, 11_000]) {
+            const a = await noisy();
+            openAfter = 2000;
+            await a.message(Q1); await a.wait(gap);
+            expect(a.sockets()).toBe(2);
+            for (const q of [Q2, Q3, Q1 + ' Again.', Q2 + ' Again.']) { await a.message(q); await a.wait(40_000); }
+            expect(a.committed).toHaveLength(5);
+        }
+    });
+
+    it('the socket goes silent after it answered a question in noise: the later ones are still answered', async () => {
+        const a = await noisy();
+        await a.res(Q1, false); await a.wait(1000); await a.message(Q1); await a.wait(170); await a.res(Q1);
+        await a.wait(20_000);
+        for (const q of [Q2, Q3]) { await a.message(q); await a.wait(20_000); }
+        expect(a.texts()).toEqual([Q1, Q2, Q3]);
+        expect(a.sockets()).toBeGreaterThanOrEqual(2);
+    });
+
     it('4 Live calls twice for each question: still one answer each', async () => {
         const a = await noisy();
         for (const q of [Q1, Q2, Q3]) {
@@ -1049,11 +1097,14 @@ describe('Version 2 in noise with a silent Deepgram socket', () => {
         expect(a.texts()).toEqual([Q1, Q2, Q3]);
     });
 
+    /** A healthy socket between questions: an empty result, at the longest gap ever recorded (9.5 s, in quiet). */
+    const idle = async (a: Booted) => { for (let i = 0; i < 2; i++) { await a.wait(9500); await a.res(''); } await a.wait(1000); };
+
     /** The replaced socket hears the interviewer: interim words, the final, then 4 Live's words and its call. */
     const healthy = async (a: Booted, dg: string, heard4: string) => {
         await a.wait(1000); await a.res(dg, false); await a.wait(1000); await a.res(dg);
         await a.wait(800); await a.message(heard4); await a.wait(170); await a.res('');   // the Finalize of the assumed stop is answered
-        await a.wait(20_000);
+        await idle(a);
     };
 
     it('the replacement socket never opens: every later question is still answered', async () => {
@@ -1092,7 +1143,7 @@ describe('Version 2 in noise with a silent Deepgram socket', () => {
             vi.setSystemTime(1_000_000);
             const a = await boot({ muteResume });
             await a.voice(true); await a.wait(8000);
-            for (const q of [Q1, Q2, Q3]) { await a.res(q, false); await a.wait(1000); await a.message(q); await a.wait(170); await a.res(q); await a.wait(20_000); }
+            for (const q of [Q1, Q2, Q3]) { await a.res(q, false); await a.wait(1000); await a.message(q); await a.wait(170); await a.res(q); await idle(a); }
             return { texts: a.texts(), at: a.dispatchedAt.map((t) => t - 1_000_000), assumed: a.assumedStops(), takeovers: a.takeovers.length, sockets: a.sockets() };
         };
         const before = await run(false);

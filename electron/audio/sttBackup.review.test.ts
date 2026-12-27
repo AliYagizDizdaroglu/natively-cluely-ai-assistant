@@ -180,7 +180,7 @@ describe('meeting end forgets a failed socket', () => {
     });
 });
 
-describe('onMute: a stop left unanswered, and no message since', () => {
+describe('onMute: the socket has gone silent', () => {
     const mute = () => {
         let n = 0;
         const stt = new (require('node:events').EventEmitter)();
@@ -192,26 +192,52 @@ describe('onMute: a stop left unanswered, and no message since', () => {
         return { b, stt, n: () => n };
     };
 
-    it('fires 3 s after, once, and not before', () => {
-        const m = mute();
-        m.stt.emit('unanswered');
-        vi.advanceTimersByTime(2999);
+    /** One stretch of voice and its stop. */
+    const stop = (m: ReturnType<typeof mute>) => { m.b.voice(true, Date.now()); m.b.voice(false, Date.now()); };
+    /** Fires `ms` from now: once, and not before. */
+    const firesAt = (m: ReturnType<typeof mute>, ms: number) => {
+        vi.advanceTimersByTime(ms - 1);
         expect(m.n()).toBe(0);
-        vi.advanceTimersByTime(20_000);
+        vi.advanceTimersByTime(30_000);
         expect(m.n()).toBe(1);
+    };
+
+    it('6 s after a voice stop, once, and not before', () => {
+        const m = mute();
+        stop(m);
+        firesAt(m, 6000);
     });
 
-    for (const [name, stop] of [
-        ['any message of the socket, an interim too', (m: ReturnType<typeof mute>) => m.stt.emit('alive', { final: false })],
-        ['the meeting\'s end', (m: ReturnType<typeof mute>) => m.b.reset()],
-    ] as const) {
-        it(`does not fire after ${name}`, () => {
-            const m = mute();
-            m.stt.emit('unanswered');
-            vi.advanceTimersByTime(2000);
-            stop(m);
-            vi.advanceTimersByTime(20_000);
-            expect(m.n()).toBe(0);
-        });
-    }
+    it('6 s after a socket opens', () => {
+        const m = mute();
+        m.stt.emit('socket', { open: true });
+        firesAt(m, 6000);
+    });
+
+    it('12 s after its latest message, an interim too', () => {
+        const m = mute();
+        stop(m);
+        vi.advanceTimersByTime(2000);
+        m.stt.emit('alive', { final: false });
+        firesAt(m, 12_000);
+    });
+
+    it('not while the socket is failed; its successor arms again', () => {
+        const m = mute();
+        stop(m);
+        m.stt.emit('lost');
+        vi.advanceTimersByTime(30_000);
+        expect(m.n()).toBe(0);
+        m.stt.emit('socket', { open: true });
+        firesAt(m, 6000);
+    });
+
+    it('not after the meeting\'s end', () => {
+        const m = mute();
+        stop(m);
+        vi.advanceTimersByTime(2000);
+        m.b.reset();
+        vi.advanceTimersByTime(30_000);
+        expect(m.n()).toBe(0);
+    });
 });

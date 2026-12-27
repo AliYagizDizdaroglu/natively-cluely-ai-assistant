@@ -344,7 +344,8 @@ export function createSpotter(deps: SpotterDeps): Spotter {
     /** Does everything that is due, then arms the timer for the next. Safe to re-enter: state changes before each call out. */
     const pump = (): void => {
         const now = deps.now();
-        if (assumed?.mute && over(assumed, now)) resume(now);
+        // Words already waiting in a new turn: the voice would hold them, so it comes back after that turn's dispatch.
+        if (assumed?.mute && over(assumed, now) && currentTurn()?.dispatchedAt !== null) resume(now);
         const life = (k: Kept): number => (k.assumed ? ASSUMED_OPEN_MS : KEEP_CALL_MS);
         for (const k of kept.filter((x) => now - x.at >= life(x))) callLine('question', k.key, null, k.stop === null ? null : k.at - k.stop, 'no', 'expired');
         kept = kept.filter((x) => now - x.at < life(x));
