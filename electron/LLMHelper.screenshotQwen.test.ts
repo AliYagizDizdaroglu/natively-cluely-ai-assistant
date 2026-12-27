@@ -22,15 +22,18 @@ vi.mock('./llm/llamaServer', async (orig) => ({
     llamaSeesImages: () => srv.sees,
     checkLlamaFrozen: vi.fn(async () => undefined),
 }));
+vi.mock('./llm/promptCapture', async (orig) => ({ ...(await orig<any>()), captureArchivePrompt: vi.fn() }));
 
 import { LLMHelper, SCREENSHOT_CHAIN_MODEL, QWEN_SCREENSHOT_START_MS } from './LLMHelper';
 import { llamaChatStream } from './llm/llamaLocal';
-import { checkLlamaFrozen } from './llm/llamaServer';
+import { checkLlamaFrozen, llamaFixedContextChars } from './llm/llamaServer';
+import { captureArchivePrompt } from './llm/promptCapture';
 
 const FRONT = 'gemini-3.5-flash-lite', MID = 'gemini-3.1-flash-lite', LAST = 'gemma-4-31b-it', QWEN = 'qwen-local';
 const enc = new TextEncoder();
 const data = (o: unknown) => `data: ${JSON.stringify(o)}\n\n`;
 const delta = (content: string) => data({ choices: [{ index: 0, delta: { content } }] });
+const final = (finish_reason: string) => data({ choices: [{ index: 0, delta: {}, finish_reason }], timings: { prompt_n: 1500, prompt_ms: 900, predicted_n: 1024, predicted_ms: 16000 } });
 
 // The fake llama-server: /tokenize answers `tokens`; /v1/chat/completions gives a body the test pushes into (or `auto` answers at once).
 let tokens: number, chats: Array<{ body: any; signal: AbortSignal; push: (s: string) => void; end: () => void }>, tokenized: string[];
@@ -196,7 +199,7 @@ describe('order: 3.5-lite, 3.1-lite, Qwen4, Gemma', () => {
 
 describe('when Qwen4 cannot: as today, with one line saying why', () => {
     const cases: Array<[string, () => void, string]> = [
-        ['server not ready', () => { srv.state = 'loading'; }, 'llama-loading'],
+        ['server given up on', () => { srv.state = 'unavailable'; }, 'llama-unavailable'],
         ['server without the reader', () => { srv.sees = false; }, 'no-reader'],
         ['local llama off', () => { process.env.NATIVELY_LOCAL_LLAMA = '0'; }, 'backup-ollama'],
         ['prompt too long', () => { tokens = 6200; }, 'prompt-too-long total=7120 imageTok=920 limit=7104'],
@@ -227,7 +230,7 @@ describe('when Qwen4 cannot: as today, with one line saying why', () => {
         expect((await drain(run())).join('')).toContain(`${LAST}-answer`);
         expect(chats).toHaveLength(1);
         expect(chats[0].signal.aborted).toBe(false);
-        expect(qlines()).toEqual(['skipped reason=busy-spoken']);
+        expect(qlines()).toEqual(['waiting reason=busy-spoken', 'aborted reason=lost to=Gemma 4']);
         chats[0].push(delta('s')); chats[0].end();
         await first; await spoken.next();
     });
@@ -241,7 +244,7 @@ describe('when Qwen4 cannot: as today, with one line saying why', () => {
         const first = spoken.next();
         expect(chats[0].signal.aborted).toBe(true);
         expect((await p).join('')).toContain(`${LAST}-answer`);
-        expect(qlines().slice(1)).toEqual(['aborted reason=spoken-answer']);
+        expect(qlines().slice(1)).toEqual(['aborted reason=spoken-answer', 'waiting reason=busy-spoken', 'aborted reason=lost to=Gemma 4']);
         await until(() => chats.length === 2);
         chats[1].push(delta('s')); chats[1].end();
         await first; await spoken.next();
@@ -271,34 +274,122 @@ describe('when Qwen4 cannot: as today, with one line saying why', () => {
     });
 });
 
-describe('declined at 8 s: asked once more when both Flash Lites have failed', () => {
-    it('not ready at 8 s, ready when Flash has failed: Qwen4 answers', async () => {
+// review F3: a Qwen4 that is not free yet keeps the request waiting, beside whatever else is still trying
+describe('Qwen4 loading or busy: the request waits and is sent when it is free', () => {
+    const START = 'start reason=no-first-word images=1 promptTok=100 imageTok=920 at Nms';
+    const gemmaHangs = () => google({ [FRONT]: 'hang', [MID]: 'hang', [LAST]: 'hang' });
+
+    it('ready at 8.5 s with Google silent: sent by 9 s', async () => {
         fake();
         srv.state = 'loading';
-        google({ [FRONT]: 'hang', [MID]: 'error' });
+        gemmaHangs();
         const p = drain(run());
         await until(() => asked().length === 1);
         await vi.advanceTimersByTimeAsync(8_000);
         await until(() => qlines().length === 1);
+        await vi.advanceTimersByTimeAsync(400);
         srv.state = 'ready';
-        await vi.advanceTimersByTimeAsync(7_000);
+        await vi.advanceTimersByTimeAsync(600);
         expect((await p)[0]).toBe(label(QWEN));
-        expect(asked()).toEqual([FRONT, MID]);
-        expect(chats).toHaveLength(1);
-        expect(qlines().slice(0, 2)).toEqual(['skipped reason=llama-loading', 'start reason=both-failed images=1 promptTok=100 imageTok=920 at Nms']);
+        expect(qlines()).toEqual(['waiting reason=llama-loading', START, 'won at Nms google=aborted']);
     });
 
-    it('still not ready: a second skip line, then Gemma', async () => {
+    it('busy at 8 s: sent once the spoken answer has ended', async () => {
+        auto = 'manual';
+        const spoken = llamaChatStream({ systemInstruction: 's', userMessage: 'u' });
+        const first = spoken.next();
+        await until(() => chats.length === 1);
         fake();
-        srv.state = 'loading';
-        google({ [FRONT]: 'hang', [MID]: 'error' });
+        gemmaHangs();
+        const p = drain(run());
+        await until(() => asked().length === 1);
+        await vi.advanceTimersByTimeAsync(9_000);
+        expect(chats).toHaveLength(1);
+        chats[0].push(delta('s')); chats[0].end();
+        await first; await spoken.next();
+        auto = 'ok';
+        await vi.advanceTimersByTimeAsync(500);
+        expect((await p)[0]).toBe(label(QWEN));
+        expect(qlines()[0]).toBe('waiting reason=busy-spoken');
+    });
+
+    it('stopped before its first word by a spoken question: sent again afterwards', async () => {
+        fake();
+        gemmaHangs();
+        auto = 'manual';
         const p = drain(run());
         await until(() => asked().length === 1);
         await vi.advanceTimersByTimeAsync(8_000);
-        await until(() => qlines().length === 1);
-        await vi.advanceTimersByTimeAsync(7_000);
-        expect((await p).join('')).toContain(`${LAST}-answer`);
-        expect(qlines()).toEqual(['skipped reason=llama-loading', 'skipped reason=llama-loading']);
+        await until(() => chats.length === 1);
+        const spoken = llamaChatStream({ systemInstruction: 's', userMessage: 'u' });
+        const first = spoken.next();
+        await until(() => chats.length === 2);
+        chats[1].push(delta('s')); chats[1].end();
+        await first; await spoken.next();
+        auto = 'ok';
+        await vi.advanceTimersByTimeAsync(500);
+        expect((await p)[0]).toBe(label(QWEN));
+        expect(chats).toHaveLength(3);
+    });
+
+    it('both Flash Lites failed while it loads: Gemma is not held back, and Qwen4 still wins if it is first', async () => {
+        fake();
+        srv.state = 'loading';
+        google({ [FRONT]: 'error', [MID]: 'error', [LAST]: 'hang' });
+        const p = drain(run());
+        await until(() => asked().length === 3);
+        expect(chats).toHaveLength(0);
+        srv.state = 'ready';
+        await vi.advanceTimersByTimeAsync(500);
+        expect((await p)[0]).toBe(label(QWEN));
+        expect(signals[LAST].aborted).toBe(true);
+    });
+
+    it('Gemma writes first: the waiting request is withdrawn and never sent', async () => {
+        fake();
+        srv.state = 'loading';
+        google({ [FRONT]: 'error', [MID]: 'error' });
+        expect((await drain(run())).join('')).toContain(`${LAST}-answer`);
+        srv.state = 'ready';
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(chats).toHaveLength(0);
+        expect(qlines()).toEqual(['waiting reason=llama-loading', 'aborted reason=lost to=Gemma 4']);
+    });
+
+    it('a Flash word on screen: not sent afterwards; a closed question: not sent afterwards', async () => {
+        fake();
+        srv.state = 'loading';
+        let release!: () => void;
+        generateContentStream.mockImplementation(async (m: any) => (async function* () { await new Promise<void>((r) => { release = r; }); yield { text: () => `${m.model}-answer` }; })());
+        const p = drain(run());
+        await until(() => asked().length === 1);
+        await vi.advanceTimersByTimeAsync(8_000);
+        release();
+        await p;
+        const ctl = new AbortController();
+        const closed = drain(run(ctl.signal));
+        await until(() => asked().length === 2);
+        await vi.advanceTimersByTimeAsync(8_000);
+        ctl.abort();
+        await closed;
+        srv.state = 'ready';
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(chats).toHaveLength(0);
+    });
+
+    it('never free: given up 30 s after the question, and Gemma\'s own failure is what is reported', async () => {
+        fake();
+        srv.state = 'loading';
+        google({ [FRONT]: 'error', [MID]: 'error', [LAST]: 'error' });
+        let failed: unknown;
+        const p = drain(run()).catch((e) => { failed = e; });
+        await until(() => asked().length === 3);
+        await vi.advanceTimersByTimeAsync(29_000);
+        expect(failed).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1_500);
+        await p;
+        expect(String((failed as Error).message)).toContain('screenshot chain');
+        expect(qlines().at(-1)).toBe('skipped reason=gave-up-waiting (llama-loading)');
     });
 
     it('a request that was sent and failed is not repeated', async () => {
@@ -312,6 +403,53 @@ describe('declined at 8 s: asked once more when both Flash Lites have failed', (
         await vi.advanceTimersByTimeAsync(7_000);
         expect((await p).join('')).toContain(`${LAST}-answer`);
         expect(chats).toHaveLength(1);
+    });
+});
+
+// review F4
+describe('how a picture answer ended', () => {
+    it('logs the server\'s counts, and says when the token cap cut it', async () => {
+        google({ [FRONT]: 'error', [MID]: 'error' });
+        for (const [finish, tail] of [['stop', ''], ['length', ' cut=token-cap']] as const) {
+            logs.length = 0; auto = 'manual'; chats.length = 0;
+            const p = drain(run());
+            await until(() => chats.length === 1);
+            chats[0].push(delta('one') + final(finish)); chats[0].end();
+            expect(await p).toEqual([label(QWEN), 'one']);
+            expect(logs.find((l) => l.includes('screenshot qwen: done'))).toContain(`done promptTok=1500 promptMs=900 evalTok=1024 evalMs=16000 doneReason=${finish}${tail}`);
+        }
+    });
+    it('the request is recorded in the interview archive like the other legs', async () => {
+        google({ [FRONT]: 'error', [MID]: 'error' });
+        await drain(run());
+        expect(vi.mocked(captureArchivePrompt).mock.calls.map((c) => [c[0].leg, c[0].user, c[1]]).at(-1)).toEqual(['qwen-llama', QUESTION, [img]]);
+    });
+});
+
+describe('the fixed context the server is told about', () => {
+    it('notes, the active mode\'s block and a CV allowance in knowledge mode', () => {
+        const helper = new LLMHelper('fake-gemini-key');
+        const mode = vi.spyOn(helper as any, 'activeModeBlockChars').mockReturnValue(0);   // the mode store needs the database
+        const base = helper.spokenFixedContextChars();
+        mode.mockReturnValue(700);
+        expect(helper.spokenFixedContextChars() - base).toBe(700);
+        mode.mockReturnValue(0);
+        helper.setCustomNotes('x'.repeat(1000));
+        expect(helper.spokenFixedContextChars() - base).toBeGreaterThanOrEqual(1000);
+        const notes = helper.spokenFixedContextChars();
+        helper.setKnowledgeOrchestrator({ isKnowledgeMode: () => true } as any);
+        expect(helper.spokenFixedContextChars() - notes).toBe(5000);
+        expect(llamaFixedContextChars()).toBe(helper.spokenFixedContextChars());
+    });
+});
+
+// review F5
+describe('a typo in the switch', () => {
+    it('screenshots are still answered, with Qwen4 in the chain', async () => {
+        process.env.NATIVELY_QWEN_SCREENSHOT = 'offf';
+        process.env.NATIVELY_LOCAL_LLAMA = '1';
+        google({ [FRONT]: 'error', [MID]: 'error' });
+        expect((await drain(run()))[0]).toBe(label(QWEN));
     });
 });
 
@@ -341,7 +479,7 @@ describe('a server that misbehaves', () => {
 
     it('a Qwen4 that had declined gets no abort line when Flash answers or the question closes', async () => {
         fake();
-        srv.state = 'loading';
+        srv.sees = false;
         google({ [FRONT]: 'hang' });
         const ctl = new AbortController();
         const p = drain(run(ctl.signal));
@@ -350,7 +488,7 @@ describe('a server that misbehaves', () => {
         await until(() => qlines().length === 1);
         ctl.abort();
         await p;
-        expect(qlines()).toEqual(['skipped reason=llama-loading']);
+        expect(qlines()).toEqual(['skipped reason=no-reader']);
     });
 });
 

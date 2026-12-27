@@ -1,6 +1,6 @@
 import { QWEN_FIRST_TOKEN_MS, QWEN_TOTAL_MS } from './qwenFallback';
 import { QwenDeadlineError, QwenTotalTimeoutError, type QwenDoneInfo } from './qwenLocal';
-import { LLAMA_DEFAULT_PORT, LLAMA_SAMPLING, checkLlamaFrozen } from './llamaServer';
+import { LLAMA_DEFAULT_PORT, LLAMA_SAMPLING, checkLlamaFrozen, noteLlamaPromptTooLong } from './llamaServer';
 import { CUE_RULE } from './prompts';
 
 export { LLAMA_DEFAULT_PORT, LLAMA_SAMPLING };   // defined in llamaServer.ts (a leaf module): the leg, the warm-up and the server must agree on them
@@ -160,7 +160,14 @@ export async function* llamaChatStream(a: LlamaChatArgs): AsyncGenerator<string,
                     : a.userMessage }],
             }),
         });
-        if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok || !res.body) {
+            // Over the context the server refuses; nothing is ever cut to fit. A SPOKEN refusal under the halved context reloads the server.
+            if (res.status === 400 && /exceed_context_size|context size/i.test(await res.text().catch(() => ''))) {
+                if (!images) noteLlamaPromptTooLong();
+                throw new Error('prompt too long for the server\'s context (HTTP 400)');
+            }
+            throw new Error(`HTTP ${res.status}`);
+        }
         const reader = res.body.getReader(), dec = new TextDecoder();
         let buf = '';
         let reasoningChars = 0, finish: string | undefined, timings: { prompt_n?: number; prompt_ms?: number; predicted_n?: number; predicted_ms?: number } | undefined;

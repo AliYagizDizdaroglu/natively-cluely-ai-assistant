@@ -19,7 +19,8 @@ vi.mock('./llamaServer', async (orig) => {
 import { checkLlamaFrozen, startLlama, setLlamaCrashHandler, llamaState, resetLlamaForTest } from './llamaServer';
 import { llamaChatStream } from './llamaLocal';
 import { QwenDeadlineError } from './qwenLocal';
-import { qwenMeetingStart, qwenMeetingEnd, backupBackend, setBackupForTest, LLAMA_RESTART_DELAY_MS } from './qwenFallback';
+import { qwenMeetingStart, qwenMeetingEnd, backupBackend, setBackupForTest } from './qwenFallback';
+import { LLAMA_MEMORY_WAIT_MS } from './llamaServer';
 import { captureConsole } from './hedgeTestKit';
 
 const ENV = { NATIVELY_QWEN_FALLBACK: '1', NATIVELY_LOCAL_LLAMA: '1' } as NodeJS.ProcessEnv;
@@ -64,7 +65,7 @@ describe('meeting scope: a frozen server', () => {
         await vi.advanceTimersByTimeAsync(500);
         await check;
         expect(killed).toEqual([100]);
-        await vi.advanceTimersByTimeAsync(LLAMA_RESTART_DELAY_MS);
+        await vi.advanceTimersByTimeAsync(LLAMA_MEMORY_WAIT_MS);
         expect(llamaState()).toBe('ready');
         expect(backupBackend(ENV)).toBe('llama');
         expect(spawned).toEqual([100, 101]);
@@ -77,7 +78,7 @@ describe('meeting scope: a frozen server', () => {
         await vi.advanceTimersByTimeAsync(500);
         await check;
         await qwenMeetingEnd(ENV);
-        await vi.advanceTimersByTimeAsync(LLAMA_RESTART_DELAY_MS);
+        await vi.advanceTimersByTimeAsync(LLAMA_MEMORY_WAIT_MS);
         expect(spawned).toEqual([100]);
         expect(llamaState()).toBe('off');
     });
@@ -90,21 +91,21 @@ describe('the one restart is used up', () => {
     async function restarted() {
         await qwenMeetingStart(ENV);
         await freeze();
-        await vi.advanceTimersByTimeAsync(LLAMA_RESTART_DELAY_MS);
+        await vi.advanceTimersByTimeAsync(LLAMA_MEMORY_WAIT_MS);
         expect(llamaState()).toBe('ready');
         cons.lines.length = 0;
     }
     it('a second freeze: one NONE line with the reason, no restart', async () => {
         await restarted();
         await freeze();
-        await vi.advanceTimersByTimeAsync(LLAMA_RESTART_DELAY_MS);
+        await vi.advanceTimersByTimeAsync(LLAMA_MEMORY_WAIT_MS);
         expect(backupLines()).toEqual([NONE(FROZEN)]);
         expect(spawned).toEqual([100, 101]);
     });
     it('a crash after the restart: the same line', async () => {
         await restarted();
         children[1].emit('exit', 1, null);
-        await vi.advanceTimersByTimeAsync(LLAMA_RESTART_DELAY_MS);
+        await vi.advanceTimersByTimeAsync(LLAMA_MEMORY_WAIT_MS);
         expect(backupLines()).toEqual([NONE('exited code=1')]);
         expect(spawned).toEqual([100, 101]);
     });
