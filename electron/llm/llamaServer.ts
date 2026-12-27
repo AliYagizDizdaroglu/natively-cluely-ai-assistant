@@ -58,6 +58,8 @@ export const LLAMA_VRAM_MB = 13_900;
  */
 export const LLAMA_VISION_CTX = 8192;
 export const LLAMA_VRAM_READER_MB = 15_200;
+/** Before the start without the reader: a killed server's graphics memory was back within 8.1 s and 9.5 s (tol.mjs, 2026-12-22). */
+export const LLAMA_READER_RETRY_MS = 10_000;
 
 /**
  * q4-default: unset, empty or '1' is on; exactly '0' is off; anything else is refused (a typo must not fly silently, on or off). Also off
@@ -403,7 +405,20 @@ export function startLlama(env: NodeJS.ProcessEnv = process.env, partial?: Parti
     setState('loading');
     const myGen = gen, waitPrev = prevRun;   // waitPrev is read NOW: a later stop may set prevRun to this very run
     const mine = starting = (async () => {
-        try { await startupCleanup; await stopping; await waitPrev; if (gen !== myGen) return; await runStart(env, d, myGen); } catch (e) { setState('down'); d.log(`start failed ${errMsg(e)}`); }
+        const attempt = async (e2: NodeJS.ProcessEnv) => { try { await runStart(e2, d, myGen); } catch (e) { setState('down'); d.log(`start failed ${errMsg(e)}`); } };
+        try {
+            await startupCleanup; await stopping; await waitPrev; if (gen !== myGen) return;
+            await attempt(env);
+            // The spoken backup is never lost to the picture reader: a server that did not load with it is started once more without it.
+            const s = session;
+            if (gen !== myGen || state !== 'down' || !s?.reader) return;
+            d.log(`screenshot reader dropped: the load failed (${why}); starting once more without it`);
+            forgetPids(s);   // the dead server's pids may be reused: a stop during the wait must not kill them
+            setState('loading');
+            await d.sleep(LLAMA_READER_RETRY_MS, s.ctl.signal);   // rejects on a stop
+            if (gen !== myGen) return;
+            await attempt({ ...env, [QWEN_SCREENSHOT_ENV]: '0' });
+        } catch (e) { if (gen === myGen) { setState('down'); d.log(`start failed ${errMsg(e)}`); } }
     })();
     return mine.finally(() => { if (starting === mine) starting = null; });
 }

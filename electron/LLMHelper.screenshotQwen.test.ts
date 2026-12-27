@@ -247,19 +247,22 @@ describe('when Qwen4 cannot: as today, with one line saying why', () => {
         await first; await spoken.next();
     });
 
-    it('a spoken answer cuts a screen answer already writing: the words stay, no other model writes over them', async () => {
+    it('a screen answer already on screen is cut only after 8 s: the text stays and the last line says cut short', async () => {
         google({ [FRONT]: 'error', [MID]: 'error' });
         auto = 'manual';
         const out: string[] = [];
         const p = drain(run(), out);
-        const failed = expect(p).rejects.toThrow(/spoken answer/);
         await until(() => chats.length === 1);
         chats[0].push(delta('one'));
         await until(() => out.length === 2);
+        fake();
         const spoken = llamaChatStream({ systemInstruction: 's', userMessage: 'u' });
         const first = spoken.next();
-        await failed;
-        expect(out).toEqual([label(QWEN), 'one']);
+        await vi.advanceTimersByTimeAsync(7_999);
+        expect(chats[0].signal.aborted).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        await p;   // ends normally: no error reaches the screen's "failed" line
+        expect(out).toEqual([label(QWEN), 'one', '\n\n[Cut short: the local model was needed for a spoken question]']);
         expect(asked()).toEqual([FRONT, MID]);
         expect(qlines().slice(2)).toEqual(['aborted reason=spoken-answer']);
         await until(() => chats.length === 2);
