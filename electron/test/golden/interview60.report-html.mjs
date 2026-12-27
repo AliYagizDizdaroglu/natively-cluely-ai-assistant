@@ -49,6 +49,14 @@ const RUNS_DIR = path.join(HERE, 'interview60.runs');
 const exists = (f) => fs.existsSync(f);
 
 const [beforeDirArg, afterDirArg] = process.argv.slice(2);
+// This page is in the public repo and prints questions and heard text throughout: it is not written for a run with private items.
+for (const dir of [beforeDirArg ?? HERE, afterDirArg]) {
+    const file = dir && path.join(path.resolve(dir), 'interview60.timeline.json');
+    if (file && exists(file) && JSON.parse(fs.readFileSync(file, 'utf8')).items.some((i) => i.private)) {
+        console.error(`${file} has private items: no HTML report for it`);
+        process.exit(1);
+    }
+}
 const before = beforeDirArg
     ? computeRun(path.resolve(beforeDirArg))
     : computeRunFromFiles({
