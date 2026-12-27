@@ -1,5 +1,5 @@
 import { QWEN_SHADOW_DEFAULT_MODEL, OLLAMA_CHAT, OPTIONS } from './qwenShadow';
-import { localLlamaEnabled, startLlama, stopLlama, killLlamaSync, llamaState, llamaWhy, meetingResourcesLine, setLlamaCrashHandler } from './llamaServer';
+import { localLlamaEnabled, startLlama, stopLlama, killLlamaSync, llamaState, llamaWhy, meetingResourcesLine, setLlamaCrashHandler, llamaSeesImages, QWEN_SCREENSHOT_ENV } from './llamaServer';
 
 /**
  * The local-Qwen fallback leg (NATIVELY_QWEN_FALLBACK): flag, constants, the once-per-answer allowance, and the startup description.
@@ -274,13 +274,17 @@ function backupSettled(line: string): void {
 
 /** Wait before the one mid-meeting restart. In tol.mjs (2026-12-22) VRAM was back to baseline within 8.1 s and 9.5 s of a kill; shorter is unmeasured. */
 export const LLAMA_RESTART_DELAY_MS = 8_000;
-/** The one restart. The handler it registers again only logs: that, plus the handler being one-shot, IS the limit of one. */
-async function restartLlama(env: NodeJS.ProcessEnv, gen: number): Promise<void> {
+/**
+ * The one restart. The handler it registers again only logs: that, plus the handler being one-shot, IS the limit of one. A server that
+ * ran with the picture reader comes back without it, for the rest of the meeting: the reader may be what killed it, and a second crash
+ * would leave no backup at all.
+ */
+async function restartLlama(env: NodeJS.ProcessEnv, gen: number, hadReader: boolean): Promise<void> {
     const why = llamaWhy();
-    console.warn(`[LLMHelper] local backup: DOWN (llama ${why}); restarting in ${LLAMA_RESTART_DELAY_MS}ms`);
+    console.warn(`[LLMHelper] local backup: DOWN (llama ${why}); restarting in ${LLAMA_RESTART_DELAY_MS}ms${hadReader ? ' without the picture reader' : ''}`);
     await new Promise<void>((r) => setTimeout(r, LLAMA_RESTART_DELAY_MS));
     if (gen !== meetingGen) return;
-    await startLlama(env);
+    await startLlama(hadReader ? { ...env, [QWEN_SCREENSHOT_ENV]: '0' } : env);
     if (gen !== meetingGen) return;
     if (llamaState() === 'ready') setLlamaCrashHandler(() => { console.warn(`[LLMHelper] local backup: NONE (llama ${llamaWhy()}; the one restart is used)`); });
     backupSettled(llamaState() === 'ready' ? `llama (restarted after ${why})` : `NONE (llama restart failed: ${llamaWhy()})`);
@@ -298,7 +302,8 @@ async function chooseBackup(env: NodeJS.ProcessEnv, fetchImpl: typeof fetch | un
     const st = llamaState();
     if (st === 'ready') {
         backend = 'llama'; backupSettled('llama');
-        setLlamaCrashHandler(() => { void restartLlama(env, gen); });
+        const hadReader = llamaSeesImages();   // asked while it is ready: a dead server says no
+        setLlamaCrashHandler(() => { void restartLlama(env, gen, hadReader); });
         return;
     }
     if (st !== 'unavailable' && st !== 'down') return;   // loading/warming/off cannot follow a settled start; leave the backend as it is
