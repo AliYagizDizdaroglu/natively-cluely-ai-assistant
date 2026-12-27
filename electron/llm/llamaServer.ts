@@ -73,16 +73,34 @@ export function localLlamaEnabled(env: NodeJS.ProcessEnv = process.env): boolean
     return env[QWEN_FALLBACK_FLAG_ENV]?.trim() !== '0';
 }
 
-/** Unset, empty or '1' is on; exactly '0' is off; anything else is refused. Read per call. */
+/**
+ * Unset, empty or '1' is on; exactly '0' is off. Anything else counts as on (the default), with one warning line: unlike the other
+ * switches it is read on the screenshot path, and a typo must never stop screenshot answers (review 27 Dec). Read per call.
+ */
 export function qwenScreenshotEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
     const raw = env[QWEN_SCREENSHOT_ENV]?.trim();
     if (raw === '0') return false;
-    if (raw && raw !== '1') throw new Error(`${QWEN_SCREENSHOT_ENV}="${raw}" is not "1"/unset (on) or "0" (off); a typo must not fly silently on or off`);
+    if (raw && raw !== '1' && raw !== warnedSwitch) {
+        warnedSwitch = raw;
+        console.warn(`[LLMHelper] ${QWEN_SCREENSHOT_ENV}="${raw}" is not "1" or "0"; counted as on`);
+    }
     return true;
 }
+let warnedSwitch = '';
 
-/** The picture reader of the default model (llama.cpp --mmproj), on the graphics card. */
-export const llamaReaderPath = (home: string = os.homedir()): string => path.join(home, 'natively-models', 'dl-1227v', 'mmproj-Qwen4-35B-A3B-BF16.gguf');
+/** The picture reader of the default model (llama.cpp --mmproj), beside the model's own files. sha256 93d26db1...3d69a. */
+export const llamaReaderPath = (home: string = os.homedir()): string => path.join(home, 'natively-models', 'dl-1207gsq', 'mmproj-Qwen4-35B-A3B-BF16.gguf');
+
+/**
+ * The most that notes, the active mode's block and the CV may add to a spoken prompt, in characters, for the halved context to be safe.
+ * From 7,104 prompt tokens (8,192 - 1,024 answer - 64 template) at 4 characters a token (measured 4.34), less the spoken system prompt
+ * (13,756 characters) and 5,000 for the turn (question, transcript, earlier answers).
+ */
+export const LLAMA_READER_FIXED_CHARS = 9_600;
+let fixedContext: () => number = () => 0;
+/** LLMHelper says how large that fixed part is right now. */
+export const setLlamaFixedContext = (size: () => number): void => { fixedContext = size; };
+export const llamaFixedContextChars = (): number => fixedContext();
 
 export interface LlamaConfig { exe: string; model: string; port: number; pidFile: string; logFile: string }
 
@@ -288,8 +306,15 @@ export const llamaSeesImages = (): boolean => state === 'ready' && !!session?.re
 /** Called once when a READY server exits by itself or is killed as frozen (not on a stop or quit, nor during the load or warm-up). qwenFallback sets it per meeting. */
 let onCrash: (() => void) | null = null;
 export const setLlamaCrashHandler = (cb: () => void): void => { onCrash = cb; };
+/** Called once when a READY server with the picture reader refuses a spoken prompt for its length. qwenFallback reloads it without. */
+let onTooLong: (() => void) | null = null;
+export const setLlamaTooLongHandler = (cb: () => void): void => { onTooLong = cb; };
+export function noteLlamaPromptTooLong(): void {
+    if (state !== 'ready' || !session?.reader) return;
+    const cb = onTooLong; onTooLong = null; cb?.();
+}
 /** Test hook: the module state. */
-export function resetLlamaForTest(): void { why = ''; state = 'off'; session = null; starting = null; startupCleanup = null; stopping = null; prevRun = null; onCrash = null; }
+export function resetLlamaForTest(): void { why = ''; state = 'off'; session = null; starting = null; startupCleanup = null; stopping = null; prevRun = null; onCrash = null; onTooLong = null; }
 
 const merge = (partial?: Partial<LlamaDeps>): LlamaDeps => ({ ...defaultLlamaDeps(), ...partial });
 const errMsg = (e: unknown) => String((e as Error)?.message ?? e).slice(0, 160);
@@ -444,7 +469,12 @@ async function runStart(env: NodeJS.ProcessEnv, d: LlamaDeps, myGen: number): Pr
         const file = llamaReaderPath(d.home);
         if (!d.fs.existsSync(file)) d.log('screenshot reader skipped reason=missing reader file');
         else if (r.vramFreeMB < LLAMA_VRAM_READER_MB) d.log(`screenshot reader skipped reason=vram free ${n(r.vramFreeMB)} < ${n(LLAMA_VRAM_READER_MB)} MiB`);
-        else reader = file;
+        else {
+            let chars = Infinity;   // a size that cannot be read is not "small"
+            try { chars = fixedContext(); } catch (e) { d.log(`fixed context size failed ${errMsg(e)}`); }
+            if (chars > LLAMA_READER_FIXED_CHARS) d.log(`screenshot reader skipped reason=fixed context ${n(chars)} chars > ${n(LLAMA_READER_FIXED_CHARS)} (a spoken prompt could pass ${n(LLAMA_VISION_CTX)} tokens)`);
+            else reader = file;
+        }
     }
     const s: Session = { pid: undefined, watchdogPid: undefined, exited: false, stopping: false, ctl: new AbortController(), cfg, reader: !!reader };
     session = s;
@@ -513,6 +543,27 @@ function forgetPids(s: Session): void { s.pid = undefined; s.watchdogPid = undef
 function afterCrash(s: Session, d: LlamaDeps): void {
     try { d.fs.renameSync(s.cfg.logFile, `${s.cfg.logFile}.crash`); } catch { /* evidence only */ }   // the next start truncates the log
     const cb = onCrash; onCrash = null; cb?.();   // one-shot: one restart per meeting
+}
+
+// ---- the memory of a killed server ----
+/** How long a restart waits for it at most. Killed servers gave their memory back within 8.1 s and 9.5 s (tol.mjs, 2026-12-22). */
+export const LLAMA_MEMORY_WAIT_MS = 12_000;
+const LLAMA_MEMORY_POLL_MS = 1000;
+
+/**
+ * Resolves once both pre-load checks of a plain start pass, after LLAMA_MEMORY_WAIT_MS at the latest, or at once when `cancelled`. It
+ * decides nothing: the start that follows makes its own check. A failed probe counts as "not back yet".
+ */
+export async function waitForLlamaMemory(cancelled: () => boolean, partial?: Partial<LlamaDeps>): Promise<void> {
+    const d = merge(partial);
+    const t0 = d.now();
+    while (!cancelled() && d.now() - t0 < LLAMA_MEMORY_WAIT_MS) {
+        await d.sleep(LLAMA_MEMORY_POLL_MS);
+        try {
+            const r = await d.resources();
+            if (r.commitUsedMB + LLAMA_COMMIT_MB <= LLAMA_COMMIT_CEILING * r.commitLimitMB && r.vramFreeMB >= LLAMA_VRAM_MB) return;
+        } catch { /* ask again */ }
+    }
 }
 
 // ---- the freeze check ----

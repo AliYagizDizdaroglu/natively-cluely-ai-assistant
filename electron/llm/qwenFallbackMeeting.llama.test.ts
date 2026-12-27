@@ -5,7 +5,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 const llama = vi.hoisted(() => ({
     startLlama: vi.fn(async (..._a: unknown[]) => undefined as void), stopLlama: vi.fn(async () => undefined), killLlamaSync: vi.fn(),
     llamaState: vi.fn(() => 'off' as string), llamaWhy: vi.fn(() => ''), setLlamaCrashHandler: vi.fn((_cb: () => void) => undefined),
-    llamaSeesImages: vi.fn(() => false),
+    setLlamaTooLongHandler: vi.fn((_cb: () => void) => undefined),
+    // the real one polls the card; here the memory is back after `memory.ms`
+    waitForLlamaMemory: vi.fn((_cancelled: () => boolean) => new Promise<void>((r) => setTimeout(r, 8000))),
 }));
 vi.mock('./llamaServer', async (orig) => ({ ...(await orig<typeof import('./llamaServer')>()), ...llama }));
 
@@ -21,7 +23,7 @@ const fetchStub = vi.fn(async () => new Response('{"done":true}', { status: 200 
 beforeEach(() => {
     llama.startLlama.mockReset(); llama.startLlama.mockImplementation(async () => undefined); llama.stopLlama.mockReset(); llama.stopLlama.mockImplementation(async () => undefined); llama.killLlamaSync.mockClear(); llama.setLlamaCrashHandler.mockClear();
     llama.llamaState.mockReset(); llama.llamaState.mockReturnValue('off'); llama.llamaWhy.mockReset(); llama.llamaWhy.mockReturnValue('');
-    llama.llamaSeesImages.mockReset(); llama.llamaSeesImages.mockReturnValue(false);
+    llama.setLlamaTooLongHandler.mockClear(); llama.waitForLlamaMemory.mockClear();
     setBackupForTest('llama');
     (fetchStub as unknown as ReturnType<typeof vi.fn>).mockClear();
     cons = captureConsole();
@@ -312,32 +314,67 @@ describe('llama ON: one restart after a mid-meeting crash', () => {
         const { f, crash } = await meetingThenCrash();
         openIt();
         crash();
-        expect(backupLines()).toEqual([`[LLMHelper] local backup: DOWN (llama ${WHY}); restarting in 8000ms`]);
+        expect(backupLines()).toEqual([`[LLMHelper] local backup: DOWN (llama ${WHY}); restarting once its memory is free, without the picture reader`]);
+        expect(llama.waitForLlamaMemory).toHaveBeenCalledTimes(1);
         await vi.advanceTimersByTimeAsync(7_999);
         expect(llama.startLlama).toHaveBeenCalledTimes(1);
         settleLlama('ready');   // the restart's start clears llamaWhy: the line must quote the crash's
         await vi.advanceTimersByTimeAsync(1);
         expect(llama.startLlama).toHaveBeenCalledTimes(2);
-        expect(llama.startLlama).toHaveBeenLastCalledWith(DEFAULT);
+        expect(llama.startLlama).toHaveBeenLastCalledWith({ ...DEFAULT, NATIVELY_QWEN_SCREENSHOT: '0' });
         expect(backupLines().slice(1)).toEqual([`[LLMHelper] local backup: llama (restarted after ${WHY})`]);
         expect(f).not.toHaveBeenCalled();
         expect(backupBackend(DEFAULT)).toBe('llama');
         expect(qwenBreakerSnapshot().state).toBe('OPEN');
     });
-    // 27 Dec 2026: the picture reader may be what killed it, and a second crash would leave the meeting with no backup.
-    it('a server that ran with the picture reader restarts without it, and the next meeting has it again', async () => {
-        llama.llamaSeesImages.mockReturnValue(true);
+    // 27 Dec 2026 (review F1): whatever the first load did, the restart comes up without the reader; the next meeting has it again.
+    it('the restart never tries the reader again, also for a server that had started without it', async () => {
         const { f, crash } = await meetingThenCrash();
-        llama.llamaSeesImages.mockReturnValue(false);   // what a dead server answers: the reader must be remembered from the ready one
         crash();
-        expect(backupLines()).toEqual([`[LLMHelper] local backup: DOWN (llama ${WHY}); restarting in 8000ms without the picture reader`]);
         settleLlama('ready');
         await vi.advanceTimersByTimeAsync(8_000);
         expect(llama.startLlama).toHaveBeenLastCalledWith({ ...DEFAULT, NATIVELY_QWEN_SCREENSHOT: '0' });
-        expect(backupLines().slice(1)).toEqual([`[LLMHelper] local backup: llama (restarted after ${WHY})`]);
         await qwenMeetingEnd(DEFAULT, f);
         await qwenMeetingStart(DEFAULT, f);
         expect(llama.startLlama).toHaveBeenLastCalledWith(DEFAULT);
+    });
+    it('switch "0": the restart gets the env as it is and the line says nothing about a reader', async () => {
+        const env = { ...DEFAULT, NATIVELY_QWEN_SCREENSHOT: '0' };
+        settleLlama('ready');
+        await qwenMeetingStart(env, ollamaFetch());
+        cons.lines.length = 0;
+        llama.llamaState.mockReturnValue('down'); llama.llamaWhy.mockReturnValue(WHY); llama.setLlamaCrashHandler.mock.calls[0][0]();
+        expect(backupLines()).toEqual([`[LLMHelper] local backup: DOWN (llama ${WHY}); restarting once its memory is free`]);
+        settleLlama('ready');
+        await vi.advanceTimersByTimeAsync(8_000);
+        expect(llama.startLlama).toHaveBeenLastCalledWith(env);
+    });
+    it('a spoken prompt too long: the server is stopped and loaded again without the reader, and a crash after that still gets its restart', async () => {
+        const { f, crash } = await meetingThenCrash();
+        const tooLong = llama.setLlamaTooLongHandler.mock.calls[0][0];
+        llama.stopLlama.mockClear();
+        tooLong();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(llama.stopLlama).toHaveBeenCalledTimes(1);
+        settleLlama('ready');
+        await vi.advanceTimersByTimeAsync(8_000);
+        expect(llama.startLlama).toHaveBeenLastCalledWith({ ...DEFAULT, NATIVELY_QWEN_SCREENSHOT: '0' });
+        expect(backupLines()).toEqual([
+            '[LLMHelper] local backup: a spoken prompt was too long for the context with the picture reader; reloading without it',
+            '[LLMHelper] local backup: llama (reloaded without the picture reader)',
+        ]);
+        crash();
+        await vi.advanceTimersByTimeAsync(8_000);
+        expect(llama.startLlama).toHaveBeenCalledTimes(3);
+        expect(f).not.toHaveBeenCalled();
+    });
+    it('a meeting that ends during the reload starts nothing', async () => {
+        const { f } = await meetingThenCrash();
+        llama.setLlamaTooLongHandler.mock.calls[0][0]();
+        await vi.advanceTimersByTimeAsync(1_000);
+        await qwenMeetingEnd(DEFAULT, f);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(llama.startLlama).toHaveBeenCalledTimes(1);
     });
     it('M2: an end during the wait: no second start', async () => {
         const { f, crash } = await meetingThenCrash();
